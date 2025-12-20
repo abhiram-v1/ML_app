@@ -1,0 +1,80 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.Python
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Compiled files
+*.dll
+*.exe
+*.obj
+*.lib
+*.exp
+*.pyd
+
+# CMake build files
+cpp_viz/build/
+*.vcxproj
+*.vcxproj.filters
+*.sln
+CMakeCache.txt
+cmake_install.cmake
+*.cmake
+*.tlog
+*.lastbuildstate
+*.recipe
+*.iobj
+
+# Qt translations (can be regenerated)
+ml_builder/core/translations/
+
+# Saved models (can be regenerated)
+saved_models/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+build_log.txt
+
+# Temporary files
+*.tmp
+*.bak
+*.cache
+
+# PyInstaller
+*.spec.bak
+
+# Qt DLLs (can be regenerated from PySide6 installation)
+ml_builder/core/Qt*.dll
+ml_builder/core/D3Dcompiler_47.dll
+ml_builder/core/icuuc.dll
+ml_builder/core/opengl32sw.dll
+ml_builder/core/generic/
+ml_builder/core/iconengines/
+ml_builder/core/imageformats/
+ml_builder/core/networkinformation/
+ml_builder/core/platforms/
+ml_builder/core/styles/
+ml_builder/core/tls/
+
+# Verification/test scripts (optional)
+verify_*.py
+

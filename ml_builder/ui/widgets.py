@@ -1,0 +1,4266 @@
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+try:
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+    WEB_ENGINE_AVAILABLE = True
+except ImportError:
+    WEB_ENGINE_AVAILABLE = False
+
+import pandas as pd
+from PySide6.QtCore import Qt, QSize, Signal, QMimeData, QAbstractTableModel, QRectF
+from PySide6.QtGui import QDrag, QColor, QPainter, QPen, QBrush, QFont, QFontMetrics
+from .material_icons import icon, icon_label, get_icon_name
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QColorDialog,
+    QComboBox,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QSpinBox,
+    QSplitter,
+    QTableView,
+    QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+    QProgressBar,
+    QDoubleSpinBox,
+    QCheckBox,
+    QSizePolicy,
+)
+
+from typing import TYPE_CHECKING, Any
+
+from ..core.dataset_manager import DatasetRef
+from ..core.nodes import NodeInstance, build_default_registry
+from .constants import COLUMN_MIME_TYPE, DATASET_MIME_TYPE, NODE_MIME_TYPE, MODEL_MIME_TYPE
+
+if TYPE_CHECKING:
+    from ..core.model_store import ModelStore
+
+
+class DatasetListWidget(QListWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setDragEnabled(True)
+
+    def startDrag(self, supportedActions) -> None:  # noqa: D401
+        item = self.currentItem()
+        if not item:
+            return
+        dataset_id = item.data(Qt.UserRole)
+        if not dataset_id:
+            return
+        mime = QMimeData()
+        mime.setData(DATASET_MIME_TYPE, dataset_id.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
+
+
+class SavedModelListWidget(QListWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setDragEnabled(True)
+
+    def startDrag(self, supportedActions) -> None:  # noqa: D401
+        item = self.currentItem()
+        if not item:
+            return
+        model_id = item.data(Qt.UserRole)
+        if not model_id:
+            return
+        mime = QMimeData()
+        mime.setData(MODEL_MIME_TYPE, model_id.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
+
+
+class SavedModelsPanel(QWidget):
+    model_double_clicked = Signal(str)
+
+    def __init__(self, model_store: Any) -> None:
+        super().__init__()
+        self.model_store = model_store
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        
+        # Create scroll area
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        
+        # Content widget
+        content_widget = QWidget()
+        content_layout = QVBoxLayout(content_widget)
+        content_layout.setContentsMargins(8, 8, 8, 8)
+        content_layout.setSpacing(12)
+        
+        # Models category
+        models_group = QGroupBox("Saved Models")
+        models_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        models_group_layout = QVBoxLayout()
+        models_group_layout.setContentsMargins(8, 20, 8, 8)
+        
+        self.list_widget = SavedModelListWidget()
+        self.list_widget.itemDoubleClicked.connect(self._handle_double_click)
+        models_group_layout.addWidget(self.list_widget)
+        
+        # Control buttons
+        controls = QHBoxLayout()
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(self.refresh_models)
+        controls.addWidget(refresh_btn)
+        delete_btn = QPushButton("Delete")
+        delete_btn.setIcon(icon("delete", color="#cccccc", size=14))
+        delete_btn.clicked.connect(self._delete_selected_model)
+        controls.addWidget(delete_btn)
+        controls.addStretch()
+        models_group_layout.addLayout(controls)
+        
+        models_group.setLayout(models_group_layout)
+        content_layout.addWidget(models_group)
+        
+        content_layout.addStretch()
+        
+        scroll.setWidget(content_widget)
+        layout.addWidget(scroll, 1)
+
+    def refresh_models(self) -> None:
+        """Refresh the list of saved models."""
+        self.list_widget.clear()
+        try:
+            models = self.model_store.list_models()
+            for meta in models:
+                item = QListWidgetItem(f"{meta.name} ({meta.algorithm})")
+                item.setData(Qt.UserRole, meta.model_id)
+                self.list_widget.addItem(item)
+        except Exception:  # noqa: BLE001
+            pass  # Silently fail if model_store is not available
+
+    def _handle_double_click(self, item: QListWidgetItem) -> None:
+        model_id = item.data(Qt.UserRole)
+        if model_id:
+            self.model_double_clicked.emit(model_id)
+    
+    def _delete_selected_model(self) -> None:
+        """Delete the currently selected model."""
+        item = self.list_widget.currentItem()
+        if not item:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "No Selection", "Please select a model to delete.")
+            return
+        
+        model_id = item.data(Qt.UserRole)
+        if not model_id:
+            return
+        
+        # Get model name for confirmation
+        model_name = item.text()
+        
+        from PySide6.QtWidgets import QMessageBox
+        reply = QMessageBox.question(
+            self,
+            "Delete Model",
+            f"Are you sure you want to delete '{model_name}'?\n\nThis action cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            try:
+                self.model_store.delete_model(model_id)
+                self.refresh_models()
+                QMessageBox.information(self, "Success", "Model deleted successfully.")
+            except Exception as e:
+                QMessageBox.critical(self, "Error", f"Failed to delete model: {e}")
+
+
+class DatasetPanel(QWidget):
+    dataset_double_clicked = Signal(str)
+    dataset_deleted = Signal(str)  # Emit when dataset is deleted
+
+    def __init__(self) -> None:
+        super().__init__()
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        
+        # Create scroll area
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        
+        # Content widget
+        content_widget = QWidget()
+        content_layout = QVBoxLayout(content_widget)
+        content_layout.setContentsMargins(8, 8, 8, 8)
+        content_layout.setSpacing(12)
+        
+        # Datasets category
+        datasets_group = QGroupBox("Datasets")
+        datasets_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        datasets_group_layout = QVBoxLayout()
+        datasets_group_layout.setContentsMargins(8, 20, 8, 8)
+        
+        self.list_widget = DatasetListWidget()
+        self.list_widget.itemDoubleClicked.connect(self._handle_double_click)
+        datasets_group_layout.addWidget(self.list_widget)
+        
+        # Control buttons
+        controls = QHBoxLayout()
+        delete_btn = QPushButton("Delete")
+        delete_btn.setIcon(icon("delete", color="#cccccc", size=14))
+        delete_btn.clicked.connect(self._delete_selected_dataset)
+        controls.addWidget(delete_btn)
+        controls.addStretch()
+        datasets_group_layout.addLayout(controls)
+        
+        datasets_group.setLayout(datasets_group_layout)
+        content_layout.addWidget(datasets_group)
+        
+        content_layout.addStretch()
+        
+        scroll.setWidget(content_widget)
+        layout.addWidget(scroll, 1)
+    
+    def _delete_selected_dataset(self) -> None:
+        """Delete the currently selected dataset."""
+        item = self.list_widget.currentItem()
+        if not item:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "No Selection", "Please select a dataset to delete.")
+            return
+        
+        dataset_id = item.data(Qt.UserRole)
+        if not dataset_id:
+            return
+        
+        # Get dataset name for confirmation
+        dataset_name = item.text()
+        
+        from PySide6.QtWidgets import QMessageBox
+        reply = QMessageBox.question(
+            self,
+            "Delete Dataset",
+            f"Are you sure you want to delete '{dataset_name}'?\n\nThis will remove it from the dataset list, but the source file will not be deleted.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            self.dataset_deleted.emit(dataset_id)
+
+    def update_datasets(self, datasets: list[DatasetRef]) -> None:
+        current_id = self.current_dataset_id
+        self.list_widget.clear()
+        for ref in datasets:
+            item = QListWidgetItem(f"{ref.name} ({ref.shape_text})")
+            item.setData(Qt.UserRole, ref.dataset_id)
+            self.list_widget.addItem(item)
+            if current_id == ref.dataset_id:
+                self.list_widget.setCurrentItem(item)
+
+    @property
+    def current_dataset_id(self) -> Optional[str]:
+        item = self.list_widget.currentItem()
+        return item.data(Qt.UserRole) if item else None
+
+    def _handle_double_click(self, item: QListWidgetItem) -> None:
+        dataset_id = item.data(Qt.UserRole)
+        if dataset_id:
+            self.dataset_double_clicked.emit(dataset_id)
+
+
+class DataFrameModel(QAbstractTableModel):
+    def __init__(self, dataframe: pd.DataFrame, parent=None) -> None:
+        super().__init__(parent)
+        self._dataframe = dataframe
+
+    def rowCount(self, parent=None):  # noqa: D401
+        return len(self._dataframe.index)
+
+    def columnCount(self, parent=None):  # noqa: D401
+        return len(self._dataframe.columns)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or role != Qt.DisplayRole:
+            return None
+        value = self._dataframe.iat[index.row(), index.column()]
+        if pd.isna(value):
+            return ""
+        return str(value)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role != Qt.DisplayRole:
+            return None
+        if orientation == Qt.Horizontal:
+            try:
+                return str(self._dataframe.columns[section])
+            except IndexError:
+                return ""
+        return str(section + 1)
+
+
+class ColumnListWidget(QListWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.setDragEnabled(True)
+        self._dataset_id: Optional[str] = None
+
+    def set_columns(self, dataset_id: str, columns: list[str]) -> None:
+        self._dataset_id = dataset_id
+        self.clear()
+        for name in columns:
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, name)
+            self.addItem(item)
+
+    def startDrag(self, supportedActions) -> None:  # noqa: D401
+        if not self._dataset_id:
+            return
+        item = self.currentItem()
+        if not item:
+            return
+        column_name = item.data(Qt.UserRole)
+        payload = json.dumps({"dataset_id": self._dataset_id, "column": column_name})
+        mime = QMimeData()
+        mime.setData(COLUMN_MIME_TYPE, payload.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
+
+
+class TargetDropWidget(QFrame):
+    target_dropped = Signal(str, str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setFrameShadow(QFrame.Raised)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        self.title = QLabel("Target Feature")
+        self.title.setStyleSheet("font-weight: 600;")
+        self.target_label = QLabel("Drop a column here")
+        self.target_label.setWordWrap(True)
+        self.problem_label = QLabel("")
+        self.problem_label.setStyleSheet("color: #bbbbbb; font-size: 11px;")
+        layout.addWidget(self.title)
+        layout.addSpacing(6)
+        layout.addWidget(self.target_label)
+        layout.addSpacing(4)
+        layout.addWidget(self.problem_label)
+
+    def set_target(self, column_name: Optional[str], problem_type: Optional[str], source: Optional[str]) -> None:
+        if column_name:
+            self.target_label.setText(column_name)
+        else:
+            self.target_label.setText("Drop a column here")
+            self.problem_label.setText("")
+            return
+        if problem_type:
+            origin = "manual" if source == "manual" else "suggested"
+            pretty = "Classification" if problem_type == "classification" else "Regression"
+            self.problem_label.setText(f"{pretty} ({origin})")
+        else:
+            self.problem_label.setText("Analyzing...")
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:
+        if not event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            super().dropEvent(event)
+            return
+        payload = bytes(event.mimeData().data(COLUMN_MIME_TYPE)).decode("utf-8")
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            return
+        dataset_id = data.get("dataset_id")
+        column = data.get("column")
+        if dataset_id and column:
+            self.target_dropped.emit(dataset_id, column)
+            event.acceptProposedAction()
+
+
+class ColorPickerWidget(QWidget):
+    """Widget for selecting colors in properties panel."""
+    
+    color_changed = Signal(str)  # Emits color as hex string
+    
+    def __init__(self, default_color: str = "#007acc") -> None:
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        
+        self._color = QColor(default_color)
+        
+        # Color preview button
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedSize(40, 25)
+        self.color_btn.setStyleSheet(f"background-color: {default_color}; border: 1px solid #3e3e42;")
+        self.color_btn.clicked.connect(self._pick_color)
+        layout.addWidget(self.color_btn)
+        
+        # Color hex input
+        self.color_input = QLineEdit(default_color)
+        self.color_input.setMaximumWidth(80)
+        self.color_input.textChanged.connect(self._color_text_changed)
+        layout.addWidget(self.color_input)
+        
+        layout.addStretch()
+    
+    def _pick_color(self) -> None:
+        """Open color picker dialog."""
+        color = QColorDialog.getColor(self._color, self, "Select Color")
+        if color.isValid():
+            self.set_color(color.name())
+    
+    def _color_text_changed(self, text: str) -> None:
+        """Handle color text input change."""
+        color = QColor(text)
+        if color.isValid():
+            self._color = color
+            self.color_btn.setStyleSheet(f"background-color: {text}; border: 1px solid #3e3e42;")
+            self.color_changed.emit(text)
+    
+    def set_color(self, color_hex: str) -> None:
+        """Set the color."""
+        color = QColor(color_hex)
+        if color.isValid():
+            self._color = color
+            self.color_input.setText(color_hex)
+            self.color_btn.setStyleSheet(f"background-color: {color_hex}; border: 1px solid #3e3e42;")
+            self.color_changed.emit(color_hex)
+    
+    def get_color(self) -> str:
+        """Get the current color as hex string."""
+        return self._color.name()
+
+
+class ColumnDropWidget(QFrame):
+    """Widget for dropping columns from Data Inspector."""
+    
+    column_dropped = Signal(str)  # Emits column name
+    
+    def __init__(self, label: str = "Drop column here") -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setFrameShadow(QFrame.Raised)
+        self._column_name: Optional[str] = None
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self.label = QLabel(label)
+        self.label.setWordWrap(True)
+        self.label.setStyleSheet("color: #888888; font-size: 11px;")
+        layout.addWidget(self.label)
+        
+        self.current_column_label = QLabel("")
+        self.current_column_label.setStyleSheet("color: #ffffff; font-weight: 600;")
+        layout.addWidget(self.current_column_label)
+        
+        remove_btn = QPushButton("Remove")
+        remove_btn.clicked.connect(self._remove_column)
+        remove_btn.setMaximumWidth(80)
+        layout.addWidget(remove_btn)
+    
+    def _remove_column(self) -> None:
+        """Remove the selected column."""
+        self._column_name = None
+        self.current_column_label.setText("")
+        self.label.show()
+        self.column_dropped.emit("")
+    
+    def set_column(self, column_name: str) -> None:
+        """Set the column name."""
+        self._column_name = column_name
+        if column_name:
+            self.current_column_label.setText(column_name)
+            self.label.hide()
+        else:
+            self.current_column_label.setText("")
+            self.label.show()
+    
+    def get_column(self) -> Optional[str]:
+        """Get the current column name."""
+        return self._column_name
+    
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            event.acceptProposedAction()
+            self.setStyleSheet("QFrame { background-color: #2a5a8a; }")
+    
+    def dragLeaveEvent(self, event) -> None:
+        self.setStyleSheet("")
+    
+    def dropEvent(self, event) -> None:
+        self.setStyleSheet("")
+        if not event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            return
+        
+        data = json.loads(bytes(event.mimeData().data(COLUMN_MIME_TYPE)).decode("utf-8"))
+        column = data.get("column")
+        if column:
+            self.set_column(column)
+            self.column_dropped.emit(column)
+            event.acceptProposedAction()
+
+
+class QualityScoreGauge(QWidget):
+    """Circular gauge widget displaying dataset quality score (0-100)."""
+    
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._score: float = 0.0
+        self._breakdown: Optional[Dict[str, Any]] = None
+        self.setMinimumSize(120, 120)
+        self.setMaximumSize(120, 120)
+        self.setToolTip("Click for detailed breakdown")
+    
+    def set_score(self, score: float, breakdown: Optional[Dict[str, Any]] = None) -> None:
+        """Set the quality score and optional breakdown."""
+        self._score = max(0.0, min(100.0, score))
+        self._breakdown = breakdown
+        self.update()
+    
+    def get_score(self) -> float:
+        """Get the current quality score."""
+        return self._score
+    
+    def paintEvent(self, event) -> None:
+        """Paint the circular gauge."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        
+        # Get widget dimensions
+        width = self.width()
+        height = self.height()
+        size = min(width, height)
+        center_x = width / 2
+        center_y = height / 2
+        radius = (size - 20) / 2
+        
+        # Determine color based on score
+        if self._score < 60:
+            color = QColor(220, 53, 69)  # Red
+        elif self._score < 80:
+            color = QColor(255, 193, 7)  # Yellow/Orange
+        else:
+            color = QColor(40, 167, 69)  # Green
+        
+        # Draw background circle (gray)
+        bg_pen = QPen(QColor(60, 60, 60), 8)
+        painter.setPen(bg_pen)
+        painter.drawArc(
+            int(center_x - radius),
+            int(center_y - radius),
+            int(radius * 2),
+            int(radius * 2),
+            0,
+            5760  # 360 * 16 (Qt uses 1/16 degree units)
+        )
+        
+        # Draw score arc
+        score_pen = QPen(color, 8)
+        score_pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(score_pen)
+        
+        # Calculate angle (0-360 degrees, converted to 1/16 degree units)
+        angle = int((self._score / 100.0) * 5760)
+        start_angle = 90 * 16  # Start at top (12 o'clock)
+        span_angle = -angle  # Negative for clockwise
+        
+        painter.drawArc(
+            int(center_x - radius),
+            int(center_y - radius),
+            int(radius * 2),
+            int(radius * 2),
+            start_angle,
+            span_angle
+        )
+        
+        # Draw score text
+        painter.setPen(QColor(255, 255, 255))
+        font = QFont("Arial", 16, QFont.Bold)
+        painter.setFont(font)
+        
+        score_text = f"{int(self._score)}"
+        font_metrics = QFontMetrics(font)
+        text_rect = font_metrics.boundingRect(score_text)
+        text_x = center_x - text_rect.width() / 2
+        text_y = center_y + text_rect.height() / 4
+        painter.drawText(int(text_x), int(text_y), score_text)
+        
+        # Draw label
+        label_font = QFont("Arial", 8)
+        painter.setFont(label_font)
+        painter.setPen(QColor(200, 200, 200))
+        label_text = "Quality"
+        label_metrics = QFontMetrics(label_font)
+        label_rect = label_metrics.boundingRect(label_text)
+        label_x = center_x - label_rect.width() / 2
+        label_y = center_y + radius / 2 + 10
+        painter.drawText(int(label_x), int(label_y), label_text)
+    
+    def mousePressEvent(self, event) -> None:
+        """Show detailed breakdown in a tooltip or dialog."""
+        if self._breakdown:
+            from PySide6.QtWidgets import QToolTip
+            
+            # Build tooltip text
+            tooltip_lines = [f"Quality Score: {self._score:.1f}/100", ""]
+            
+            if "issues_by_category" in self._breakdown:
+                issues_by_cat = self._breakdown["issues_by_category"]
+                for category, issues in issues_by_cat.items():
+                    critical = sum(1 for i in issues if i.severity == "critical")
+                    moderate = sum(1 for i in issues if i.severity == "moderate")
+                    minor = sum(1 for i in issues if i.severity == "minor")
+                    tooltip_lines.append(f"{category}:")
+                    if critical > 0:
+                        tooltip_lines.append(f"  Critical: {critical}")
+                    if moderate > 0:
+                        tooltip_lines.append(f"  Moderate: {moderate}")
+                    if minor > 0:
+                        tooltip_lines.append(f"  Minor: {minor}")
+                    tooltip_lines.append("")
+            
+            tooltip_text = "\n".join(tooltip_lines)
+            QToolTip.showText(event.globalPos(), tooltip_text, self)
+        
+        super().mousePressEvent(event)
+
+
+class ExpandableIssueGroup(QGroupBox):
+    """Expandable group box for displaying data quality issues by category."""
+    
+    def __init__(self, title: str, parent=None) -> None:
+        super().__init__(title, parent)
+        self.setCheckable(True)
+        self.setChecked(False)  # Collapsed by default
+        self.toggled.connect(self._on_toggled)
+        
+        self.content_widget = QWidget()
+        self.content_layout = QVBoxLayout(self.content_widget)
+        self.content_layout.setContentsMargins(8, 8, 8, 8)
+        self.content_layout.setSpacing(8)
+        
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(8, 20, 8, 8)
+        main_layout.addWidget(self.content_widget)
+        
+        self._issue_count_label = QLabel("0 issues")
+        self._issue_count_label.setStyleSheet("color: #888; font-size: 10px;")
+        main_layout.addWidget(self._issue_count_label)
+        
+        self.content_widget.hide()
+        self._issues = []
+    
+    def _on_toggled(self, checked: bool) -> None:
+        """Handle expand/collapse."""
+        self.content_widget.setVisible(checked)
+    
+    def set_issues(self, issues: list) -> None:
+        """Set the issues to display."""
+        self._issues = issues
+        
+        # Clear existing content
+        while self.content_layout.count():
+            child = self.content_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+        
+        if not issues:
+            self._issue_count_label.setText("No issues")
+            self.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+            return
+        
+        # Update count
+        critical = sum(1 for i in issues if i.severity == "critical")
+        moderate = sum(1 for i in issues if i.severity == "moderate")
+        minor = sum(1 for i in issues if i.severity == "minor")
+        
+        count_text = f"{len(issues)} issue(s)"
+        if critical > 0:
+            count_text += f" - {critical} critical"
+        elif moderate > 0:
+            count_text += f" - {moderate} moderate"
+        self._issue_count_label.setText(count_text)
+        
+        # Set color based on severity
+        if critical > 0:
+            color = "#dc3545"  # Red
+        elif moderate > 0:
+            color = "#ffc107"  # Yellow
+        else:
+            color = "#17a2b8"  # Blue
+        
+        self.setStyleSheet(f"""
+            QGroupBox {{
+                font-weight: bold;
+                margin-top: 8px;
+                padding-top: 12px;
+                border: 1px solid {color};
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                left: 8px;
+                color: {color};
+            }}
+        """)
+        
+        # Sort issues by severity (critical first)
+        severity_order = {"critical": 0, "moderate": 1, "minor": 2}
+        sorted_issues = sorted(issues, key=lambda x: severity_order.get(x.severity, 3))
+        
+        # Add issue widgets
+        for issue in sorted_issues:
+            issue_widget = self._create_issue_widget(issue)
+            self.content_layout.addWidget(issue_widget)
+        
+        # Auto-expand if there are critical issues
+        if critical > 0:
+            self.setChecked(True)
+    
+    def _create_issue_widget(self, issue) -> QWidget:
+        """Create a widget for displaying a single issue."""
+        container = QFrame()
+        container.setFrameShape(QFrame.StyledPanel)
+        container.setFrameShadow(QFrame.Raised)
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(10, 8, 8, 8)
+        layout.setSpacing(6)
+        
+        # Severity indicator and title
+        header_layout = QHBoxLayout()
+        
+        # Severity color indicator
+        severity_colors = {
+            "critical": "#dc3545",
+            "moderate": "#ffc107",
+            "minor": "#17a2b8"
+        }
+        color = severity_colors.get(issue.severity, "#888")
+        
+        severity_indicator = QLabel("●")
+        severity_indicator.setStyleSheet(f"color: {color}; font-size: 16px; font-weight: bold;")
+        severity_indicator.setMaximumWidth(20)
+        header_layout.addWidget(severity_indicator)
+        
+        title_label = QLabel(issue.title)
+        title_label.setStyleSheet(f"font-weight: bold; color: {color}; font-size: 12px;")
+        title_label.setWordWrap(True)
+        header_layout.addWidget(title_label, 1)
+        
+        layout.addLayout(header_layout)
+        
+        # Description
+        desc_label = QLabel(issue.description)
+        desc_label.setStyleSheet("color: #ccc; font-size: 11px;")
+        desc_label.setWordWrap(True)
+        layout.addWidget(desc_label)
+        
+        # Impact
+        impact_label = QLabel(f"Impact: {issue.impact}")
+        impact_label.setStyleSheet("color: #aaa; font-size: 10px; font-style: italic;")
+        impact_label.setWordWrap(True)
+        layout.addWidget(impact_label)
+        
+        # Recommendations
+        if issue.recommendations:
+            rec_label = QLabel("Recommendations:")
+            rec_label.setStyleSheet("color: #4a9eff; font-size: 10px; font-weight: bold; margin-top: 4px;")
+            layout.addWidget(rec_label)
+            
+            for rec in issue.recommendations:
+                rec_item = QLabel(f"• {rec}")
+                rec_item.setStyleSheet("color: #bbb; font-size: 10px; margin-left: 10px;")
+                rec_item.setWordWrap(True)
+                layout.addWidget(rec_item)
+        
+        # Affected features (if any)
+        if issue.affected_features and len(issue.affected_features) > 0:
+            features_text = ", ".join(issue.affected_features[:5])
+            if len(issue.affected_features) > 5:
+                features_text += f" (+{len(issue.affected_features) - 5} more)"
+            features_label = QLabel(f"Affected: {features_text}")
+            features_label.setStyleSheet("color: #888; font-size: 9px; margin-top: 4px;")
+            features_label.setWordWrap(True)
+            layout.addWidget(features_label)
+        
+        return container
+
+
+class DataInspector(QWidget):
+    dataset_double_clicked = Signal(str)
+    target_column_dropped = Signal(str, str)
+    problem_type_changed = Signal(str, object)
+    analysis_requested = Signal(str)  # Emits dataset_id when analysis is requested
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._datasets: Dict[str, DatasetRef] = {}
+        self._target_cache: Dict[str, Dict[str, Optional[str]]] = {}
+        self._current_dataset_id: Optional[str] = None
+        self._suspend_problem_signal = False
+
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(8, 8, 8, 8)
+
+        controls_layout = QHBoxLayout()
+        controls_layout.addWidget(QLabel("Row preview limit:"))
+        self.row_spinner = QSpinBox()
+        self.row_spinner.setRange(10, 10000)
+        self.row_spinner.setValue(200)
+        self.row_spinner.valueChanged.connect(self._refresh_preview)
+        controls_layout.addWidget(self.row_spinner)
+        controls_layout.addStretch()
+        main_layout.addLayout(controls_layout)
+
+        splitter = QSplitter(Qt.Horizontal)
+        main_layout.addWidget(splitter, 1)
+
+        # Create scrollable left panel with categories
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        
+        left_container = QWidget()
+        left_layout = QVBoxLayout(left_container)
+        left_layout.setContentsMargins(8, 8, 8, 8)
+        left_layout.setSpacing(12)
+
+        # Dataset Selection category
+        dataset_group = QGroupBox("Dataset Selection")
+        dataset_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        dataset_group_layout = QVBoxLayout()
+        dataset_group_layout.setContentsMargins(8, 20, 8, 8)
+        
+        # Run Analysis button at the top
+        self.run_analysis_btn = QPushButton("Run Analysis")
+        self.run_analysis_btn.setEnabled(False)
+        self.run_analysis_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #007acc;
+                color: white;
+                font-weight: bold;
+                padding: 8px;
+                border: none;
+                border-radius: 4px;
+            }
+            QPushButton:hover {
+                background-color: #0098ff;
+            }
+            QPushButton:disabled {
+                background-color: #3e3e42;
+                color: #888;
+            }
+        """)
+        self.run_analysis_btn.clicked.connect(self._on_run_analysis_clicked)
+        dataset_group_layout.addWidget(self.run_analysis_btn)
+        
+        self.dataset_list = DatasetListWidget()
+        self.dataset_list.itemDoubleClicked.connect(self._emit_dataset_double_click)
+        self.dataset_list.currentItemChanged.connect(self._handle_dataset_selection)
+        dataset_group_layout.addWidget(self.dataset_list)
+        dataset_group.setLayout(dataset_group_layout)
+        left_layout.addWidget(dataset_group)
+
+        # Column Selection category
+        columns_group = QGroupBox("Columns")
+        columns_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        columns_group_layout = QVBoxLayout()
+        columns_group_layout.setContentsMargins(8, 20, 8, 8)
+        self.column_list = ColumnListWidget()
+        self.column_list.setEnabled(False)
+        columns_group_layout.addWidget(self.column_list)
+        columns_group.setLayout(columns_group_layout)
+        left_layout.addWidget(columns_group)
+
+        # Target Configuration category
+        target_group = QGroupBox("Target Configuration")
+        target_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        target_group_layout = QVBoxLayout()
+        target_group_layout.setContentsMargins(8, 20, 8, 8)
+        
+        self.target_drop = TargetDropWidget()
+        self.target_drop.setEnabled(False)
+        self.target_drop.target_dropped.connect(self._handle_target_dropped)
+        target_group_layout.addWidget(self.target_drop)
+
+        self.problem_combo = QComboBox()
+        self.problem_combo.addItem("Auto detect", "auto")
+        self.problem_combo.addItem("Classification", "classification")
+        self.problem_combo.addItem("Regression", "regression")
+        self.problem_combo.currentIndexChanged.connect(self._handle_problem_selection)
+        self.problem_combo.setEnabled(False)
+        target_group_layout.addWidget(QLabel("Problem Type:"))
+        target_group_layout.addWidget(self.problem_combo)
+        
+        self.dataset_info = QLabel("")
+        target_group_layout.addWidget(self.dataset_info)
+
+        self.warning_label = QLabel("")
+        self.warning_label.setStyleSheet("color: #d99a00; font-size: 11px;")
+        self.warning_label.setWordWrap(True)
+        target_group_layout.addWidget(self.warning_label)
+        
+        target_group.setLayout(target_group_layout)
+        left_layout.addWidget(target_group)
+
+        # Keep old text areas for backward compatibility (hidden by default)
+        self.imbalance_summary = QTextEdit()
+        self.imbalance_summary.setReadOnly(True)
+        self.imbalance_summary.hide()
+
+        self.missing_summary = QTextEdit()
+        self.missing_summary.setReadOnly(True)
+        self.missing_summary.hide()
+        
+        left_layout.addStretch()
+
+        left_scroll.setWidget(left_container)
+        splitter.addWidget(left_scroll)
+
+        self.preview_table = QTableView()
+        self.preview_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.preview_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.preview_table.setAlternatingRowColors(True)
+        self.preview_table.horizontalHeader().setStretchLastSection(True)
+        self.preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        splitter.addWidget(self.preview_table)
+        splitter.setStretchFactor(1, 3)
+
+    def update_datasets(self, datasets: list[DatasetRef]) -> None:
+        current_id = self._current_dataset_id
+        self._datasets = {ref.dataset_id: ref for ref in datasets}
+        self.dataset_list.clear()
+        for ref in datasets:
+            item = QListWidgetItem(f"{ref.name} ({ref.shape_text})")
+            item.setData(Qt.UserRole, ref.dataset_id)
+            self.dataset_list.addItem(item)
+            if current_id == ref.dataset_id:
+                self.dataset_list.setCurrentItem(item)
+        if current_id and current_id in self._datasets:
+            self.display_dataset(current_id)
+        elif datasets:
+            latest_id = datasets[-1].dataset_id
+            self._select_dataset(latest_id)
+            self.display_dataset(latest_id)
+
+    def display_dataset(self, dataset_id: str) -> None:
+        ref = self._datasets.get(dataset_id)
+        if not ref:
+            return
+        self._current_dataset_id = dataset_id
+        self.column_list.set_columns(dataset_id, list(ref.dataframe.columns))
+        self.column_list.setEnabled(True)
+        self.target_drop.setEnabled(True)
+        self.run_analysis_btn.setEnabled(True)
+        info = {
+            "column": getattr(ref, "target_column", None),
+            "problem_type": getattr(ref, "problem_type", None),
+            "problem_source": getattr(ref, "problem_source", "auto"),
+            "warning": getattr(ref, "analysis_warning", None),
+        }
+        self._target_cache[dataset_id] = info
+        self._apply_target_info(dataset_id)
+        self._refresh_preview()
+
+    def set_target_hint(
+        self,
+        dataset_id: str,
+        column: Optional[str],
+        problem_type: Optional[str],
+        problem_source: Optional[str],
+        warning: Optional[str],
+    ) -> None:
+        info = self._target_cache.get(dataset_id, {})
+        info.update(
+            {
+                "column": column,
+                "problem_type": problem_type,
+                "problem_source": problem_source,
+                "warning": warning,
+            }
+        )
+        self._target_cache[dataset_id] = info
+        if dataset_id == self._current_dataset_id:
+            self._apply_target_info(dataset_id)
+
+    def _emit_dataset_double_click(self, item: QListWidgetItem) -> None:
+        dataset_id = item.data(Qt.UserRole)
+        if dataset_id:
+            self.dataset_double_clicked.emit(dataset_id)
+
+    def _handle_dataset_selection(self, current: Optional[QListWidgetItem], previous: Optional[QListWidgetItem]) -> None:
+        if current:
+            dataset_id = current.data(Qt.UserRole)
+            if dataset_id:
+                self.display_dataset(dataset_id)
+        else:
+            self._current_dataset_id = None
+            self.preview_table.setModel(None)
+            self.column_list.clear()
+            self.column_list.setEnabled(False)
+            self.target_drop.setEnabled(False)
+            self.problem_combo.setEnabled(False)
+            self.problem_combo.setCurrentIndex(0)
+            self.target_drop.set_target(None, None, None)
+            self.dataset_info.setText("")
+            self._update_warning(None)
+            self.imbalance_summary.clear()
+            self.missing_summary.clear()
+            self.run_analysis_btn.setEnabled(False)
+
+    def _select_dataset(self, dataset_id: str) -> None:
+        for i in range(self.dataset_list.count()):
+            item = self.dataset_list.item(i)
+            if item.data(Qt.UserRole) == dataset_id:
+                self.dataset_list.setCurrentItem(item)
+                break
+
+    def _handle_target_dropped(self, dataset_id: str, column: str) -> None:
+        if dataset_id not in self._datasets:
+            return
+        if dataset_id != self._current_dataset_id:
+            self._select_dataset(dataset_id)
+            self.display_dataset(dataset_id)
+        self.target_column_dropped.emit(dataset_id, column)
+
+    def _handle_problem_selection(self) -> None:
+        if self._suspend_problem_signal:
+            return
+        dataset_id = self._current_dataset_id
+        if not dataset_id or dataset_id not in self._datasets:
+            return
+        data_value = self.problem_combo.currentData()
+        if data_value == "auto":
+            self.problem_type_changed.emit(dataset_id, None)
+        else:
+            self.problem_type_changed.emit(dataset_id, data_value)
+
+    def _apply_target_info(self, dataset_id: str) -> None:
+        info = self._target_cache.get(dataset_id, {})
+        column = info.get("column")
+        problem = info.get("problem_type")
+        source = info.get("problem_source")
+        warning = info.get("warning")
+        self.target_drop.set_target(column, problem, source)
+        self._suspend_problem_signal = True
+        if column:
+            self.problem_combo.setEnabled(True)
+            data_value = "auto" if source == "auto" else problem
+            if data_value == "classification":
+                index = 1
+            elif data_value == "regression":
+                index = 2
+            else:
+                index = 0
+            self.problem_combo.setCurrentIndex(index)
+        else:
+            self.problem_combo.setEnabled(False)
+            self.problem_combo.setCurrentIndex(0)
+        self._suspend_problem_signal = False
+        self._update_warning(warning)
+        self._update_imbalance_summary()
+
+    def _refresh_preview(self) -> None:
+        if not self._current_dataset_id:
+            return
+        ref = self._datasets.get(self._current_dataset_id)
+        if ref is None:
+            return
+        limit = self.row_spinner.value()
+        df_preview = ref.dataframe.head(limit)
+        self.preview_table.setModel(DataFrameModel(df_preview))
+        total_rows = len(ref.dataframe.index)
+        shown = min(limit, total_rows)
+        self.dataset_info.setText(f"{ref.shape_text} | Showing {shown} rows")
+        
+        # Keep old methods for backward compatibility
+        self._update_missing_summary()
+        self._update_imbalance_summary()
+    
+    def _on_run_analysis_clicked(self) -> None:
+        """Handle Run Analysis button click."""
+        if self._current_dataset_id:
+            self.analysis_requested.emit(self._current_dataset_id)
+
+    def _update_missing_summary(self) -> None:
+        if not self._current_dataset_id:
+            self.missing_summary.clear()
+            return
+        ref = self._datasets.get(self._current_dataset_id)
+        if ref is None:
+            return
+        missing = ref.dataframe.isna().sum()
+        total_rows = max(len(ref.dataframe.index), 1)
+        lines = []
+        for column, count in missing.items():
+            if count > 0:
+                percent = (count / total_rows) * 100
+                lines.append(f"{column}: {count} missing ({percent:.1f}%)")
+        if not lines:
+            lines = ["No missing values detected."]
+        self.missing_summary.setPlainText("\n".join(lines))
+
+    def get_dataset_config(self, dataset_id: str) -> Optional[Dict[str, Optional[str]]]:
+        """Get the current target column and problem type for a dataset from Data Inspector.
+        
+        Returns a dict with keys: 'target_column', 'problem_type'
+        Returns None if dataset not found or not configured.
+        """
+        if dataset_id not in self._datasets:
+            return None
+        
+        info = self._target_cache.get(dataset_id, {})
+        ref = self._datasets[dataset_id]
+        
+        # Get target column (prefer Data Inspector selection over dataset default)
+        target_column = info.get("column") or ref.target_column
+        
+        # Get problem type (prefer Data Inspector selection)
+        problem_type = info.get("problem_type")
+        if not problem_type:
+            # Fall back to dataset's analyzed problem type
+            problem_type = ref.problem_type
+        
+        # If still no problem type but we have a target, try to infer
+        if not problem_type and target_column and target_column in ref.dataframe.columns:
+            # Check if current problem combo has a manual selection
+            if dataset_id == self._current_dataset_id:
+                combo_value = self.problem_combo.currentData()
+                if combo_value and combo_value != "auto":
+                    problem_type = combo_value
+        
+        return {
+            "target_column": target_column,
+            "problem_type": problem_type,
+        }
+
+    def _update_imbalance_summary(self) -> None:
+        if not self._current_dataset_id:
+            self.imbalance_summary.clear()
+            return
+        ref = self._datasets.get(self._current_dataset_id)
+        if ref is None:
+            return
+        info = self._target_cache.get(self._current_dataset_id, {})
+        target = info.get("column") or ref.target_column
+        if not target or target not in ref.dataframe.columns:
+            self.imbalance_summary.setPlainText("Select a target feature to view class distribution.")
+            return
+        value_counts = ref.dataframe[target].value_counts(dropna=False)
+        total = max(int(value_counts.sum()), 1)
+        lines = [f"Target: {target}", ""]
+        for value, count in value_counts.items():
+            percent = (count / total) * 100
+            label = str(value)
+            lines.append(f"{label}: {count} ({percent:.1f}%)")
+        self.imbalance_summary.setPlainText("\n".join(lines))
+
+    def _update_warning(self, warning: Optional[str]) -> None:
+        self.warning_label.setText(warning or "")
+
+
+class NodePalette(QWidget):
+    node_activated = Signal(str)
+
+    def __init__(self, registry=None, show_search: bool = True) -> None:
+        super().__init__()
+        self.registry = registry or build_default_registry()
+        self.show_search = show_search
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        
+        # Search bar (if enabled)
+        if show_search:
+            search_layout = QHBoxLayout()
+            search_layout.setContentsMargins(8, 8, 8, 8)
+            self.search_edit = QLineEdit()
+            self.search_edit.setPlaceholderText("Search nodes...")
+            self.search_edit.textChanged.connect(self._filter_nodes)
+            search_layout.addWidget(self.search_edit)
+            layout.addLayout(search_layout)
+        
+        # Create scroll area
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        
+        # Content widget
+        content_widget = QWidget()
+        content_layout = QVBoxLayout(content_widget)
+        content_layout.setContentsMargins(8, 8, 8, 8)
+        content_layout.setSpacing(12)
+        
+        # Node Palette category
+        palette_group = QGroupBox("Node Palette")
+        palette_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        palette_group_layout = QVBoxLayout()
+        palette_group_layout.setContentsMargins(8, 20, 8, 8)
+        
+        self.tree = NodeTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.itemDoubleClicked.connect(self._handle_double_click)
+        palette_group_layout.addWidget(self.tree)
+        
+        palette_group.setLayout(palette_group_layout)
+        content_layout.addWidget(palette_group)
+        
+        content_layout.addStretch()
+        
+        scroll.setWidget(content_widget)
+        layout.addWidget(scroll, 1)
+        
+        self._all_items: Dict[str, QTreeWidgetItem] = {}  # Store all items for filtering
+        self._populate()
+
+    def _populate(self) -> None:
+        self.tree.clear()
+        self._all_items.clear()
+        categories = self.registry.list_by_category()
+        # Sort categories for consistent display (Testing should appear)
+        sorted_categories = sorted(categories.items())
+        for category, definitions in sorted_categories:
+            cat_item = QTreeWidgetItem([category])
+            self.tree.addTopLevelItem(cat_item)
+            self._all_items[category] = cat_item
+            # Sort definitions within category for consistent display
+            sorted_definitions = sorted(definitions, key=lambda d: d.display_name)
+            for definition in sorted_definitions:
+                node_item = QTreeWidgetItem([definition.display_name])
+                node_item.setData(0, Qt.UserRole, definition.type_name)
+                cat_item.addChild(node_item)
+                self._all_items[definition.type_name] = node_item
+            cat_item.setExpanded(True)
+    
+    def refresh(self) -> None:
+        """Refresh the palette to show newly registered nodes."""
+        self._populate()
+
+    def _filter_nodes(self, search_text: str) -> None:
+        """Filter nodes based on search text."""
+        search_lower = search_text.lower()
+        
+        # Show/hide items based on search
+        for item in self._all_items.values():
+            if item.parent() is None:  # Category item
+                # Check if any child matches
+                has_match = False
+                for i in range(item.childCount()):
+                    child = item.child(i)
+                    if search_lower in child.text(0).lower():
+                        child.setHidden(False)
+                        has_match = True
+                    else:
+                        child.setHidden(True)
+                item.setHidden(not has_match and search_text != "")
+            else:  # Node item
+                if search_lower in item.text(0).lower():
+                    item.setHidden(False)
+                else:
+                    item.setHidden(True)
+
+    def _handle_double_click(self, item: QTreeWidgetItem) -> None:
+        type_name = item.data(0, Qt.UserRole)
+        if type_name:
+            self.node_activated.emit(type_name)
+    
+    def focus_search(self) -> None:
+        """Focus the search box if it exists."""
+        if self.show_search and hasattr(self, 'search_edit'):
+            self.search_edit.setFocus()
+            self.search_edit.selectAll()
+
+
+@dataclass
+class PropertyField:
+    label: str
+    default: str
+    options: Optional[list[str]] = None
+    required: bool = False
+
+
+PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
+    "dataset": {
+        "target_column": PropertyField("Target Column", "", None, True),
+    },
+    "save_dataset": {
+        "dataset_name": PropertyField("Dataset Name", "Preprocessed Dataset", None, True),
+    },
+    "data_cleaner": {
+        "strategy": PropertyField(
+            "Cleaning Strategy",
+            "auto",
+            ["auto", "drop_rows", "mean", "median", "mode", "constant"],
+        ),
+        "fill_value": PropertyField("Fill Value (for constant)", ""),
+    },
+    "outlier_treatment": {
+        "strategy": PropertyField(
+            "Treatment Strategy",
+            "iqr",
+            ["percentile", "iqr", "zscore", "winsorize"],
+        ),
+        "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
+        "lower_percentile": PropertyField("Lower Percentile (for percentile method)", "1.0"),
+        "upper_percentile": PropertyField("Upper Percentile (for percentile method)", "99.0"),
+        "iqr_multiplier": PropertyField("IQR Multiplier (for IQR method)", "1.5"),
+        "zscore_threshold": PropertyField("Z-Score Threshold (for zscore method)", "3.0"),
+        "winsorize_limit": PropertyField("Winsorize Limit (for winsorize method)", "0.05"),
+    },
+    "distribution_transform": {
+        "transform_type": PropertyField(
+            "Transformation Type",
+            "log",
+            ["log", "sqrt", "boxcox", "yeojohnson"],
+        ),
+        "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
+    },
+    "categorical_normalize": {
+        "columns": PropertyField("Columns (comma-separated, leave empty for all categorical)", ""),
+        "case_handling": PropertyField(
+            "Case Handling",
+            "lower",
+            ["preserve", "lower", "upper", "title"],
+        ),
+        "strip_whitespace": PropertyField("Strip Whitespace", "true", ["true", "false"]),
+    },
+    "rare_category_consolidation": {
+        "columns": PropertyField("Columns (comma-separated, leave empty for all categorical)", ""),
+        "threshold_type": PropertyField(
+            "Threshold Type",
+            "count",
+            ["count", "percentage"],
+        ),
+        "threshold_value": PropertyField("Threshold Value", "5"),
+        "fallback_label": PropertyField("Fallback Label", "Other"),
+    },
+    "categorical_encoding": {
+        "encoding_method": PropertyField(
+            "Encoding Method",
+            "one_hot",
+            ["one_hot", "ordinal", "frequency", "hashing", "target"],
+        ),
+        "columns": PropertyField("Columns (comma-separated, leave empty for all categorical)", ""),
+        "handle_unknown": PropertyField("Handle Unknown", "error", ["error", "ignore", "use_encoded_value"]),
+        "hash_features": PropertyField("Hash Features (for hashing method)", "10"),
+    },
+    "feature_scaling": {
+        "scaling_method": PropertyField(
+            "Scaling Method",
+            "standard",
+            ["standard", "minmax", "robust", "maxabs"],
+        ),
+        "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
+        "exclude_binary": PropertyField("Exclude Binary Columns", "true", ["true", "false"]),
+    },
+    "train_test_split": {
+        "test_size": PropertyField("Test Size", "0.2"),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "data_split": {
+        "num_outputs": PropertyField("Number of Outputs", "2"),
+        "output_type": PropertyField("Output Type", "dataframe", ["dataframe", "train", "test"]),
+    },
+    "combine_models": {
+        "num_inputs": PropertyField("Number of Models", "2"),
+    },
+    "data_balancer": {
+        "method": PropertyField("Method", "select", ["select", "none", "smote"], True),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "random_forest": {
+        "n_estimators": PropertyField("Trees", "200"),
+        "max_depth": PropertyField("Max Depth", "", None, True),
+    },
+    "polynomial_regression": {
+        "degree": PropertyField("Polynomial Degree", "", None, True),
+        "include_bias": PropertyField("Include Bias", "true", ["true", "false"]),
+        "interaction_only": PropertyField("Interaction Only", "false", ["true", "false"]),
+    },
+    "svm": {
+        "kernel": PropertyField("Kernel", "rbf", ["rbf", "linear", "poly", "sigmoid"]),
+        "c": PropertyField("C (Regularization)", "1.0"),
+        "gamma": PropertyField("Gamma", "scale", ["scale", "auto"]),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "logistic_regression": {
+        "c": PropertyField("C (Regularization)", "1.0"),
+        "max_iter": PropertyField("Max Iterations", "1000"),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "linear_regression": {
+        "fit_intercept": PropertyField("Fit Intercept", "true", ["true", "false"]),
+    },
+    "gradient_boosting": {
+        "n_estimators": PropertyField("Estimators", "100"),
+        "learning_rate": PropertyField("Learning Rate", "0.1"),
+        "max_depth": PropertyField("Max Depth", "3"),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "adaboost": {
+        "n_estimators": PropertyField("Estimators", "50"),
+        "learning_rate": PropertyField("Learning Rate", "1.0"),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "knn": {
+        "n_neighbors": PropertyField("Number of Neighbors", "5"),
+        "weights": PropertyField("Weights", "uniform", ["uniform", "distance"]),
+    },
+    "naive_bayes": {
+        "alpha": PropertyField("Alpha (Smoothing)", "1.0"),
+    },
+    "kmeans": {
+        "n_clusters": PropertyField("Number of Clusters", "3"),
+        "random_state": PropertyField("Random State", "42"),
+        "max_iter": PropertyField("Max Iterations", "300"),
+    },
+    # Phase 1: Professional ML Nodes
+    "feature_encoder": {
+        "encoding_method": PropertyField("Encoding Method", "one_hot", ["one_hot", "label", "ordinal"]),
+        "columns": PropertyField("Columns to Encode (comma-separated, leave empty for auto)", ""),
+        "handle_unknown": PropertyField("Handle Unknown", "error", ["error", "ignore", "use_encoded_value"]),
+    },
+    "feature_selector": {
+        "method": PropertyField("Selection Method", "selectkbest", ["variance_threshold", "selectkbest", "rfe", "selectfrommodel"]),
+        "k": PropertyField("Number of Features (K)", "10"),
+        "threshold": PropertyField("Variance Threshold", "0.0"),
+    },
+    "hyperparameter_tuner": {
+        "tuning_method": PropertyField("Tuning Method", "grid_search", ["grid_search", "random_search"]),
+        "model_type": PropertyField("Model Type (Auto-detected)", "none", None),  # Auto-detected, not user-selectable
+        "cv_folds": PropertyField("CV Folds", "5"),
+        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "precision", "recall", "f1", "r2", "mse"]),
+        "n_iter": PropertyField("Random Search Iterations", "20"),
+    },
+    "cross_validator": {
+        "cv_method": PropertyField("CV Method", "kfold", ["kfold", "stratified"]),
+        "n_folds": PropertyField("Number of Folds", "5"),
+        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "precision", "recall", "f1", "r2", "mse"]),
+    },
+    "xgboost": {
+        "n_estimators": PropertyField("Number of Estimators", "100"),
+        "max_depth": PropertyField("Max Depth", "6"),
+        "learning_rate": PropertyField("Learning Rate", "0.1"),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    # Testing category nodes
+    "test_dataset": {
+        "dataset_id": PropertyField("Dataset", ""),
+    },
+    "predict": {
+        # No properties needed - uses inputs
+    },
+    "prediction_results": {
+        # No properties needed - uses inputs
+    },
+    "lightgbm": {
+        "n_estimators": PropertyField("Number of Estimators", "100"),
+        "max_depth": PropertyField("Max Depth", "-1"),
+        "learning_rate": PropertyField("Learning Rate", "0.1"),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "catboost": {
+        "n_estimators": PropertyField("Number of Estimators", "100"),
+        "max_depth": PropertyField("Max Depth", "6"),
+        "learning_rate": PropertyField("Learning Rate", "0.1"),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "shap_explainer": {
+        "explainer_type": PropertyField("Explainer Type", "tree", ["tree", "kernel", "linear"]),
+        "sample_size": PropertyField("Sample Size", "100"),
+    },
+    "data_validator": {
+        "checks": PropertyField("Checks to Perform (comma-separated)", "all", ["all", "missing", "duplicates", "outliers", "dtypes", "ranges"]),
+    },
+    "synthetic_input": {
+        "model_id": PropertyField("Model ID", "", None, True),
+        "model_name": PropertyField("Model Name", "", None, True),
+        "schema": PropertyField("Schema", "[]"),
+        "rows": PropertyField("Rows", "[]"),
+    },
+    "saved_model_ref": {
+        "model_id": PropertyField("Model ID", "", None, True),
+        "model_name": PropertyField("Model Name", "", None, True),
+    },
+    "scatter_plot": {
+        "x_column": PropertyField("X Column", ""),
+        "y_column": PropertyField("Y Column", ""),
+        "z_column": PropertyField("Z Column (for 3D)", ""),
+        "dimension": PropertyField("Dimension", "2d", ["2d", "3d"]),
+        "color_by": PropertyField("Color By Column", ""),
+        "title": PropertyField("Graph Title", "Scatter Plot"),
+        "x_label": PropertyField("X Axis Label", ""),
+        "y_label": PropertyField("Y Axis Label", ""),
+        "z_label": PropertyField("Z Axis Label", ""),
+        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
+        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
+        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
+        "point_color": PropertyField("Point Color", "#007acc"),
+        "point_size": PropertyField("Point Size", "5"),
+        "point_alpha": PropertyField("Point Transparency", "1.0"),
+        "line_color": PropertyField("Line Color", "#007acc"),
+        "line_width": PropertyField("Line Width", "1"),
+        "line_style": PropertyField("Line Style", "solid", ["solid", "dashed", "dotted", "dashdot"]),
+        "background_color": PropertyField("Background Color", "#1e1e1e"),
+        "grid_color": PropertyField("Grid Color", "#3e3e42"),
+        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
+        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
+        "x_scale": PropertyField("X Scale", "linear", ["linear", "log"]),
+        "y_scale": PropertyField("Y Scale", "linear", ["linear", "log"]),
+        "smoothing_enabled": PropertyField("Enable Smoothing", "false", ["true", "false"]),
+        "smoothing_method": PropertyField("Smoothing Method", "none", ["none", "moving_average", "exponential", "savgol", "gaussian", "custom"]),
+        "smoothing_window": PropertyField("Smoothing Window Size", "5"),
+        "smoothing_alpha": PropertyField("Exponential Smoothing Alpha", "0.3"),
+        "smoothing_polyorder": PropertyField("Savitzky-Golay Polynomial Order", "3"),
+        "smoothing_sigma": PropertyField("Gaussian Smoothing Sigma", "1.0"),
+        "smoothing_expression": PropertyField("Custom Smoothing Expression", ""),
+        "color_scheme": PropertyField("Color Scheme", "static", ["static", "gradient", "heatmap", "spectral", "viridis", "plasma"]),
+        "gradient_start": PropertyField("Gradient Start Color", "#007acc"),
+        "gradient_end": PropertyField("Gradient End Color", "#ff6b6b"),
+    },
+    "roc_curve": {
+        "title": PropertyField("Graph Title", "ROC Curve"),
+        "x_label": PropertyField("X Axis Label", "False Positive Rate"),
+        "y_label": PropertyField("Y Axis Label", "True Positive Rate"),
+        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
+        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
+        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
+        "curve_color": PropertyField("Curve Color", "#007acc"),
+        "diagonal_color": PropertyField("Diagonal Line Color", "#666666"),
+        "curve_width": PropertyField("Curve Width", "2"),
+        "point_color": PropertyField("Point Color", "#ff6b6b"),
+        "point_size": PropertyField("Point Size", "6"),
+        "background_color": PropertyField("Background Color", "#1e1e1e"),
+        "grid_color": PropertyField("Grid Color", "#3e3e42"),
+        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
+        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
+        "show_auc": PropertyField("Show AUC Value", "true", ["true", "false"]),
+        "smoothing_enabled": PropertyField("Enable Smoothing", "false", ["true", "false"]),
+        "smoothing_method": PropertyField("Smoothing Method", "none", ["none", "moving_average", "exponential", "savgol", "gaussian", "custom"]),
+        "smoothing_window": PropertyField("Smoothing Window Size", "5"),
+        "smoothing_alpha": PropertyField("Exponential Smoothing Alpha", "0.3"),
+        "smoothing_polyorder": PropertyField("Savitzky-Golay Polynomial Order", "3"),
+        "smoothing_sigma": PropertyField("Gaussian Smoothing Sigma", "1.0"),
+        "smoothing_expression": PropertyField("Custom Smoothing Expression", ""),
+        "color_scheme": PropertyField("Color Scheme", "static", ["static", "gradient", "heatmap", "spectral", "viridis", "plasma"]),
+        "gradient_start": PropertyField("Gradient Start Color", "#007acc"),
+        "gradient_end": PropertyField("Gradient End Color", "#ff6b6b"),
+    },
+    "pr_curve": {
+        "title": PropertyField("Graph Title", "Precision-Recall Curve"),
+        "x_label": PropertyField("X Axis Label", "Recall"),
+        "y_label": PropertyField("Y Axis Label", "Precision"),
+        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
+        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
+        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
+        "curve_color": PropertyField("Curve Color", "#007acc"),
+        "curve_width": PropertyField("Curve Width", "2"),
+        "point_color": PropertyField("Point Color", "#ff6b6b"),
+        "point_size": PropertyField("Point Size", "6"),
+        "background_color": PropertyField("Background Color", "#1e1e1e"),
+        "grid_color": PropertyField("Grid Color", "#3e3e42"),
+        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
+        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
+        "show_ap": PropertyField("Show AP Value", "true", ["true", "false"]),
+    },
+    "confusion_matrix_plot": {
+        "title": PropertyField("Graph Title", "Confusion Matrix"),
+        "x_label": PropertyField("X Axis Label", "Predicted"),
+        "y_label": PropertyField("Y Axis Label", "Actual"),
+        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
+        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
+        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
+        "colormap": PropertyField("Color Map", "Blues", ["Blues", "Reds", "Greens", "Greys", "Viridis", "Plasma", "Inferno", "Magma"]),
+        "show_values": PropertyField("Show Cell Values", "true", ["true", "false"]),
+        "value_color": PropertyField("Value Text Color", "#ffffff"),
+        "background_color": PropertyField("Background Color", "#1e1e1e"),
+        "grid_color": PropertyField("Grid Color", "#3e3e42"),
+        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
+    },
+    "feature_distribution": {
+        "features": PropertyField("Features (JSON array)", "[]"),
+        "plot_type": PropertyField("Plot Type", "histogram", ["histogram", "box", "violin"]),
+        "title": PropertyField("Graph Title", "Feature Distribution"),
+        "x_label": PropertyField("X Axis Label", "Value"),
+        "y_label": PropertyField("Y Axis Label", "Frequency"),
+        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
+        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
+        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
+        "bar_color": PropertyField("Bar Color", "#007acc"),
+        "bar_alpha": PropertyField("Bar Transparency", "0.7"),
+        "bins": PropertyField("Number of Bins", "30"),
+        "background_color": PropertyField("Background Color", "#1e1e1e"),
+        "grid_color": PropertyField("Grid Color", "#3e3e42"),
+        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
+        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
+    },
+    "correlation_heatmap": {
+        "title": PropertyField("Graph Title", "Correlation Heatmap"),
+        "x_label": PropertyField("X Axis Label", ""),
+        "y_label": PropertyField("Y Axis Label", ""),
+        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
+        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
+        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
+        "colormap": PropertyField("Color Map", "RdBu", ["RdBu", "Blues", "Reds", "Greens", "Greys", "Viridis", "Plasma", "Coolwarm"]),
+        "show_values": PropertyField("Show Cell Values", "true", ["true", "false"]),
+        "value_color": PropertyField("Value Text Color", "#ffffff"),
+        "background_color": PropertyField("Background Color", "#1e1e1e"),
+        "grid_color": PropertyField("Grid Color", "#3e3e42"),
+        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
+    },
+    "model_comparison": {
+        "title": PropertyField("Graph Title", "Model Comparison"),
+    },
+    "loss_curve": {
+        "title": PropertyField("Graph Title", "Loss Curve"),
+        "x_label": PropertyField("X Axis Label", "Epoch"),
+        "y_label": PropertyField("Y Axis Label", "Loss"),
+        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
+        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
+        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
+        "train_color": PropertyField("Training Color", "#007acc"),
+        "val_color": PropertyField("Validation Color", "#ff6b6b"),
+        "train_width": PropertyField("Training Line Width", "2"),
+        "val_width": PropertyField("Validation Line Width", "2"),
+        "train_style": PropertyField("Training Line Style", "solid", ["solid", "dashed", "dotted", "dashdot"]),
+        "val_style": PropertyField("Validation Line Style", "dashed", ["solid", "dashed", "dotted", "dashdot"]),
+        "background_color": PropertyField("Background Color", "#1e1e1e"),
+        "grid_color": PropertyField("Grid Color", "#3e3e42"),
+        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
+        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
+    },
+    "get_variable": {
+        "variable_name": PropertyField("Variable Name", "", None, True),
+        "default_value": PropertyField("Default Value (if not set)", ""),
+    },
+    "set_variable": {
+        "variable_name": PropertyField("Variable Name", "", None, True),
+    },
+    "increment_variable": {
+        "variable_name": PropertyField("Variable Name", "", None, True),
+        "increment": PropertyField("Increment Amount", "1"),
+    },
+    "expression": {
+        "expression": PropertyField("Expression (e.g., (a + b) * c > 10)", "", None, True),
+    },
+    "filter_rows": {
+        "filter_column": PropertyField("Column", "", None, False),
+        "filter_operator": PropertyField("Operator", ">", [">", "<", ">=", "<=", "==", "!=", "contains", "isin", "not_in"], False),
+        "filter_value": PropertyField("Value", "", None, False),
+        "condition": PropertyField("Condition Expression (Advanced)", "", None, False),
+    },
+    "branch": {
+        "condition": PropertyField("Condition Expression (optional if using condition port)", ""),
+    },
+    "for_loop": {
+        "loop_variable": PropertyField("Loop Variable Name", "item"),
+    },
+    # Phase 2: Data Transformation nodes
+    "select_columns": {
+        "columns": PropertyField("Columns (JSON array)", "[]", None, True),
+    },
+    "drop_columns": {
+        "columns": PropertyField("Columns to Drop (JSON array)", "[]", None, True),
+    },
+    "group_by": {
+        "group_by_columns": PropertyField("Group By Columns (JSON array)", "[]", None, True),
+        "aggregations": PropertyField("Aggregations (JSON object, e.g., {\"column\": \"mean\"})", "{}"),
+    },
+    "aggregate": {
+        "method": PropertyField("Aggregation Method", "mean", ["mean", "sum", "count", "min", "max", "std", "median"]),
+        "column": PropertyField("Column (leave empty for all numeric)", ""),
+    },
+    "create_column": {
+        "column_name": PropertyField("New Column Name", "", None, True),
+        "expression": PropertyField("Expression (e.g., age * 2 + income)", "", None, True),
+        "overwrite": PropertyField("Overwrite if Exists", "false", ["true", "false"]),
+    },
+    "rename_columns": {
+        "rename_mapping": PropertyField("Rename Mapping (JSON object, e.g., {\"old\": \"new\"})", "{}", None, True),
+    },
+    "sort": {
+        "sort_columns": PropertyField("Sort Columns (JSON array)", "[]", None, True),
+        "ascending": PropertyField("Ascending Order", "true", ["true", "false"]),
+    },
+    "join_merge": {
+        "join_type": PropertyField("Join Type", "inner", ["inner", "left", "right", "outer"]),
+        "on": PropertyField("Common Key Column (optional)", ""),
+        "left_on": PropertyField("Left DataFrame Key", ""),
+        "right_on": PropertyField("Right DataFrame Key", ""),
+    },
+    "pivot": {
+        "index": PropertyField("Index Column", "", None, True),
+        "columns": PropertyField("Columns Column", "", None, True),
+        "values": PropertyField("Values Column (optional)", ""),
+        "aggfunc": PropertyField("Aggregation Function", "mean", ["mean", "sum", "count", "min", "max", "first", "last"]),
+    },
+    # Phase 3: Advanced ML Operations
+    "grid_search": {
+        "model_type": PropertyField("Model Type", "random_forest", ["random_forest", "svm", "logistic_regression", "gradient_boosting", "knn"]),
+        "param_grid": PropertyField("Parameter Grid (JSON, e.g., {\"n_estimators\": [100, 200]})", "{}", None, True),
+        "cv_folds": PropertyField("CV Folds", "5"),
+        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "r2", "f1", "precision", "recall"]),
+    },
+    "random_search": {
+        "model_type": PropertyField("Model Type", "random_forest", ["random_forest", "svm", "logistic_regression", "gradient_boosting", "knn"]),
+        "param_distributions": PropertyField("Parameter Distributions (JSON)", "{}", None, True),
+        "n_iter": PropertyField("Number of Iterations", "10"),
+        "cv_folds": PropertyField("CV Folds", "5"),
+        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "r2", "f1", "precision", "recall"]),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "cross_validation": {
+        "model_type": PropertyField("Model Type", "random_forest", ["random_forest", "svm", "logistic_regression", "gradient_boosting", "knn"]),
+        "k_folds": PropertyField("K Folds", "5"),
+        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "r2", "f1", "precision", "recall"]),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "stratified_cv": {
+        "model_type": PropertyField("Model Type", "random_forest", ["random_forest", "svm", "logistic_regression", "gradient_boosting", "knn"]),
+        "k_folds": PropertyField("K Folds", "5"),
+        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "f1", "precision", "recall"]),
+        "random_state": PropertyField("Random State", "42"),
+    },
+    "model_comparison": {
+        "models": PropertyField("Models (JSON array, e.g., [\"random_forest\", \"svm\", \"logistic_regression\"])", "[]", None, True),
+        "metric": PropertyField("Comparison Metric", "accuracy", ["accuracy", "r2", "mae", "rmse"]),
+    },
+    "ensemble": {
+        "ensemble_type": PropertyField("Ensemble Type", "voting", ["voting", "stacking"]),
+        "models": PropertyField("Models (JSON array, e.g., [\"random_forest\", \"svm\"])", "[]", None, True),
+    },
+    "feature_selection": {
+        "method": PropertyField("Selection Method", "select_k_best", ["select_k_best", "rfe"]),
+        "k": PropertyField("Number of Features (K)", "10"),
+    },
+    "python_code": {
+        "editor_preference": PropertyField("Editor Preference", "Built-in", ["VS Code", "Cursor", "PyCharm", "Sublime Text", "Built-in"]),
+        "code": PropertyField("Python Code (set `df` and optionally `result`)", "# df is the incoming dataframe\\n# inputs is a dict of all inputs\\n# set `df` and `result` to return", None, True),
+    },
+    # Phase 5: Production Features - Error Handling
+    "try_catch": {
+        "enabled": PropertyField("Enabled", "true", ["true", "false"], False),
+    },
+    "retry": {
+        "max_retries": PropertyField("Max Retries", "3", None, True),
+        "retry_delay": PropertyField("Retry Delay (seconds)", "0.0", None, False),
+    },
+    "validate": {
+        "validation_rules": PropertyField("Validation Rules", "", None, False),
+    },
+    # Phase 5: Production Features - Debugging & Monitoring
+    "breakpoint": {
+        "condition": PropertyField("Condition (optional)", "", None, False),
+        "enabled": PropertyField("Enabled", "true", ["true", "false"], False),
+    },
+    "log": {
+        "message": PropertyField("Message", "Data logged", None, False),
+        "log_level": PropertyField("Log Level", "INFO", ["DEBUG", "INFO", "WARNING", "ERROR"], False),
+        "log_to_file": PropertyField("Log to File", "false", ["true", "false"], False),
+        "log_file_path": PropertyField("Log File Path", "pipeline.log", None, False),
+    },
+    "inspect": {
+        "show_summary": PropertyField("Show Summary", "true", ["true", "false"], False),
+    },
+    # Phase 5: Production Features - System Integration
+    "file_io": {
+        "operation": PropertyField("Operation", "read", ["read", "write", "append"], True),
+        "file_path": PropertyField("File Path", "", None, True),
+        "file_format": PropertyField("File Format", "csv", ["csv", "json", "excel", "parquet"], True),
+    },
+    "database": {
+        "db_type": PropertyField("Database Type", "sqlite", ["sqlite", "postgresql", "mysql"], True),
+        "connection_string": PropertyField("Connection String", "", None, True),
+        "query": PropertyField("SQL Query", "SELECT * FROM table", None, True),
+    },
+    "api_call": {
+        "url": PropertyField("URL", "https://api.example.com/data", None, True),
+        "method": PropertyField("HTTP Method", "GET", ["GET", "POST", "PUT", "DELETE"], True),
+        "headers": PropertyField("Headers (JSON)", "{}", None, False),
+        "body": PropertyField("Request Body (JSON)", "{}", None, False),
+    },
+}
+
+
+class WrappingLabel(QLabel):
+    """Label that wraps text and adjusts to available width like Unity Inspector."""
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setStyleSheet("""
+            QLabel {
+                color: #cccccc;
+                font-size: 12px;
+                padding: 2px 0px;
+                line-height: 1.4;
+            }
+        """)
+    
+    def minimumSizeHint(self) -> QSize:
+        """Return minimum size hint that allows wrapping."""
+        hint = super().minimumSizeHint()
+        # Allow narrower width for wrapping
+        hint.setWidth(min(100, hint.width()))
+        return hint
+
+
+class ResponsiveLineEdit(QLineEdit):
+    """Line edit that shows tooltip for long text and adjusts to width."""
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.textChanged.connect(self._update_tooltip)
+        self._update_tooltip()
+    
+    def _update_tooltip(self) -> None:
+        """Update tooltip to show full text if it's long."""
+        text = self.text()
+        if len(text) > 30:
+            self.setToolTip(text)
+        else:
+            self.setToolTip("")
+    
+    def setText(self, text: str) -> None:
+        """Override to update tooltip when text is set."""
+        super().setText(text)
+        self._update_tooltip()
+
+
+class CollapsibleGroupBox(QGroupBox):
+    """Group box that can be collapsed/expanded like Unity Inspector sections."""
+    def __init__(self, title: str = "", parent=None) -> None:
+        super().__init__(title, parent)
+        self.setCheckable(True)
+        self.setChecked(True)
+        self.setStyleSheet("""
+            QGroupBox {
+                font-weight: bold;
+                font-size: 12px;
+                color: #4ec9b0;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+                margin-top: 8px;
+                padding-top: 8px;
+                background-color: #252526;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 8px;
+                padding: 0 4px;
+                background-color: #1e1e1e;
+            }
+            QGroupBox::indicator {
+                width: 12px;
+                height: 12px;
+            }
+            QGroupBox::indicator:unchecked {
+                image: none;
+                border: 1px solid #3e3e42;
+                background-color: #2d2d30;
+                border-radius: 2px;
+            }
+            QGroupBox::indicator:checked {
+                image: none;
+                border: 1px solid #4ec9b0;
+                background-color: #4ec9b0;
+                border-radius: 2px;
+            }
+        """)
+        # Hide content when collapsed
+        self.toggled.connect(self._on_toggled)
+        self._content_widget = None
+    
+    def setContentWidget(self, widget: QWidget) -> None:
+        """Set the content widget that will be shown/hidden."""
+        self._content_widget = widget
+    
+    def _on_toggled(self, checked: bool) -> None:
+        """Handle collapse/expand toggle."""
+        if self._content_widget:
+            self._content_widget.setVisible(checked)
+        # Hide/show all child widgets in the layout
+        layout = self.layout()
+        if layout:
+            for i in range(layout.count()):
+                item = layout.itemAt(i)
+                if item and item.widget():
+                    item.widget().setVisible(checked)
+
+
+class PropertiesPanel(QWidget):
+    properties_changed = Signal(str, dict)
+    edit_samples_requested = Signal()
+    generate_graph_requested = Signal(str)  # Emits node_id
+
+    def __init__(self, graph_model: Any = None, dataset_manager: Any = None) -> None:
+        super().__init__()
+        self.graph_model = graph_model
+        self.dataset_manager = dataset_manager
+        self.setMinimumWidth(280)  # Reduced minimum width
+        self.setMaximumWidth(500)  # Set maximum width to prevent excessive expansion
+        
+        self.setObjectName("PropertiesPanelContainer")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        
+        # Header with Unity-style appearance
+        self.header = QLabel("Properties")
+        self.header.setStyleSheet("""
+            QLabel {
+                font-weight: bold;
+                font-size: 13px;
+                padding: 8px 12px;
+                color: #f2f2f2;
+                background-color: #2d2d30;
+                border-bottom: 1px solid #3e3e42;
+            }
+        """)
+        layout.addWidget(self.header)
+        
+        # Create scroll area with Unity-style styling
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("""
+            QScrollArea {
+                background-color: #1e1e1e;
+                border: none;
+            }
+            QScrollBar:vertical {
+                background-color: #1e1e1e;
+                width: 10px;
+                border: none;
+            }
+            QScrollBar::handle:vertical {
+                background-color: #424242;
+                min-height: 20px;
+                border-radius: 5px;
+                margin: 1px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background-color: #5a5a5a;
+            }
+        """)
+        
+        # Content widget
+        self.content_widget = QWidget()
+        self.content_layout = QVBoxLayout(self.content_widget)
+        self.content_layout.setContentsMargins(8, 8, 8, 8)
+        self.content_layout.setSpacing(8)  # Reduced spacing
+        
+        scroll.setWidget(self.content_widget)
+        layout.addWidget(scroll, 1)
+        
+        self._active_node: Optional[NodeInstance] = None
+        self._editors: Dict[str, QWidget] = {}
+        self._edit_samples_btn: Optional[QPushButton] = None
+        self._category_groups: Dict[str, CollapsibleGroupBox] = {}
+        self._main_form_layout: Optional[QFormLayout] = None
+
+    def _clear_content(self) -> None:
+        """Clear all widgets from content layout."""
+        while self.content_layout.count():
+            item = self.content_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._editors.clear()
+        self._edit_samples_btn = None
+        self._category_groups.clear()
+        self._main_form_layout = None
+    
+    def _get_form_layout(self, category: str = "General") -> QFormLayout:
+        """Get or create a form layout for a category."""
+        if category == "General" and self._main_form_layout:
+            return self._main_form_layout
+        
+        group = self._get_category_group(category)
+        # Get the content widget's layout
+        content_widget = group.findChild(QWidget)
+        if content_widget:
+            layout = content_widget.layout()
+            if isinstance(layout, QFormLayout):
+                if category == "General":
+                    self._main_form_layout = layout
+                return layout
+        
+        # Should not reach here, but create layout if needed
+        layout = QFormLayout()
+        layout.setSpacing(6)
+        layout.setContentsMargins(10, 12, 10, 8)
+        layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        if category == "General":
+            self._main_form_layout = layout
+        return layout
+    
+    def _add_form_row(self, layout: QFormLayout, label_text: str, widget: QWidget) -> None:
+        """Add a row to form layout with wrapping label (Unity-style)."""
+        label = WrappingLabel(label_text)
+        label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout.addRow(label, widget)
+    
+    def _get_category_group(self, category: str) -> CollapsibleGroupBox:
+        """Get or create a collapsible category group box (Unity-style)."""
+        if category not in self._category_groups:
+            group = CollapsibleGroupBox(category)
+            group.setCheckable(True)
+            group.setChecked(True)
+            
+            # Create content widget for the group
+            content_widget = QWidget()
+            layout = QFormLayout(content_widget)
+            layout.setSpacing(6)  # Tighter spacing
+            layout.setContentsMargins(10, 12, 10, 8)
+            layout.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            
+            # Set field growth policy to make controls expand
+            layout.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+            
+            group.setContentWidget(content_widget)
+            group_layout = QVBoxLayout(group)
+            group_layout.setContentsMargins(0, 0, 0, 0)
+            group_layout.addWidget(content_widget)
+            
+            self._category_groups[category] = group
+            self.content_layout.addWidget(group)
+        return self._category_groups[category]
+    
+    def _get_available_columns(self, node: NodeInstance) -> list[str]:
+        """Get available columns from connected dataframe input."""
+        if not self.graph_model or not self.dataset_manager:
+            return []
+        
+        columns = []
+        # Find dataframe input connection
+        for connection in self.graph_model.connections:
+            if connection.target_node == node.node_id and connection.target_port == "dataframe":
+                source_node = self.graph_model.nodes.get(connection.source_node)
+                if source_node and source_node.definition.type_name == "dataset":
+                    dataset_id = source_node.properties.get("dataset_id")
+                    if dataset_id:
+                        dataset = self.dataset_manager.get_dataset(dataset_id)
+                        if dataset:
+                            columns = list(dataset.dataframe.columns)
+                            break
+        return columns
+    
+    def _detect_connected_model_type(self, node: NodeInstance) -> Optional[str]:
+        """Detect model type from connected algorithm nodes."""
+        if not self.graph_model:
+            return None
+        
+        # Mapping from node type_name to model_type string
+        MODEL_TYPE_MAP = {
+            "random_forest": "random_forest",
+            "svm": "svm",
+            "logistic_regression": "logistic_regression",
+            "linear_regression": "linear_regression",
+            "gradient_boosting": "gradient_boosting",
+            "adaboost": "adaboost",
+            "knn": "knn",
+            "naive_bayes": "naive_bayes",
+            "polynomial_regression": "polynomial_regression",
+            "kmeans": "kmeans",
+        }
+        
+        # Check for connections to base_model input port
+        for connection in self.graph_model.connections:
+            if connection.target_node == node.node_id and connection.target_port == "base_model":
+                source_node = self.graph_model.nodes.get(connection.source_node)
+                if source_node:
+                    node_type = source_node.definition.type_name
+                    if node_type in MODEL_TYPE_MAP:
+                        return MODEL_TYPE_MAP[node_type]
+        
+        # Also check if any model node outputs to this node's input
+        # (in case the connection is made differently)
+        for connection in self.graph_model.connections:
+            if connection.target_node == node.node_id:
+                source_node = self.graph_model.nodes.get(connection.source_node)
+                if source_node and source_node.definition.type_name in MODEL_TYPE_MAP:
+                    # Check if this is a model output port
+                    for output_port in source_node.definition.outputs:
+                        if output_port.name == "model" and connection.source_port == "model":
+                            return MODEL_TYPE_MAP[source_node.definition.type_name]
+        
+        return None
+
+    def bind_node(self, node: Optional[NodeInstance]) -> None:
+        self._active_node = node
+        self._clear_content()
+        
+        if not node:
+            self.header.setText("Properties")
+            return
+        self.header.setText(node.definition.display_name)
+        schema = PROPERTY_SCHEMAS.get(node.definition.type_name, {})
+        
+        # Special handling for dataset and test_dataset nodes
+        if node.definition.type_name in ("dataset", "test_dataset"):
+            form_layout = self._get_form_layout()
+            # Create dataset dropdown
+            dataset_combo = QComboBox()
+            dataset_combo.addItem("-- Select Dataset --", "")
+            
+            if self.dataset_manager:
+                datasets = self.dataset_manager.list_datasets()
+                current_dataset_id = node.properties.get("dataset_id", "")
+                for ref in datasets:
+                    display_text = f"{ref.name} ({ref.shape_text})"
+                    dataset_combo.addItem(display_text, ref.dataset_id)
+                    if ref.dataset_id == current_dataset_id:
+                        dataset_combo.setCurrentIndex(dataset_combo.count() - 1)
+            
+            def handle_dataset_change(index: int) -> None:
+                dataset_id = dataset_combo.itemData(index)
+                if dataset_id:
+                    node.properties["dataset_id"] = dataset_id
+                    self.properties_changed.emit(node.node_id, dict(node.properties))
+            
+            dataset_combo.currentIndexChanged.connect(handle_dataset_change)
+            dataset_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(form_layout, "Dataset:", dataset_combo)
+            self._editors["dataset_id"] = dataset_combo
+            return
+        
+        # Special handling for filter_rows node
+        if node.definition.type_name == "filter_rows":
+            self._build_filter_rows_ui(node, schema)
+            return
+        
+        # Special handling for preprocessing nodes with conditional properties
+        if node.definition.type_name in ("outlier_treatment", "distribution_transform", "categorical_normalize", 
+                                         "rare_category_consolidation", "categorical_encoding", "feature_scaling"):
+            self._build_preprocessing_node_ui(node, schema)
+            return
+        
+        # Get default form layout for backward compatibility
+        form_layout = self._get_form_layout()
+        
+        # Special handling for synthetic_input nodes
+        if node.definition.type_name == "synthetic_input":
+            form_layout = self._get_form_layout("Model Information")
+            # Show model_id and model_name as read-only or simple fields
+            for key in ["model_id", "model_name"]:
+                if key in schema:
+                    field = schema[key]
+                    current_value = node.properties.get(key, field.default)
+                    editor = ResponsiveLineEdit(current_value)
+                    editor.setReadOnly(True)
+                    editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                    label_text = f"{field.label}{' *' if field.required else ''}"
+                    self._add_form_row(form_layout, label_text, editor)
+                    self._editors[key] = editor
+            
+            # Show feature schema if available
+            schema_raw = node.properties.get("schema", "[]")
+            try:
+                feature_schema = json.loads(schema_raw)
+                if feature_schema:
+                    features_text = "\n".join([f"• {spec.get('name', 'Unknown')} ({spec.get('kind', 'unknown')})" for spec in feature_schema])
+                    features_label = QLabel(features_text)
+                    features_label = WrappingLabel(features_text)
+                    features_label.setStyleSheet("color: #bbbbbb; font-size: 11px; padding: 5px;")
+                    features_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+                    self._add_form_row(form_layout, "Features:", features_label)
+                    self._editors["_features_display"] = features_label
+            except (json.JSONDecodeError, AttributeError):
+                pass
+            
+            # Add Edit Samples button instead of showing schema/rows as JSON
+            self._edit_samples_btn = QPushButton("Edit Samples...")
+            self._edit_samples_btn.clicked.connect(self.edit_samples_requested.emit)
+            self._edit_samples_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(form_layout, "Input Data:", self._edit_samples_btn)
+            return
+        
+        # Special handling for visualization nodes
+        viz_node_types = ["scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot", 
+                         "feature_distribution", "correlation_heatmap", "loss_curve"]
+        if node.definition.type_name in viz_node_types:
+            self._build_visualization_ui(node, schema)
+            return
+        
+        # Legacy handling for feature_distribution (should not reach here if above works)
+        if node.definition.type_name == "feature_distribution":
+            form_layout = self._get_form_layout("Feature Selection")
+            
+            # Single column drag-and-drop widget
+            features_drop = ColumnDropWidget("Drop feature column here")
+            features_value = node.properties.get("features", "")
+            # Handle both JSON array format and single column name
+            if features_value:
+                try:
+                    features_json = json.loads(features_value) if isinstance(features_value, str) else features_value
+                    if isinstance(features_json, list) and len(features_json) > 0:
+                        # Take first feature if it's an array
+                        features_drop.set_column(str(features_json[0]))
+                    elif isinstance(features_json, str):
+                        features_drop.set_column(features_json)
+                except (json.JSONDecodeError, TypeError):
+                    # Treat as single column name
+                    features_drop.set_column(features_value)
+            
+            features_drop.column_dropped.connect(lambda col: self._handle_column_drop("features", col))
+            form_layout.addRow("Feature Column:", features_drop)
+            self._editors["features"] = features_drop
+            
+            # Regular properties
+            for key, field in schema.items():
+                if key == "features":
+                    continue  # Handled above with ColumnDropWidget
+                current_value = node.properties.get(key, field.default)
+                if field.options:
+                    editor = QComboBox()
+                    editor.addItems(field.options)
+                    if current_value not in field.options:
+                        editor.addItem(current_value)
+                    editor.setCurrentText(current_value)
+                    editor.currentTextChanged.connect(lambda value, key=key: self._handle_choice_change(key, value))
+                else:
+                    editor = ResponsiveLineEdit(current_value)
+                    editor.editingFinished.connect(lambda key=key, widget=editor: self._handle_text_change(key, widget))
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors[key] = editor
+            
+            # Add Generate Graph button
+            generate_btn = QPushButton("Generate Graph")
+            generate_btn.clicked.connect(lambda: self._generate_graph_requested(node.node_id))
+            generate_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            label = WrappingLabel("")
+            label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            form_layout.addRow(label, generate_btn)
+            self._editors["_generate_btn"] = generate_btn
+            return
+
+        # Special handling for python_code node (improved code editor)
+        if node.definition.type_name == "python_code":
+            # Editor Selection
+            editor_layout = self._get_form_layout("Editor Settings")
+            editor_combo = QComboBox()
+            editor_combo.addItems(["VS Code", "Cursor", "PyCharm", "Sublime Text", "Built-in"])
+            editor_pref = node.properties.get("editor_preference", "Built-in")
+            if editor_pref in ["VS Code", "Cursor", "PyCharm", "Sublime Text", "Built-in"]:
+                editor_combo.setCurrentText(editor_pref)
+            editor_combo.currentTextChanged.connect(lambda value: self._handle_choice_change("editor_preference", value))
+            editor_layout.addRow("Preferred Editor:", editor_combo)
+            self._editors["editor_preference"] = editor_combo
+            
+            # Open in External Editor button
+            open_external_btn = QPushButton("Open in External Editor")
+            open_external_btn.clicked.connect(lambda: self._open_in_external_editor(node))
+            editor_layout.addRow("", open_external_btn)
+            self._editors["_open_external_btn"] = open_external_btn
+            
+            # Code Editor Section
+            code_layout = self._get_form_layout("Custom Code")
+            code_value = node.properties.get("code", "")
+            
+            # Add header info label
+            header_info = QLabel(
+                "Code will be wrapped with headers/footers automatically.\n"
+                "Available variables: df (dataframe), inputs (dict), np (numpy), pd (pandas), variables (VariableStore)"
+            )
+            header_info.setWordWrap(True)
+            header_info.setStyleSheet("color: #888888; font-size: 11px; padding: 8px; background-color: #2d2d30; border-radius: 4px;")
+            code_layout.addRow("", header_info)
+            
+            # Improved code editor with better styling
+            code_editor = QTextEdit()
+            code_editor.setPlainText(code_value)
+            code_editor.setPlaceholderText(
+                "# Your custom code here\n"
+                "# df: incoming dataframe\n"
+                "# inputs: dict of all inputs\n"
+                "# np: numpy, pd: pandas\n"
+                "# variables: VariableStore for pipeline variables\n"
+                "# Set 'df' to modify dataframe, 'result' to return a value"
+            )
+            # Better styling for code editor
+            code_editor.setStyleSheet("""
+                QTextEdit {
+                    background-color: #1e1e1e;
+                    color: #d4d4d4;
+                    font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+                    font-size: 12px;
+                    border: 1px solid #3e3e42;
+                    border-radius: 4px;
+                    padding: 8px;
+                    selection-background-color: #264f78;
+                }
+                QTextEdit:focus {
+                    border: 1px solid #007acc;
+                }
+            """)
+            code_editor.setMinimumHeight(300)
+            
+            def update_code():
+                # Ensure code has proper headers/footers
+                code = code_editor.toPlainText()
+                node.properties["code"] = code
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            
+            code_editor.textChanged.connect(update_code)
+            code_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self._add_form_row(code_layout, "Code:", code_editor)
+            self._editors["code"] = code_editor
+            
+            # Show generated wrapper code
+            wrapper_info = QLabel("Code will be automatically wrapped with input/output handling")
+            wrapper_info.setWordWrap(True)
+            wrapper_info.setStyleSheet("color: #4ec9b0; font-size: 10px; padding: 4px;")
+            code_layout.addRow("", wrapper_info)
+            return
+        
+        # Special handling for hyperparameter_tuner node (auto-detect model type from connections)
+        if node.definition.type_name == "hyperparameter_tuner":
+            form_layout = self._get_form_layout("Hyperparameter Tuning")
+            
+            # Auto-detect model type from connected nodes
+            detected_model_type = self._detect_connected_model_type(node)
+            if detected_model_type:
+                # Update the node's model_type property
+                node.properties["model_type"] = detected_model_type
+            
+            # Show model_type as read-only (auto-detected)
+            model_type_value = node.properties.get("model_type", "none")
+            model_type_label = QLabel(detected_model_type if detected_model_type else "No model connected")
+            model_type_label.setStyleSheet("color: #4ec9b0; font-weight: bold; padding: 4px;")
+            if not detected_model_type:
+                model_type_label.setStyleSheet("color: #888888; font-style: italic; padding: 4px;")
+            form_layout.addRow("Model Type (Auto-detected):", model_type_label)
+            self._editors["model_type"] = model_type_label
+            
+            # Add other properties normally
+            for prop_name, prop_field in schema.items():
+                if prop_name != "model_type":  # Skip model_type as it's auto-detected
+                    current_value = node.properties.get(prop_name, prop_field.default)
+                    if prop_field.options:
+                        editor = QComboBox()
+                        editor.addItems(prop_field.options)
+                        if current_value not in prop_field.options:
+                            editor.addItem(current_value)
+                        editor.setCurrentText(current_value)
+                        editor.currentTextChanged.connect(lambda value, key=prop_name: self._handle_choice_change(key, value))
+                        editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                        label_text = f"{prop_field.label}{' *' if prop_field.required else ''}"
+                        self._add_form_row(form_layout, label_text, editor)
+                        self._editors[prop_name] = editor
+                    else:
+                        editor = ResponsiveLineEdit(current_value)
+                        editor.editingFinished.connect(lambda key=prop_name, widget=editor: self._handle_text_change(key, widget))
+                        label_text = f"{prop_field.label}{' *' if prop_field.required else ''}"
+                        editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                        self._add_form_row(form_layout, label_text, editor)
+                        self._editors[prop_name] = editor
+            return
+        
+        # Special handling for log node (multiline message editor)
+        if node.definition.type_name == "log":
+            form_layout = self._get_form_layout("Log Settings")
+            message_value = node.properties.get("message", "")
+            message_editor = QTextEdit()
+            message_editor.setPlainText(message_value)
+            message_editor.setPlaceholderText("Enter log message")
+            message_editor.setMaximumHeight(80)
+            def update_message():
+                node.properties["message"] = message_editor.toPlainText()
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            message_editor.textChanged.connect(update_message)
+            message_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+            self._add_form_row(form_layout, "Message:", message_editor)
+            self._editors["message"] = message_editor
+            # Add other properties normally
+            for prop_name, prop_field in schema.items():
+                if prop_name != "message":
+                    self._add_property_field(node, prop_name, prop_field, form_layout)
+            return
+        
+        # Special handling for database node (multiline SQL query editor)
+        if node.definition.type_name == "database":
+            form_layout = self._get_form_layout("Database Settings")
+            # Add all properties except query first
+            for prop_name, prop_field in schema.items():
+                if prop_name != "query":
+                    self._add_property_field(node, prop_name, prop_field, form_layout)
+            # Add query as multiline editor
+            query_value = node.properties.get("query", "")
+            query_editor = QTextEdit()
+            query_editor.setPlainText(query_value)
+            query_editor.setPlaceholderText("Enter SQL query")
+            query_editor.setMinimumHeight(120)
+            def update_query():
+                node.properties["query"] = query_editor.toPlainText()
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            query_editor.textChanged.connect(update_query)
+            query_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+            self._add_form_row(form_layout, "Query:", query_editor)
+            self._editors["query"] = query_editor
+            return
+        
+        # Special handling for api_call node (multiline headers and body editors)
+        if node.definition.type_name == "api_call":
+            form_layout = self._get_form_layout("API Settings")
+            # Add basic properties first
+            for prop_name, prop_field in schema.items():
+                if prop_name not in ["headers", "body"]:
+                    self._add_property_field(node, prop_name, prop_field, form_layout)
+            
+            # Add headers as multiline editor
+            headers_value = node.properties.get("headers", "{}")
+            headers_editor = QTextEdit()
+            headers_editor.setPlainText(headers_value)
+            headers_editor.setPlaceholderText('{"Content-Type": "application/json"}')
+            headers_editor.setMaximumHeight(80)
+            def update_headers():
+                node.properties["headers"] = headers_editor.toPlainText()
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            headers_editor.textChanged.connect(update_headers)
+            headers_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+            self._add_form_row(form_layout, "Headers (JSON):", headers_editor)
+            self._editors["headers"] = headers_editor
+            
+            # Add body as multiline editor
+            body_value = node.properties.get("body", "{}")
+            body_editor = QTextEdit()
+            body_editor.setPlainText(body_value)
+            body_editor.setPlaceholderText('{"key": "value"}')
+            body_editor.setMaximumHeight(100)
+            def update_body():
+                node.properties["body"] = body_editor.toPlainText()
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            body_editor.textChanged.connect(update_body)
+            body_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+            self._add_form_row(form_layout, "Body (JSON):", body_editor)
+            self._editors["body"] = body_editor
+            return
+        
+        # Regular property handling for other node types
+        form_layout = self._get_form_layout()
+        for key, field in schema.items():
+            # Check if this is a column field that should use drag-and-drop
+            is_column_field = any(col_key in key.lower() for col_key in ["column", "feature", "group_by"])
+            # Skip if it's an array field that we want to convert to single column
+            if key in ("group_by_columns", "features") and "json array" in field.label.lower():
+                # Convert to single column drop widget
+                column_drop = ColumnDropWidget(f"Drop {field.label.replace('(JSON array)', '').strip().lower()} here")
+                current_value = node.properties.get(key, "")
+                # Handle JSON array format
+                if current_value:
+                    try:
+                        value_json = json.loads(current_value) if isinstance(current_value, str) else current_value
+                        if isinstance(value_json, list) and len(value_json) > 0:
+                            column_drop.set_column(str(value_json[0]))
+                        elif isinstance(value_json, str):
+                            column_drop.set_column(value_json)
+                    except (json.JSONDecodeError, TypeError):
+                        column_drop.set_column(str(current_value))
+                column_drop.column_dropped.connect(lambda col, k=key: self._handle_column_drop(k, col))
+                label_text = field.label.replace("(JSON array)", "").strip()
+                if field.required:
+                    label_text += " *"
+                column_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                self._add_form_row(form_layout, f"{label_text}:", column_drop)
+                self._editors[key] = column_drop
+                continue
+            
+            current_value = node.properties.get(key, field.default)
+            if field.options:
+                editor = QComboBox()
+                editor.addItems(field.options)
+                if current_value not in field.options:
+                    editor.addItem(current_value)
+                editor.setCurrentText(current_value)
+                editor.currentTextChanged.connect(lambda value, key=key: self._handle_choice_change(key, value))
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors[key] = editor
+            else:
+                editor = ResponsiveLineEdit(current_value)
+                editor.editingFinished.connect(lambda key=key, widget=editor: self._handle_text_change(key, widget))
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors[key] = editor
+
+    def _handle_text_change(self, key: str, editor: QLineEdit) -> None:
+        if not self._active_node:
+            return
+        self._active_node.properties[key] = editor.text()
+        self.properties_changed.emit(self._active_node.node_id, dict(self._active_node.properties))
+
+    def _handle_multiline_change(self, key: str, editor: QTextEdit) -> None:
+        if not self._active_node:
+            return
+        self._active_node.properties[key] = editor.toPlainText()
+        self.properties_changed.emit(self._active_node.node_id, dict(self._active_node.properties))
+
+    def _handle_choice_change(self, key: str, value: str) -> None:
+        if not self._active_node:
+            return
+        self._active_node.properties[key] = value
+        self.properties_changed.emit(self._active_node.node_id, dict(self._active_node.properties))
+    
+    def _build_visualization_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
+        """Build comprehensive UI for visualization nodes with all customization options."""
+        node_type = node.definition.type_name
+        
+        # Data Configuration Section
+        data_layout = self._get_form_layout("Data Configuration")
+        
+        if node_type == "scatter_plot":
+            # X Column
+            x_drop = ColumnDropWidget("Drop X-axis column here")
+            x_col = node.properties.get("x_column", "")
+            if x_col:
+                x_drop.set_column(x_col)
+            x_drop.column_dropped.connect(lambda col: self._handle_column_drop("x_column", col))
+            x_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(data_layout, "X Column:", x_drop)
+            self._editors["x_column"] = x_drop
+            
+            # Y Column
+            y_drop = ColumnDropWidget("Drop Y-axis column here")
+            y_col = node.properties.get("y_column", "")
+            if y_col:
+                y_drop.set_column(y_col)
+            y_drop.column_dropped.connect(lambda col: self._handle_column_drop("y_column", col))
+            y_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(data_layout, "Y Column:", y_drop)
+            self._editors["y_column"] = y_drop
+            
+            # Z Column (for 3D)
+            z_drop = ColumnDropWidget("Drop Z-axis column here (optional)")
+            z_col = node.properties.get("z_column", "")
+            if z_col:
+                z_drop.set_column(z_col)
+            z_drop.column_dropped.connect(lambda col: self._handle_column_drop("z_column", col))
+            z_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(data_layout, "Z Column:", z_drop)
+            self._editors["z_column"] = z_drop
+            
+            # Color By Column
+            color_drop = ColumnDropWidget("Drop column to color by (optional)")
+            color_col = node.properties.get("color_by", "")
+            if color_col:
+                color_drop.set_column(color_col)
+            color_drop.column_dropped.connect(lambda col: self._handle_column_drop("color_by", col))
+            color_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(data_layout, "Color By:", color_drop)
+            self._editors["color_by"] = color_drop
+        
+        elif node_type == "feature_distribution":
+            features_drop = ColumnDropWidget("Drop feature column here")
+            features_value = node.properties.get("features", "")
+            if features_value:
+                try:
+                    features_json = json.loads(features_value) if isinstance(features_value, str) else features_value
+                    if isinstance(features_json, list) and len(features_json) > 0:
+                        features_drop.set_column(str(features_json[0]))
+                    elif isinstance(features_json, str):
+                        features_drop.set_column(features_json)
+                except (json.JSONDecodeError, TypeError):
+                    features_drop.set_column(features_value)
+            features_drop.column_dropped.connect(lambda col: self._handle_column_drop("features", col))
+            features_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(data_layout, "Feature Column:", features_drop)
+            self._editors["features"] = features_drop
+        
+        # Title and Labels Section
+        labels_layout = self._get_form_layout("Title & Labels")
+        if "title" in schema:
+            self._add_property_editor(node, "title", schema.get("title"), labels_layout)
+        if "x_label" in schema:
+            self._add_property_editor(node, "x_label", schema.get("x_label"), labels_layout)
+        if "y_label" in schema:
+            self._add_property_editor(node, "y_label", schema.get("y_label"), labels_layout)
+        if "z_label" in schema:
+            self._add_property_editor(node, "z_label", schema.get("z_label"), labels_layout)
+        
+        # Axes Configuration Section
+        axes_layout = self._get_form_layout("Axes Configuration")
+        if "invert_x" in schema:
+            self._add_property_editor(node, "invert_x", schema.get("invert_x"), axes_layout)
+        if "invert_y" in schema:
+            self._add_property_editor(node, "invert_y", schema.get("invert_y"), axes_layout)
+        if "swap_axes" in schema:
+            self._add_property_editor(node, "swap_axes", schema.get("swap_axes"), axes_layout)
+        if "x_scale" in schema:
+            self._add_property_editor(node, "x_scale", schema.get("x_scale"), axes_layout)
+        if "y_scale" in schema:
+            self._add_property_editor(node, "y_scale", schema.get("y_scale"), axes_layout)
+        
+        # Colors Section
+        colors_layout = self._get_form_layout("Colors")
+        color_properties = [k for k in schema.keys() if "color" in k.lower() and k not in ("color_by", "colormap")]
+        for key in color_properties:
+            self._add_property_editor(node, key, schema.get(key), colors_layout)
+        if "colormap" in schema:
+            self._add_property_editor(node, "colormap", schema.get("colormap"), colors_layout)
+        
+        # Styling Section
+        style_layout = self._get_form_layout("Styling")
+        style_properties = [k for k in schema.keys() if any(term in k.lower() for term in ["width", "size", "alpha", "style", "bins"])]
+        for key in style_properties:
+            self._add_property_editor(node, key, schema.get(key), style_layout)
+        
+        # Display Options Section
+        display_layout = self._get_form_layout("Display Options")
+        display_properties = [k for k in schema.keys() if any(term in k.lower() for term in ["visible", "show", "grid", "legend"])]
+        for key in display_properties:
+            self._add_property_editor(node, key, schema.get(key), display_layout)
+        
+        # Smoothing Section
+        smoothing_layout = self._get_form_layout("Smoothing")
+        smoothing_enabled = node.properties.get("smoothing_enabled", "false").lower() == "true"
+        smoothing_method = node.properties.get("smoothing_method", "none")
+        smoothing_properties = [k for k in schema.keys() if k.startswith("smoothing_")]
+        
+        # Enable/Disable smoothing checkbox
+        if "smoothing_enabled" in schema:
+            self._add_property_editor(node, "smoothing_enabled", schema.get("smoothing_enabled"), smoothing_layout)
+        
+        # Method selection
+        if "smoothing_method" in schema:
+            method_editor = self._add_property_editor(node, "smoothing_method", schema.get("smoothing_method"), smoothing_layout)
+            # Connect to update visibility
+            if isinstance(method_editor, QComboBox):
+                method_editor.currentTextChanged.connect(lambda: self._update_smoothing_ui_visibility(node, smoothing_layout, schema))
+        
+        # Conditional properties based on method
+        if smoothing_enabled and smoothing_method != "none":
+            if smoothing_method in ("moving_average", "savgol"):
+                if "smoothing_window" in schema:
+                    self._add_property_editor(node, "smoothing_window", schema.get("smoothing_window"), smoothing_layout)
+            if smoothing_method == "exponential":
+                if "smoothing_alpha" in schema:
+                    self._add_property_editor(node, "smoothing_alpha", schema.get("smoothing_alpha"), smoothing_layout)
+            if smoothing_method == "savgol":
+                if "smoothing_polyorder" in schema:
+                    self._add_property_editor(node, "smoothing_polyorder", schema.get("smoothing_polyorder"), smoothing_layout)
+            if smoothing_method == "gaussian":
+                if "smoothing_sigma" in schema:
+                    self._add_property_editor(node, "smoothing_sigma", schema.get("smoothing_sigma"), smoothing_layout)
+            if smoothing_method == "custom":
+                if "smoothing_expression" in schema:
+                    # Custom expression as multiline editor
+                    expr_value = node.properties.get("smoothing_expression", "")
+                    expr_editor = QTextEdit()
+                    expr_editor.setPlainText(expr_value)
+                    expr_editor.setPlaceholderText("Enter custom smoothing expression (e.g., np.convolve(y, np.ones(5)/5, mode='valid'))")
+                    expr_editor.setMaximumHeight(100)
+                    expr_editor.setStyleSheet("""
+                        QTextEdit {
+                            background-color: #1e1e1e;
+                            color: #d4d4d4;
+                            font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+                            font-size: 11px;
+                            border: 1px solid #3e3e42;
+                            border-radius: 4px;
+                            padding: 6px;
+                        }
+                    """)
+                    def update_expr():
+                        node.properties["smoothing_expression"] = expr_editor.toPlainText()
+                        self.properties_changed.emit(node.node_id, dict(node.properties))
+                    expr_editor.textChanged.connect(update_expr)
+                    expr_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+                    self._add_form_row(smoothing_layout, "Custom Expression:", expr_editor)
+                    self._editors["smoothing_expression"] = expr_editor
+        
+        # Dynamic Colors Section
+        dynamic_colors_layout = self._get_form_layout("Dynamic Colors")
+        dynamic_color_properties = [k for k in schema.keys() if k in ("color_scheme", "gradient_start", "gradient_end")]
+        for key in dynamic_color_properties:
+            self._add_property_editor(node, key, schema.get(key), dynamic_colors_layout)
+        
+        # Add remaining properties to General
+        general_layout = self._get_form_layout("General")
+        handled_keys = {"x_column", "y_column", "z_column", "color_by", "features", "title", 
+                       "x_label", "y_label", "z_label", "invert_x", "invert_y", "swap_axes",
+                       "x_scale", "y_scale"} | set(color_properties) | set(style_properties) | set(display_properties) | set(smoothing_properties) | set(dynamic_color_properties)
+        for key, field in schema.items():
+            if key not in handled_keys:
+                self._add_property_editor(node, key, field, general_layout)
+        
+        # Add Generate Graph button
+        generate_btn = QPushButton("Generate Graph")
+        generate_btn.clicked.connect(lambda: self._generate_graph_requested(node.node_id))
+        generate_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        label = WrappingLabel("")
+        label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        general_layout.addRow(label, generate_btn)
+        self._editors["_generate_btn"] = generate_btn
+    
+    def _add_property_editor(self, node: NodeInstance, key: str, field: Optional[PropertyField], layout: QFormLayout) -> Optional[QWidget]:
+        """Add a property editor widget to the layout with Unity-style responsive design. Returns the editor widget."""
+        if not field:
+            return None
+        
+        current_value = node.properties.get(key, field.default)
+        label_text = f"{field.label}{' *' if field.required else ''}"
+        
+        # Create wrapping label for long text
+        label = WrappingLabel(label_text)
+        label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        
+        # Color picker for color properties
+        if "color" in key.lower() and key != "color_by" and key != "colormap":
+            color_picker = ColorPickerWidget(current_value if current_value else field.default)
+            color_picker.color_changed.connect(lambda color, k=key: self._handle_color_change(k, color))
+            color_picker.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            layout.addRow(label, color_picker)
+            self._editors[key] = color_picker
+            return color_picker
+        
+        # ComboBox for options
+        if field.options:
+            editor = QComboBox()
+            editor.addItems(field.options)
+            if current_value not in field.options:
+                editor.addItem(current_value)
+            editor.setCurrentText(current_value)
+            editor.currentTextChanged.connect(lambda value, k=key: self._handle_choice_change(k, value))
+            editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            layout.addRow(label, editor)
+            self._editors[key] = editor
+            return editor
+        
+        # Numeric inputs
+        if any(key.endswith(suffix) for suffix in ["_size", "_width", "_alpha", "bins", "_window", "_sigma"]):
+            try:
+                num_value = float(current_value) if current_value else float(field.default)
+                if key.endswith("_alpha"):
+                    editor = QDoubleSpinBox()
+                    editor.setRange(0.0, 1.0)
+                    editor.setSingleStep(0.1)
+                    editor.setDecimals(2)
+                elif key.endswith("_sigma"):
+                    editor = QDoubleSpinBox()
+                    editor.setRange(0.1, 10.0)
+                    editor.setSingleStep(0.1)
+                    editor.setDecimals(2)
+                else:
+                    editor = QSpinBox()
+                    editor.setRange(1, 1000)
+                editor.setValue(int(num_value) if isinstance(editor, QSpinBox) else num_value)
+                editor.valueChanged.connect(lambda value, k=key: self._handle_numeric_change(k, value))
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                layout.addRow(label, editor)
+                self._editors[key] = editor
+                return editor
+            except (ValueError, TypeError):
+                pass
+        
+        # Boolean/Checkbox for true/false options
+        if field.options and len(field.options) == 2 and set(field.options) == {"true", "false"}:
+            editor = QCheckBox()
+            editor.setChecked(current_value.lower() == "true" if current_value else field.default.lower() == "true")
+            editor.toggled.connect(lambda checked, k=key: self._handle_choice_change(k, "true" if checked else "false"))
+            layout.addRow(label, editor)
+            self._editors[key] = editor
+            return editor
+        
+        # For long text fields, use QTextEdit with limited height
+        text_value = str(current_value) if current_value else field.default
+        if len(text_value) > 50 or "\n" in text_value:
+            # Use QTextEdit for long text with word wrapping
+            editor = QTextEdit()
+            editor.setPlainText(text_value)
+            editor.setMaximumHeight(80)
+            editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+            editor.setStyleSheet("""
+                QTextEdit {
+                    background-color: #3c3c3c;
+                    color: #cccccc;
+                    border: 1px solid #5a5a5a;
+                    border-radius: 3px;
+                    padding: 4px;
+                    font-size: 11px;
+                }
+                QTextEdit:focus {
+                    border: 1px solid #007acc;
+                }
+            """)
+            editor.textChanged.connect(lambda: self._handle_multiline_change(key, editor))
+            layout.addRow(label, editor)
+            self._editors[key] = editor
+            return editor
+        
+        # Default: responsive line edit with tooltip for long text
+        editor = ResponsiveLineEdit(text_value)
+        editor.editingFinished.connect(lambda k=key, w=editor: self._handle_text_change(k, w))
+        editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout.addRow(label, editor)
+        self._editors[key] = editor
+        return editor
+    
+    def _update_smoothing_ui_visibility(self, node: NodeInstance, layout: QFormLayout, schema: Dict[str, PropertyField]) -> None:
+        """Update visibility of smoothing properties based on method selection."""
+        # This will be called when smoothing method changes
+        # Rebuild the smoothing section
+        pass
+    
+    def _handle_color_change(self, key: str, color: str) -> None:
+        """Handle color picker change."""
+        if not self._active_node:
+            return
+        self._active_node.properties[key] = color
+        self.properties_changed.emit(self._active_node.node_id, dict(self._active_node.properties))
+    
+    def _handle_numeric_change(self, key: str, value: float | int) -> None:
+        """Handle numeric input change."""
+        if not self._active_node:
+            return
+        self._active_node.properties[key] = str(value)
+        self.properties_changed.emit(self._active_node.node_id, dict(self._active_node.properties))
+    
+    def _handle_column_drop(self, key: str, column_name: str) -> None:
+        """Handle column drop for graph nodes."""
+        if not self._active_node:
+            return
+        # Store as simple string, not JSON array
+        self._active_node.properties[key] = column_name
+        self.properties_changed.emit(self._active_node.node_id, dict(self._active_node.properties))
+    
+    def _handle_filter_column_drop(self, node: NodeInstance, column_name: str) -> None:
+        """Handle column drop for filter_rows node."""
+        if not self._active_node or self._active_node.node_id != node.node_id:
+            return
+        node.properties["filter_column"] = column_name
+        # Update condition if operator and value are already set
+        if node.properties.get("filter_operator") and node.properties.get("filter_value"):
+            self._update_filter_condition(node)
+        else:
+            self.properties_changed.emit(node.node_id, dict(node.properties))
+    
+    def _build_filter_rows_ui(self, node: NodeInstance, schema: Dict[str, Any]) -> None:
+        """Build UI for filter_rows node with column drag-and-drop and operator selection."""
+        form_layout = self._get_form_layout("Filter Settings")
+        
+        # Column drag-and-drop widget
+        column_drop = ColumnDropWidget("Drop column here to filter")
+        current_col = node.properties.get("filter_column", "")
+        if current_col:
+            column_drop.set_column(current_col)
+        column_drop.column_dropped.connect(lambda col: self._handle_filter_column_drop(node, col))
+        column_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._add_form_row(form_layout, "Column:", column_drop)
+        self._editors["filter_column"] = column_drop
+        
+        # Operator dropdown
+        operator_combo = QComboBox()
+        operators = [">", "<", ">=", "<=", "==", "!=", "contains", "isin", "not_in"]
+        operator_combo.addItems(operators)
+        current_op = node.properties.get("filter_operator", ">")
+        if current_op in operators:
+            operator_combo.setCurrentText(current_op)
+        else:
+            operator_combo.setCurrentText(">")
+        operator_combo.currentTextChanged.connect(lambda: self._update_filter_condition(node))
+        operator_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._add_form_row(form_layout, "Operator:", operator_combo)
+        self._editors["filter_operator"] = operator_combo
+        
+        # Value input
+        value_edit = ResponsiveLineEdit(node.properties.get("filter_value", ""))
+        value_edit.setPlaceholderText("Enter value to compare")
+        value_edit.editingFinished.connect(lambda: self._update_filter_condition(node))
+        value_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._add_form_row(form_layout, "Value:", value_edit)
+        self._editors["filter_value"] = value_edit
+        
+        # Advanced condition (optional)
+        adv_form = self._get_form_layout("Advanced")
+        condition_edit = ResponsiveLineEdit(node.properties.get("condition", ""))
+        condition_edit.setPlaceholderText("Advanced: Custom expression (e.g., age > 18 and income < 50000)")
+        condition_edit.editingFinished.connect(lambda: self._handle_filter_condition_change(node, condition_edit.text()))
+        condition_edit.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._add_form_row(adv_form, "Custom Expression:", condition_edit)
+        self._editors["condition"] = condition_edit
+    
+    def _build_preprocessing_node_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
+        """Build UI for preprocessing nodes with conditional property visibility."""
+        form_layout = self._get_form_layout("Configuration")
+        node_type = node.definition.type_name
+        
+        # Add all properties from schema, with conditional visibility where needed
+        strategy_editor = None
+        encoding_editor = None
+        strategy_widgets = {}
+        strategy_rows = {}
+        hash_features_editor = None
+        hash_row_idx = None
+        
+        # First pass: add all properties
+        for key, field in schema.items():
+            editor = self._add_property_editor(node, key, field, form_layout)
+            if editor:
+                # Store editors for conditional visibility
+                if node_type == "outlier_treatment" and key == "strategy":
+                    strategy_editor = editor
+                elif node_type == "outlier_treatment" and key in ["lower_percentile", "upper_percentile", "iqr_multiplier", "zscore_threshold", "winsorize_limit"]:
+                    strategy_widgets[key] = editor
+                    # Find row index
+                    for i in range(form_layout.rowCount()):
+                        item = form_layout.itemAt(i, QFormLayout.FieldRole)
+                        if item and item.widget() == editor:
+                            strategy_rows[key] = i
+                            break
+                elif node_type == "categorical_encoding" and key == "encoding_method":
+                    encoding_editor = editor
+                elif node_type == "categorical_encoding" and key == "hash_features":
+                    hash_features_editor = editor
+                    # Find row index
+                    for i in range(form_layout.rowCount()):
+                        item = form_layout.itemAt(i, QFormLayout.FieldRole)
+                        if item and item.widget() == editor:
+                            hash_row_idx = i
+                            break
+        
+        # Second pass: set initial visibility and connect signals for conditional properties
+        if node_type == "outlier_treatment" and strategy_editor and isinstance(strategy_editor, QComboBox):
+            strategy = node.properties.get("strategy", "iqr")
+            
+            def update_outlier_visibility():
+                strategy = strategy_editor.currentText()
+                for key, widget in strategy_widgets.items():
+                    visible = False
+                    if key in ["lower_percentile", "upper_percentile"]:
+                        visible = strategy == "percentile"
+                    elif key == "iqr_multiplier":
+                        visible = strategy == "iqr"
+                    elif key == "zscore_threshold":
+                        visible = strategy == "zscore"
+                    elif key == "winsorize_limit":
+                        visible = strategy == "winsorize"
+                    
+                    widget.setVisible(visible)
+                    # Also hide/show the label
+                    if key in strategy_rows:
+                        row_idx = strategy_rows[key]
+                        label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                        if label_item and label_item.widget():
+                            label_item.widget().setVisible(visible)
+            
+            # Set initial visibility
+            for key, widget in strategy_widgets.items():
+                visible = False
+                if key in ["lower_percentile", "upper_percentile"]:
+                    visible = strategy == "percentile"
+                elif key == "iqr_multiplier":
+                    visible = strategy == "iqr"
+                elif key == "zscore_threshold":
+                    visible = strategy == "zscore"
+                elif key == "winsorize_limit":
+                    visible = strategy == "winsorize"
+                widget.setVisible(visible)
+                if key in strategy_rows:
+                    row_idx = strategy_rows[key]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(visible)
+            
+            # Connect signal
+            strategy_editor.currentTextChanged.connect(update_outlier_visibility)
+        
+        elif node_type == "categorical_encoding" and encoding_editor and hash_features_editor and isinstance(encoding_editor, QComboBox):
+            def update_encoding_visibility():
+                method = encoding_editor.currentText()
+                visible = method == "hashing"
+                hash_features_editor.setVisible(visible)
+                if hash_row_idx is not None:
+                    label_item = form_layout.itemAt(hash_row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(visible)
+            
+            encoding_editor.currentTextChanged.connect(update_encoding_visibility)
+            # Set initial visibility
+            method = node.properties.get("encoding_method", "one_hot")
+            update_encoding_visibility()
+    
+    def _update_filter_condition(self, node: NodeInstance) -> None:
+        """Update condition expression from filter components."""
+        if not self._active_node or self._active_node.node_id != node.node_id:
+            return
+        
+        column = self._editors.get("filter_column")
+        operator = self._editors.get("filter_operator")
+        value = self._editors.get("filter_value")
+        
+        if not (column and operator and value):
+            return
+        
+        # Get column name from ColumnDropWidget
+        col_val = column.get_column() if isinstance(column, ColumnDropWidget) else (column.currentData() if isinstance(column, QComboBox) else node.properties.get("filter_column", ""))
+        op_val = operator.currentText() if isinstance(operator, QComboBox) else ""
+        val_val = value.text() if isinstance(value, QLineEdit) else ""
+        
+        if not col_val or not op_val:
+            return
+        
+        # Build condition expression
+        if op_val == "contains":
+            condition = f"{col_val}.str.contains('{val_val}')"
+        elif op_val == "isin":
+            # Convert comma-separated values to list
+            vals = [v.strip() for v in val_val.split(",")]
+            vals_str = ", ".join([f"'{v}'" for v in vals])
+            condition = f"{col_val} in [{vals_str}]"
+        elif op_val == "not_in":
+            vals = [v.strip() for v in val_val.split(",")]
+            vals_str = ", ".join([f"'{v}'" for v in vals])
+            condition = f"{col_val} not in [{vals_str}]"
+        else:
+            # Try to parse value as number, otherwise treat as string
+            try:
+                float(val_val)
+                condition = f"{col_val} {op_val} {val_val}"
+            except ValueError:
+                condition = f"{col_val} {op_val} '{val_val}'"
+        
+        node.properties["filter_column"] = col_val
+        node.properties["filter_operator"] = op_val
+        node.properties["filter_value"] = val_val
+        node.properties["condition"] = condition
+        
+        # Update advanced condition field if it exists
+        if "condition" in self._editors:
+            cond_edit = self._editors["condition"]
+            if isinstance(cond_edit, QLineEdit):
+                cond_edit.setText(condition)
+        
+        self.properties_changed.emit(node.node_id, dict(node.properties))
+    
+    def _handle_filter_condition_change(self, node: NodeInstance, condition: str) -> None:
+        """Handle manual condition expression change."""
+        if not self._active_node or self._active_node.node_id != node.node_id:
+            return
+        node.properties["condition"] = condition
+        self.properties_changed.emit(node.node_id, dict(node.properties))
+    
+    def _generate_graph_requested(self, node_id: str) -> None:
+        """Handle generate graph button click."""
+        self.generate_graph_requested.emit(node_id)
+    
+    def _open_in_external_editor(self, node: NodeInstance) -> None:
+        """Open code in external editor (VS Code, Cursor, etc.)."""
+        import tempfile
+        import os
+        import subprocess
+        import platform
+        
+        editor_pref = node.properties.get("editor_preference", "Built-in")
+        code = node.properties.get("code", "")
+        
+        # Create temporary file
+        temp_file = tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False)
+        temp_file.write(code)
+        temp_file.close()
+        
+        try:
+            system = platform.system()
+            editor_commands = {
+                "VS Code": ["code"],
+                "Cursor": ["cursor"],
+                "PyCharm": ["pycharm"],
+                "Sublime Text": ["subl"],
+            }
+            
+            if editor_pref in editor_commands and editor_pref != "Built-in":
+                cmd = editor_commands[editor_pref] + [temp_file.name]
+                if system == "Windows":
+                    subprocess.Popen(cmd, shell=True)
+                else:
+                    subprocess.Popen(cmd)
+                
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.information(
+                    self,
+                    "External Editor",
+                    f"Code opened in {editor_pref}.\n\n"
+                    f"File: {temp_file.name}\n\n"
+                    "Save changes in the external editor, then copy back to this node."
+                )
+            else:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(
+                    self,
+                    "Editor Not Found",
+                    f"Could not open {editor_pref}.\n\n"
+                    "Please ensure the editor is installed and available in PATH, "
+                    "or use the built-in editor."
+                )
+        except Exception as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Error", f"Could not open external editor: {e}")
+
+
+class SingleModelMetricsWidget(QWidget):
+    """Widget to display metrics for a single model."""
+    
+    def __init__(self) -> None:
+        super().__init__()
+        self.setStyleSheet("background-color: #1e1e1e;")
+        
+        # Main scroll area
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setStyleSheet("""
+            QScrollArea {
+                border: none;
+                background-color: #1e1e1e;
+            }
+            QScrollBar:vertical {
+                background-color: transparent;
+                width: 8px;
+                border: none;
+            }
+            QScrollBar::handle:vertical {
+                background-color: rgba(128, 128, 128, 0.4);
+                border-radius: 4px;
+                min-height: 20px;
+                margin: 2px 1px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background-color: rgba(128, 128, 128, 0.7);
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+                background: transparent;
+                height: 0px;
+            }
+        """)
+        
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(20, 20, 20, 20)
+        layout.setSpacing(16)
+        
+        # Model info header - minimal
+        header_container = QWidget()
+        header_container.setStyleSheet("background-color: transparent;")
+        info_layout = QHBoxLayout(header_container)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.setSpacing(12)
+        
+        # Mode indicator with icon
+        mode_icon_widget = icon_label("model_training", size=14, color="#888888")
+        info_layout.addWidget(mode_icon_widget)
+        
+        self.mode_label = QLabel("Mode: --")
+        self.mode_label.setStyleSheet("""
+            color: #cccccc;
+            font-size: 12px;
+            font-weight: 500;
+        """)
+        info_layout.addWidget(self.mode_label)
+        
+        info_layout.addStretch()
+        layout.addWidget(header_container)
+        
+        # Separator
+        separator = QFrame()
+        separator.setFrameShape(QFrame.HLine)
+        separator.setStyleSheet("color: #3e3e42; max-height: 1px;")
+        layout.addWidget(separator)
+
+        # Classification metrics section
+        self.classification_widget = QWidget()
+        class_layout = QVBoxLayout(self.classification_widget)
+        class_layout.setContentsMargins(0, 0, 0, 0)
+        class_layout.setSpacing(16)
+        
+        # Accuracy metric - minimal display
+        accuracy_container = QWidget()
+        accuracy_container.setStyleSheet("""
+            QWidget {
+                background-color: #252526;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+            }
+        """)
+        accuracy_layout = QHBoxLayout(accuracy_container)
+        accuracy_layout.setContentsMargins(16, 12, 16, 12)
+        accuracy_layout.setSpacing(12)
+        
+        accuracy_icon_widget = icon_label("accuracy", size=16, color="#888888")
+        accuracy_layout.addWidget(accuracy_icon_widget)
+        
+        accuracy_title = QLabel("Accuracy")
+        accuracy_title.setStyleSheet("""
+            color: #cccccc;
+            font-size: 12px;
+            font-weight: 500;
+        """)
+        accuracy_layout.addWidget(accuracy_title)
+        
+        accuracy_layout.addStretch()
+        
+        self.accuracy_label = QLabel("--")
+        self.accuracy_label.setStyleSheet("""
+            color: #e0e0e0;
+                font-size: 13px;
+            font-weight: 600;
+        """)
+        accuracy_layout.addWidget(self.accuracy_label)
+        
+        class_layout.addWidget(accuracy_container)
+
+        # Classification Report section
+        report_container = QWidget()
+        report_container.setStyleSheet("""
+            QWidget {
+                background-color: #252526;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+            }
+        """)
+        report_layout = QVBoxLayout(report_container)
+        report_layout.setContentsMargins(16, 12, 16, 16)
+        report_layout.setSpacing(10)
+        
+        report_header = QWidget()
+        report_header.setStyleSheet("background-color: transparent;")
+        report_header_layout = QHBoxLayout(report_header)
+        report_header_layout.setContentsMargins(0, 0, 0, 0)
+        report_header_layout.setSpacing(8)
+        
+        report_icon_widget = icon_label("assessment", size=14, color="#888888")
+        report_header_layout.addWidget(report_icon_widget)
+        
+        report_title = QLabel("Classification Report")
+        report_title.setStyleSheet("""
+            color: #cccccc;
+            font-size: 12px;
+            font-weight: 500;
+        """)
+        report_header_layout.addWidget(report_title)
+        report_header_layout.addStretch()
+        report_layout.addWidget(report_header)
+        
+        self.report_table = QTableWidget()
+        self.report_table.setColumnCount(4)
+        self.report_table.setHorizontalHeaderLabels(["Label", "Precision", "Recall", "F1-score"])
+        self.report_table.horizontalHeader().setStretchLastSection(True)
+        self.report_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.report_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.report_table.setAlternatingRowColors(True)
+        self.report_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.report_table.setStyleSheet("""
+            QTableWidget {
+                border: none;
+                background-color: #1e1e1e;
+                gridline-color: #2d2d30;
+            }
+            QTableWidget::item {
+                padding: 8px;
+                color: #e0e0e0;
+                border: none;
+                font-size: 12px;
+            }
+            QTableWidget::item:alternate {
+                background-color: #252526;
+            }
+            QHeaderView::section {
+                background-color: #2d2d30;
+                color: #cccccc;
+                padding: 8px;
+                border: none;
+                border-bottom: 1px solid #3e3e42;
+                font-weight: 500;
+                font-size: 11px;
+            }
+        """)
+        self.report_table.setMinimumHeight(150)
+        report_layout.addWidget(self.report_table)
+        class_layout.addWidget(report_container)
+        
+        # Confusion Matrix section
+        confusion_container = QWidget()
+        confusion_container.setStyleSheet("""
+            QWidget {
+                background-color: #252526;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+            }
+        """)
+        confusion_layout = QVBoxLayout(confusion_container)
+        confusion_layout.setContentsMargins(16, 12, 16, 16)
+        confusion_layout.setSpacing(10)
+        
+        confusion_header = QWidget()
+        confusion_header.setStyleSheet("background-color: transparent;")
+        confusion_header_layout = QHBoxLayout(confusion_header)
+        confusion_header_layout.setContentsMargins(0, 0, 0, 0)
+        confusion_header_layout.setSpacing(8)
+        
+        confusion_icon_widget = icon_label("confusion_matrix", size=14, color="#888888")
+        confusion_header_layout.addWidget(confusion_icon_widget)
+        
+        confusion_title = QLabel("Confusion Matrix")
+        confusion_title.setStyleSheet("""
+            color: #cccccc;
+            font-size: 12px;
+            font-weight: 500;
+        """)
+        confusion_header_layout.addWidget(confusion_title)
+        confusion_header_layout.addStretch()
+        confusion_layout.addWidget(confusion_header)
+        
+        self.confusion_table = QTableWidget()
+        self.confusion_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.confusion_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.confusion_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.confusion_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.confusion_table.setStyleSheet("""
+            QTableWidget {
+                border: none;
+                background-color: #1e1e1e;
+                gridline-color: #3e3e42;
+            }
+            QTableWidget::item {
+                padding: 10px;
+                color: #e0e0e0;
+                font-size: 12px;
+                font-weight: 500;
+                text-align: center;
+            }
+            QHeaderView::section {
+                background-color: #2d2d30;
+                color: #cccccc;
+                padding: 8px;
+                border: none;
+                border-bottom: 1px solid #3e3e42;
+                border-right: 1px solid #3e3e42;
+                font-weight: 500;
+                font-size: 11px;
+                min-width: 50px;
+            }
+        """)
+        self.confusion_table.setMinimumSize(350, 250)
+        confusion_layout.addWidget(self.confusion_table)
+        class_layout.addWidget(confusion_container)
+        
+        layout.addWidget(self.classification_widget)
+
+        # Regression metrics section
+        self.regression_widget = QWidget()
+        reg_layout = QVBoxLayout(self.regression_widget)
+        reg_layout.setContentsMargins(0, 0, 0, 0)
+        reg_layout.setSpacing(12)
+        
+        # Individual metric cards
+        metrics_list = [
+            ("MAE", "Mean Absolute Error", "▬"),
+            ("MSE", "Mean Squared Error", "▬"),
+            ("RMSE", "Root Mean Squared Error", "▬"),
+            ("R²", "R-squared Score", "▬"),
+        ]
+        
+        self.regression_labels = {}
+        for metric_key, metric_name, icon in metrics_list:
+            metric_container = QWidget()
+            metric_container.setStyleSheet("""
+                QWidget {
+                    background-color: #252526;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+            }
+            """)
+            metric_layout = QHBoxLayout(metric_container)
+            metric_layout.setContentsMargins(16, 10, 16, 10)
+            metric_layout.setSpacing(12)
+            
+            # Map metric to icon
+            icon_map = {
+                "MAE": "analytics",
+                "MSE": "analytics",
+                "RMSE": "analytics",
+                "R²": "trending_up"
+            }
+            icon_key = icon_map.get(metric_key, "analytics")
+            metric_icon_widget = icon_label(icon_key, size=14, color="#888888")
+            metric_layout.addWidget(metric_icon_widget)
+            
+            metric_title = QLabel(metric_name)
+            metric_title.setStyleSheet("""
+                color: #cccccc;
+                font-size: 12px;
+                font-weight: 500;
+            """)
+            metric_layout.addWidget(metric_title)
+            
+            metric_layout.addStretch()
+            
+            metric_value = QLabel("--")
+            metric_value.setStyleSheet("""
+                color: #e0e0e0;
+                font-size: 12px;
+                font-weight: 500;
+        """)
+            metric_layout.addWidget(metric_value)
+            self.regression_labels[metric_key] = metric_value
+            
+            reg_layout.addWidget(metric_container)
+        
+        layout.addWidget(self.regression_widget)
+        self.regression_widget.hide()
+        
+        # Clustering metrics section
+        self.clustering_widget = QWidget()
+        cluster_layout = QVBoxLayout(self.clustering_widget)
+        cluster_layout.setContentsMargins(0, 0, 0, 0)
+        cluster_layout.setSpacing(12)
+        
+        # Silhouette score
+        silhouette_container = QWidget()
+        silhouette_container.setStyleSheet("""
+            QWidget {
+                background-color: #252526;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+            }
+        """)
+        silhouette_layout = QHBoxLayout(silhouette_container)
+        silhouette_layout.setContentsMargins(16, 12, 16, 12)
+        silhouette_layout.setSpacing(12)
+        
+        silhouette_icon_widget = icon_label("analytics", size=16, color="#888888")
+        silhouette_layout.addWidget(silhouette_icon_widget)
+        
+        silhouette_title = QLabel("Silhouette Score")
+        silhouette_title.setStyleSheet("""
+            color: #cccccc;
+            font-size: 12px;
+            font-weight: 500;
+        """)
+        silhouette_layout.addWidget(silhouette_title)
+        
+        silhouette_layout.addStretch()
+        
+        self.silhouette_label = QLabel("--")
+        self.silhouette_label.setStyleSheet("""
+            color: #e0e0e0;
+            font-size: 12px;
+            font-weight: 500;
+        """)
+        silhouette_layout.addWidget(self.silhouette_label)
+        
+        cluster_layout.addWidget(silhouette_container)
+        
+        layout.addWidget(self.clustering_widget)
+        self.clustering_widget.hide()
+        
+        # Set scroll content
+        scroll.setWidget(content)
+        
+        # Main layout
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.addWidget(scroll)
+
+    def show_metrics(self, metrics: Dict[str, Any]) -> None:
+        self.report_table.setRowCount(0)
+        self.confusion_table.setRowCount(0)
+        self.confusion_table.setColumnCount(0)
+        
+        if not metrics:
+            self.mode_label.setText("Mode: --")
+            self.accuracy_label.setText("--")
+            self.classification_widget.show()
+            self.regression_widget.hide()
+            self.clustering_widget.hide()
+            return
+
+        # Check if this is a prediction result (not training metrics)
+        is_custom_prediction = metrics.get("is_custom_prediction", False)
+        if is_custom_prediction:
+            # Display prediction results
+            self._show_predictions(metrics)
+            return
+
+        problem_type = metrics.get("problem_type", "classification")
+        self.mode_label.setText(f"Mode: {problem_type.title()}")
+        
+        if problem_type == "clustering":
+            self.classification_widget.hide()
+            self.regression_widget.hide()
+            self.clustering_widget.show()
+            silhouette = metrics.get("silhouette_score")
+            if silhouette is not None:
+                self.silhouette_label.setText(f"{silhouette:.4f}")
+            else:
+                self.silhouette_label.setText("--")
+        elif problem_type == "regression":
+            self.classification_widget.hide()
+            self.regression_widget.show()
+            self.clustering_widget.hide()
+            self.regression_labels["MAE"].setText(f"{metrics.get('mae', 0):.4f}" if metrics.get('mae') is not None else "--")
+            self.regression_labels["MSE"].setText(f"{metrics.get('mse', 0):.4f}" if metrics.get('mse') is not None else "--")
+            self.regression_labels["RMSE"].setText(f"{metrics.get('rmse', 0):.4f}" if metrics.get('rmse') is not None else "--")
+            self.regression_labels["R²"].setText(f"{metrics.get('r2', 0):.4f}" if metrics.get('r2') is not None else "--")
+        else:
+            self.classification_widget.show()
+            self.regression_widget.hide()
+            self.clustering_widget.hide()
+            accuracy = metrics.get("accuracy")
+            if accuracy is not None:
+                self.accuracy_label.setText(f"{accuracy:.3f}")
+            else:
+                self.accuracy_label.setText("--")
+
+            report_dict: Dict[str, Dict[str, float]] = metrics.get("report", {})
+            rows = [
+                (label, values)
+                for label, values in report_dict.items()
+                if isinstance(values, dict) and label.lower() != "accuracy"
+            ]
+            self.report_table.setRowCount(len(rows))
+            for row_idx, (label, values) in enumerate(rows):
+                self.report_table.setItem(row_idx, 0, QTableWidgetItem(str(label)))
+                self.report_table.setItem(row_idx, 1, QTableWidgetItem(f"{values.get('precision', 0):.3f}"))
+                self.report_table.setItem(row_idx, 2, QTableWidgetItem(f"{values.get('recall', 0):.3f}"))
+                self.report_table.setItem(row_idx, 3, QTableWidgetItem(f"{values.get('f1-score', 0):.3f}"))
+
+            matrix = metrics.get("confusion_matrix")
+            if matrix and isinstance(matrix, list):
+                rows = len(matrix)
+                cols = len(matrix[0]) if rows else 0
+                self.confusion_table.setRowCount(rows)
+                self.confusion_table.setColumnCount(cols)
+                
+                # Set column and row headers
+                labels = metrics.get("labels", [])
+                if labels and len(labels) >= rows:
+                    # Use provided labels
+                    header_labels = [str(l) for l in labels[:rows]]
+                else:
+                    # Generate default labels
+                    header_labels = [f"Class {i}" for i in range(rows)]
+                
+                self.confusion_table.setHorizontalHeaderLabels(header_labels)
+                self.confusion_table.setVerticalHeaderLabels(header_labels)
+                
+                # Populate matrix - minimal color coding
+                max_val = max(max(row) for row in matrix) if matrix else 1
+                for i in range(rows):
+                    for j in range(cols):
+                        value = matrix[i][j]
+                        item = QTableWidgetItem(str(value))
+                        item.setTextAlignment(Qt.AlignCenter)
+                        
+                        # Subtle color coding: slightly lighter for diagonal
+                        if i == j:
+                            # Correct predictions - subtle highlight
+                            intensity = int(40 + (20 * value / max_val)) if max_val > 0 else 40
+                            item.setBackground(QColor(40 + intensity, 40 + intensity, 40 + intensity))
+                            item.setForeground(QColor(230, 230, 230))
+                        else:
+                            # Incorrect predictions - default
+                            item.setBackground(QColor(30, 30, 30))
+                            item.setForeground(QColor(200, 200, 200))
+                        
+                        self.confusion_table.setItem(i, j, item)
+                
+                # Resize columns to fit content but keep minimums
+                self.confusion_table.resizeColumnsToContents()
+                self.confusion_table.resizeRowsToContents()
+                
+                # Ensure minimum cell size for visibility
+                for i in range(rows):
+                    self.confusion_table.setRowHeight(i, max(40, self.confusion_table.rowHeight(i)))
+                for j in range(cols):
+                    self.confusion_table.setColumnWidth(j, max(60, self.confusion_table.columnWidth(j)))
+            else:
+                self.confusion_table.setRowCount(0)
+                self.confusion_table.setColumnCount(0)
+    
+    def _show_predictions(self, prediction_data: Dict[str, Any]) -> None:
+        """Display prediction results for custom dataset predictions."""
+        # Hide all metric widgets
+        self.classification_widget.hide()
+        self.regression_widget.hide()
+        self.clustering_widget.hide()
+        
+        # Update mode label
+        model_name = prediction_data.get("model_name", "Model")
+        dataset_name = prediction_data.get("dataset_name", "Custom Dataset")
+        self.mode_label.setText(f"Predictions: {model_name} on {dataset_name}")
+        
+        # Show predictions in a simple table format
+        predictions = prediction_data.get("predictions", [])
+        if not predictions:
+            return
+        
+        # Create a simple display for predictions
+        # For now, we'll show a summary - can be enhanced later
+        num_predictions = len(predictions)
+        problem_type = prediction_data.get("problem_type", "unknown")
+        
+        # Show classification widget with prediction summary
+        self.classification_widget.show()
+        self.accuracy_label.setText(f"{num_predictions} predictions")
+        
+        # Clear tables
+        self.report_table.setRowCount(0)
+        self.confusion_table.setRowCount(0)
+        self.confusion_table.setColumnCount(0)
+        
+        # If we have prediction data, show it in the report table
+        if predictions:
+            # Show first few predictions as examples
+            self.report_table.setRowCount(min(10, num_predictions))
+            self.report_table.setColumnCount(2)
+            self.report_table.setHorizontalHeaderLabels(["Index", "Prediction"])
+            
+            for idx in range(min(10, num_predictions)):
+                self.report_table.setItem(idx, 0, QTableWidgetItem(str(idx + 1)))
+                pred_value = predictions[idx]
+                self.report_table.setItem(idx, 1, QTableWidgetItem(str(pred_value)))
+            
+            # Resize columns
+            self.report_table.resizeColumnsToContents()
+
+
+class MetricsPanel(QWidget):
+    save_model_requested = Signal()
+    device_changed = Signal(str)  # Emits "cpu" or "gpu"
+
+    def __init__(self) -> None:
+        super().__init__()
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+        
+        # Top toolbar with status and controls
+        toolbar = QWidget()
+        toolbar.setFixedHeight(50)
+        toolbar.setStyleSheet("""
+            QWidget {
+                background-color: #252526;
+                border-bottom: 1px solid #3e3e42;
+            }
+        """)
+        toolbar_layout = QHBoxLayout(toolbar)
+        toolbar_layout.setContentsMargins(16, 8, 16, 8)
+        toolbar_layout.setSpacing(12)
+        
+        # Status indicator
+        status_icon_widget = icon_label("info", size=14, color="#888888")
+        toolbar_layout.addWidget(status_icon_widget)
+        
+        self.status_label = QLabel("Ready")
+        self.status_label.setStyleSheet("""
+            QLabel {
+                color: #cccccc;
+                font-size: 11px;
+                font-weight: 400;
+            }
+        """)
+        toolbar_layout.addWidget(self.status_label)
+        
+        # Progress bar (inline)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("%p%")
+        self.progress_bar.setFixedHeight(20)
+        self.progress_bar.hide()
+        self.progress_bar.setStyleSheet("""
+            QProgressBar {
+                border: 1px solid #3e3e42;
+                border-radius: 3px;
+                background-color: #1e1e1e;
+                text-align: center;
+                color: #cccccc;
+                font-size: 10px;
+                font-weight: 400;
+            }
+            QProgressBar::chunk {
+                background-color: #888888;
+                border-radius: 2px;
+            }
+        """)
+        toolbar_layout.addWidget(self.progress_bar)
+        
+        toolbar_layout.addStretch()
+        
+        # Device selection
+        device_icon_widget = icon_label("computer", size=14, color="#888888")
+        toolbar_layout.addWidget(device_icon_widget)
+        
+        device_label = QLabel("Device:")
+        device_label.setStyleSheet("color: #888888; font-size: 11px;")
+        toolbar_layout.addWidget(device_label)
+        
+        self.device_combo = QComboBox()
+        self.device_combo.addItem("CPU", "cpu")
+        self.device_combo.addItem("GPU", "gpu")
+        self.device_combo.currentIndexChanged.connect(self._on_device_changed)
+        self.device_combo.setStyleSheet("""
+            QComboBox {
+                background-color: #2d2d30;
+                border: 1px solid #3e3e42;
+                border-radius: 3px;
+                padding: 3px 6px;
+                color: #cccccc;
+                font-size: 11px;
+                min-width: 70px;
+            }
+            QComboBox:hover {
+                border-color: #4e4e52;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 18px;
+            }
+            QComboBox::down-arrow {
+                image: none;
+                border-left: 3px solid transparent;
+                border-right: 3px solid transparent;
+                border-top: 4px solid #888888;
+                width: 0;
+                height: 0;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #252526;
+                border: 1px solid #3e3e42;
+                selection-background-color: #3e3e42;
+                color: #cccccc;
+                padding: 4px;
+            }
+        """)
+        toolbar_layout.addWidget(self.device_combo)
+        
+        # Check GPU availability and update UI
+        from ..core.gpu_utils import get_gpu_info
+        gpu_info = get_gpu_info()
+        if not gpu_info.get("can_use_gpu", False):
+            self.device_combo.setItemData(1, "GPU not available", Qt.ToolTipRole)
+            self.device_combo.model().item(1).setEnabled(False)
+            self.device_combo.setCurrentIndex(0)  # Default to CPU
+        
+        # Save Model button
+        self.save_button = QPushButton()
+        self.save_button.setIcon(icon("save", color="#cccccc", size=14))
+        self.save_button.setText("Save Model")
+        self.save_button.setEnabled(False)
+        self.save_button.clicked.connect(self.save_model_requested.emit)
+        self.save_button.setFixedHeight(28)
+        self.save_button.setStyleSheet("""
+            QPushButton {
+                background-color: #2d2d30;
+                color: #cccccc;
+                border: 1px solid #3e3e42;
+                border-radius: 3px;
+                padding: 5px 12px;
+                font-size: 11px;
+                font-weight: 400;
+            }
+            QPushButton:hover {
+                background-color: #3e3e42;
+                border-color: #4e4e52;
+            }
+            QPushButton:pressed {
+                background-color: #252526;
+            }
+            QPushButton:disabled {
+                background-color: #252526;
+                color: #666666;
+                border-color: #2d2d30;
+            }
+        """)
+        toolbar_layout.addWidget(self.save_button)
+        
+        main_layout.addWidget(toolbar)
+        
+        # Results section with tabs
+        self.tabs = QTabWidget()
+        self.tabs.setStyleSheet("""
+            QTabWidget::pane {
+                border: none;
+                background-color: #1e1e1e;
+            }
+            QTabBar::tab {
+                background-color: #2d2d30;
+                color: #888888;
+                border: none;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                padding: 10px 20px;
+                margin-right: 2px;
+                font-size: 13px;
+                font-weight: 500;
+            }
+            QTabBar::tab:selected {
+                background-color: #1e1e1e;
+                color: #ffffff;
+                border-bottom: 2px solid #007acc;
+            }
+            QTabBar::tab:hover:!selected {
+                background-color: #3e3e42;
+                color: #cccccc;
+            }
+        """)
+        main_layout.addWidget(self.tabs)
+        
+        self._metric_widgets: Dict[str, SingleModelMetricsWidget] = {}
+        self._current_device = "cpu"
+
+    def _on_device_changed(self, index: int) -> None:
+        """Handle device selection change."""
+        device = self.device_combo.itemData(index)
+        if device:
+            self._current_device = device
+            self.device_changed.emit(device)
+    
+    def get_device(self) -> str:
+        """Get the currently selected device."""
+        return self._current_device
+
+    def show_status(self, text: str, status_type: str = "info") -> None:
+        """Update status with optional type (info, success, error, warning)."""
+        self.status_label.setText(text)
+    
+    def set_progress(self, current: int, total: int) -> None:
+        """Update progress bar."""
+        if total > 0:
+            self.progress_bar.show()
+            self.progress_bar.setMaximum(total)
+            self.progress_bar.setValue(current)
+            self.progress_bar.setFormat(f"{current}/{total} nodes (%p%)")
+        else:
+            self.progress_bar.hide()
+            self.progress_bar.setValue(0)
+
+    def reset_progress(self) -> None:
+        """Reset and hide progress bar."""
+        self.progress_bar.hide()
+        self.progress_bar.setValue(0)
+    
+    def set_save_button_enabled(self, enabled: bool) -> None:
+        self.save_button.setEnabled(enabled)
+
+    def show_metrics(self, metrics: Optional[Dict[str, Any]] = None, all_metrics: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+        # Clear existing tabs
+        while self.tabs.count() > 0:
+            widget = self.tabs.widget(0)
+            self.tabs.removeTab(0)
+            if widget:
+                widget.deleteLater()
+        self._metric_widgets.clear()
+        
+        # Show multiple models if all_metrics is provided
+        if all_metrics and len(all_metrics) > 0:
+            for node_id, metrics_dict in all_metrics.items():
+                # Ensure metrics_dict is actually a dict
+                if not isinstance(metrics_dict, dict):
+                    continue
+                model_name = metrics_dict.get("model_name", f"Model {node_id[:8]}")
+                widget = SingleModelMetricsWidget()
+                widget.show_metrics(metrics_dict)
+                self.tabs.addTab(widget, model_name)
+                self._metric_widgets[node_id] = widget
+        # Fallback to single metrics for backward compatibility
+        elif metrics:
+            widget = SingleModelMetricsWidget()
+            widget.show_metrics(metrics)
+            self.tabs.addTab(widget, "Model Results")
+            self._metric_widgets["default"] = widget
+        else:
+            # No metrics to show - show empty state
+            empty_widget = QWidget()
+            empty_layout = QVBoxLayout(empty_widget)
+            empty_layout.setAlignment(Qt.AlignCenter)
+            
+            empty_icon_widget = icon_label("analytics", size=48, color="#666666")
+            empty_icon_widget.setAlignment(Qt.AlignCenter)
+            empty_layout.addWidget(empty_icon_widget)
+            
+            empty_label = QLabel("No Training Results")
+            empty_label.setAlignment(Qt.AlignCenter)
+            empty_label.setStyleSheet("""
+                color: #888888;
+                font-size: 13px;
+                font-weight: 500;
+                padding: 8px;
+            """)
+            empty_layout.addWidget(empty_label)
+            
+            empty_subtitle = QLabel("Train a pipeline to see metrics and results here")
+            empty_subtitle.setAlignment(Qt.AlignCenter)
+            empty_subtitle.setStyleSheet("color: #666666; font-size: 11px; padding: 4px;")
+            empty_layout.addWidget(empty_subtitle)
+            
+            empty_layout.addStretch()
+            self.tabs.addTab(empty_widget, "No Results")
+
+
+class NodeTreeWidget(QTreeWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setDragEnabled(True)
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+
+    def startDrag(self, supportedActions) -> None:  # noqa: D401
+        item = self.currentItem()
+        if not item:
+            return
+        type_name = item.data(0, Qt.UserRole)
+        if not type_name:
+            return
+        mime = QMimeData()
+        mime.setData(NODE_MIME_TYPE, type_name.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
+
+
+class InteractiveGraphWidget(QWidget):
+    """Widget for displaying interactive Plotly graphs or C++ Qt widgets."""
+    
+    def __init__(self) -> None:
+        super().__init__()
+        self._current_widget = None
+        self._current_graph_id = None  # Track which graph is currently displayed
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        
+        if WEB_ENGINE_AVAILABLE:
+            self.web_view = QWebEngineView()
+            layout.addWidget(self.web_view)
+            self.error_label = None
+        else:
+            self.web_view = None
+            self.error_label = QLabel("PySide6.QtWebEngineWidgets not available.\nCannot display interactive graphs.")
+            self.error_label.setAlignment(Qt.AlignCenter)
+            self.error_label.setStyleSheet("color: #ff4444; font-size: 14px;")
+            layout.addWidget(self.error_label)
+            
+    def display_figure(self, figure_json: str) -> None:
+        """Display a Plotly figure JSON (legacy support)."""
+        if not self.web_view:
+            return
+
+        # Create HTML content with Plotly.js
+        # Using a fixed version to ensure compatibility
+        html = f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+            <style>
+                body, html {{ margin: 0; padding: 0; height: 100%; width: 100%; overflow: hidden; background-color: #1e1e1e; }}
+                #chart {{ height: 100%; width: 100%; }}
+            </style>
+        </head>
+        <body>
+            <div id="chart"></div>
+            <script>
+                try {{
+                    var figure = {figure_json};
+                    console.log("Figure data received:", figure);
+                    
+                    // Force dark theme layout
+                    if (!figure.layout) figure.layout = {{}};
+                    figure.layout.paper_bgcolor = '#1e1e1e';
+                    figure.layout.plot_bgcolor = '#1e1e1e';
+                    figure.layout.font = {{ color: '#e0e0e0' }};
+                    figure.layout.autosize = true;
+                    figure.layout.margin = {{ l: 50, r: 50, t: 50, b: 50 }};
+                    
+                    Plotly.newPlot('chart', figure.data, figure.layout, {{responsive: true}})
+                        .then(function() {{ console.log("Plot rendered successfully"); }})
+                        .catch(function(err) {{ console.error("Plot render error:", err); }});
+                    
+                    window.onresize = function() {{
+                        Plotly.Plots.resize(document.getElementById('chart'));
+                    }};
+                }} catch (e) {{
+                    console.error("Script execution error:", e);
+                    document.body.innerHTML = '<div style="color:red; padding:20px;">Error rendering graph: ' + e.message + '</div>';
+                }}
+            </script>
+        </body>
+        </html>
+        """
+        print(f"Displaying graph with {len(figure_json)} bytes of JSON data")
+        self.web_view.setHtml(html)
+    
+    def display_widget(self, widget: QWidget) -> None:
+        """Display a C++ Qt widget."""
+        if not widget:
+            print("Warning: display_widget called with None widget")
+            return
+        
+        # Check if widget is still valid (not deleted)
+        try:
+            # Try to access a property to check if widget is still alive
+            _ = widget.isVisible()
+        except RuntimeError:
+            print("Warning: Widget has been deleted, cannot display")
+            return
+        
+        layout = self.layout()
+        if not layout:
+            print("Warning: Widget has no layout")
+            return
+        
+        # Remove current widget if exists and is different
+        if self._current_widget and self._current_widget != widget:
+            try:
+                # Check if current widget is still valid
+                _ = self._current_widget.isVisible()
+                layout.removeWidget(self._current_widget)
+                self._current_widget.setParent(None)
+                # Don't delete - it might be stored in GraphManager
+                # Just remove from layout and clear reference
+            except RuntimeError:
+                # Widget already deleted, just clear reference
+                pass
+            self._current_widget = None
+        
+        # Hide web view if visible (but keep it in layout for reuse)
+        if self.web_view and self.web_view.isVisible():
+            self.web_view.setVisible(False)
+            self.web_view.hide()
+        
+        # Hide error label if visible
+        if hasattr(self, 'error_label') and self.error_label and self.error_label.isVisible():
+            self.error_label.setVisible(False)
+            self.error_label.hide()
+        
+        # Check if widget is already in this layout
+        widget_index = layout.indexOf(widget)
+        if widget_index >= 0 and widget.parent() == self:
+            # Widget already in layout, just show it and bring to front
+            widget.setVisible(True)
+            widget.show()
+            # Move to end to bring to front
+            layout.removeWidget(widget)
+            layout.addWidget(widget, 1)
+        else:
+            # Add new widget
+            self._current_widget = widget
+            widget.setParent(self)
+            widget.setVisible(True)
+            layout.addWidget(widget, 1)  # Add with stretch factor
+            widget.show()  # Ensure widget is shown
+        
+        widget.update()  # Force update
+        self.update()  # Force parent update
+        
+        print(f"Widget displayed: {type(widget).__name__}, visible: {widget.isVisible()}, size: {widget.size()}")
+    
+    def clear(self) -> None:
+        """Clear the displayed graph."""
+        if self._current_widget:
+            layout = self.layout()
+            layout.removeWidget(self._current_widget)
+            self._current_widget.setParent(None)
+            self._current_widget = None
+        
+        if self.web_view:
+            self.web_view.setHtml("")
+            self.web_view.setVisible(True)
+
+
+class GraphListWidget(QListWidget):
+    """List widget for displaying available graphs."""
+    
+    def __init__(self) -> None:
+        super().__init__()
+        self.setSelectionMode(QAbstractItemView.SingleSelection)
+    
+    def add_graph_item(self, graph_id: str, title: str, plot_type: str) -> None:
+        """Add a graph item to the list."""
+        item = QListWidgetItem(f"[{plot_type}] {title}")
+        item.setData(Qt.UserRole, graph_id)
+        item.setToolTip(f"{plot_type}: {title}")
+        self.addItem(item)
+
+
+class GraphsWorkspace(QWidget):
+    """Main workspace for displaying graphs."""
+    
+    graph_selected = Signal(str)  # Emits graph_id
+    
+    def __init__(self, graph_manager: Any) -> None:
+        super().__init__()
+        self.graph_manager = graph_manager
+        
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        
+        splitter = QSplitter(Qt.Horizontal)
+        layout.addWidget(splitter)
+        
+        # Left sidebar - graph list
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.addWidget(QLabel("Graphs"))
+        self.graph_list = GraphListWidget()
+        self.graph_list.itemClicked.connect(self._handle_graph_selected)
+        left_layout.addWidget(self.graph_list, 1)
+        
+        # Control buttons
+        controls = QHBoxLayout()
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.clicked.connect(self.refresh_graphs)
+        controls.addWidget(refresh_btn)
+        delete_btn = QPushButton("Delete")
+        delete_btn.setIcon(icon("delete", color="#cccccc", size=14))
+        delete_btn.clicked.connect(self._delete_selected_graph)
+        controls.addWidget(delete_btn)
+        left_layout.addLayout(controls)
+        
+        splitter.addWidget(left_panel)
+        
+        # Right panel - graph viewer
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        self.graph_viewer = InteractiveGraphWidget()
+        right_layout.addWidget(self.graph_viewer, 1)
+        
+        splitter.addWidget(right_panel)
+        splitter.setStretchFactor(1, 3)
+        
+        self.refresh_graphs()
+    
+    def _handle_graph_selected(self, item: QListWidgetItem) -> None:
+        """Handle graph selection from list."""
+        graph_id = item.data(Qt.UserRole)
+        if graph_id:
+            self.display_graph(graph_id)
+            self.graph_selected.emit(graph_id)
+    
+    def display_graph(self, graph_id: str) -> None:
+        """Display a graph by ID (supports both Plotly JSON and C++ widgets)."""
+        # Check if it's a widget or JSON
+        if self.graph_manager.is_widget(graph_id):
+            widget = self.graph_manager.get_widget(graph_id)
+            if widget:
+                print(f"Displaying widget graph {graph_id}")
+                self.graph_viewer._current_graph_id = graph_id  # Track current graph
+                self.graph_viewer.display_widget(widget)
+            else:
+                print(f"Warning: Widget for graph {graph_id} is None - widget creation may have failed")
+                # Show error message
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(
+                    self,
+                    "Graph Display Error",
+                    f"Failed to create widget for graph {graph_id}.\n\n"
+                    "This may be because:\n"
+                    "1. The C++ library needs to be rebuilt\n"
+                    "2. Close the app and run: cd cpp_viz && build.bat\n"
+                    "3. Then restart the app"
+                )
+        else:
+            figure = self.graph_manager.get_graph(graph_id)
+            if figure:
+                print(f"Displaying JSON graph {graph_id}")
+                self.graph_viewer._current_graph_id = graph_id  # Track current graph
+                self.graph_viewer.display_figure(figure)
+            else:
+                print(f"Warning: No graph found for ID {graph_id}")
+    
+    def refresh_graphs(self) -> None:
+        """Refresh the graph list from GraphManager."""
+        self.graph_list.clear()
+        graphs = self.graph_manager.list_graphs()
+        for graph_meta in graphs:
+            self.graph_list.add_graph_item(
+                graph_meta.graph_id,
+                graph_meta.title,
+                graph_meta.plot_type
+            )
+    
+    def _delete_selected_graph(self) -> None:
+        """Delete the currently selected graph."""
+        item = self.graph_list.currentItem()
+        if not item:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "No Selection", "Please select a graph to delete.")
+            return
+        
+        graph_id = item.data(Qt.UserRole)
+        if not graph_id:
+            return
+        
+        # Get graph name for confirmation
+        graph_name = item.text()
+        
+        from PySide6.QtWidgets import QMessageBox
+        reply = QMessageBox.question(
+            self,
+            "Delete Graph",
+            f"Are you sure you want to delete '{graph_name}'?\n\nThis action cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            self.graph_manager.remove_graph(graph_id)
+            self.refresh_graphs()
+            # Clear the viewer if the deleted graph was being displayed
+            self.graph_viewer.clear()
+            QMessageBox.information(self, "Success", "Graph deleted successfully.")
+

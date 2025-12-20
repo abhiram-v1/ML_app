@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import ast
+from typing import Any, Dict
+
+
+class ExpressionEvaluator:
+    """
+    Safe Python expression evaluator for node system.
+    Supports math operations, comparisons, logical operators, and variable access.
+    """
+    
+    # Safe builtin functions allowed in expressions
+    SAFE_BUILTINS: Dict[str, Any] = {
+        # Math operations
+        "abs": abs,
+        "round": round,
+        "min": min,
+        "max": max,
+        "sum": sum,
+        "pow": pow,
+        # Type conversions
+        "int": int,
+        "float": float,
+        "str": str,
+        "bool": bool,
+        # Length and size
+        "len": len,
+        # Comparisons (no special function needed, operators work)
+    }
+    
+    def __init__(self, variable_store=None):
+        """
+        Initialize the expression evaluator.
+        
+        Args:
+            variable_store: Optional VariableStore instance for variable access
+        """
+        self.variable_store = variable_store
+    
+    def evaluate(self, expression: str, variables: Dict[str, Any] | None = None) -> Any:
+        """
+        Evaluate a Python expression safely.
+        
+        Args:
+            expression: Expression string to evaluate (e.g., "(a + b) * c > 10")
+            variables: Optional dictionary of variables to inject into expression context
+            
+        Returns:
+            Result of expression evaluation
+            
+        Raises:
+            ValueError: If expression is invalid or unsafe
+            SyntaxError: If expression has syntax errors
+        """
+        if not expression or not expression.strip():
+            raise ValueError("Expression cannot be empty")
+        
+        # Combine variables from parameter and variable_store
+        context: Dict[str, Any] = {}
+        
+        # Add variables from parameter
+        if variables:
+            context.update(variables)
+        
+        # Add variables from variable_store if available
+        if self.variable_store:
+            context.update(self.variable_store.get_all_variables())
+        
+        # Add safe builtins
+        context.update(self.SAFE_BUILTINS)
+        
+        # Parse and validate the expression
+        try:
+            # Use ast.literal_eval for simple literals (safest)
+            # For expressions with variables/operations, use compile + eval with restricted context
+            tree = ast.parse(expression, mode='eval')
+            
+            # Validate AST - only allow safe operations
+            self._validate_ast(tree)
+            
+            # Compile and evaluate
+            code = compile(tree, '<string>', 'eval')
+            result = eval(code, {"__builtins__": {}}, context)
+            
+            return result
+            
+        except SyntaxError as e:
+            raise SyntaxError(f"Invalid expression syntax: {expression}. Error: {e}")
+        except Exception as e:
+            raise ValueError(f"Error evaluating expression '{expression}': {e}")
+    
+    def _validate_ast(self, node: ast.AST) -> None:
+        """
+        Validate AST to ensure only safe operations are allowed.
+        
+        Args:
+            node: AST node to validate
+            
+        Raises:
+            ValueError: If unsafe operations are detected
+        """
+        # List of allowed node types
+        ALLOWED_NODE_TYPES = {
+            # Literals
+            ast.Constant, ast.Num, ast.Str, ast.NameConstant,  # Python < 3.8 compat
+            # Expressions
+            ast.Expression,
+            # Operators
+            ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+            # Comparisons
+            ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+            # Logical
+            ast.And, ast.Or, ast.Not,
+            # Unary
+            ast.UAdd, ast.USub,
+            # Binary
+            ast.BinOp, ast.Compare, ast.BoolOp, ast.UnaryOp,
+            # Names/Variables
+            ast.Name, ast.Load,
+            # Function calls (restricted)
+            ast.Call,
+            # Attributes (for accessing object properties, limited)
+            ast.Attribute,
+            # Subscripts (for list/dict access)
+            ast.Subscript, ast.Index,
+            # List/Dict/Tuple
+            ast.List, ast.Dict, ast.Tuple,
+        }
+        
+        # Forbid node types
+        FORBIDDEN_NODE_TYPES = {
+            ast.Import, ast.ImportFrom,
+            ast.Delete, ast.Assign, ast.AugAssign,
+            ast.Raise, ast.Try, ast.With,
+            ast.Lambda, ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp,
+            ast.Yield, ast.YieldFrom,
+            ast.AsyncFunctionDef, ast.AsyncFor, ast.AsyncWith,
+        }
+        
+        # Recursively validate all nodes
+        for child in ast.walk(node):
+            if type(child) in FORBIDDEN_NODE_TYPES:
+                raise ValueError(f"Unsafe operation detected: {type(child).__name__}")
+            
+            # For function calls, ensure we only allow calls to safe builtins
+            if isinstance(child, ast.Call):
+                # Check if it's calling a builtin function
+                if isinstance(child.func, ast.Name):
+                    func_name = child.func.id
+                    if func_name not in self.SAFE_BUILTINS and func_name not in ("__builtins__",):
+                        raise ValueError(f"Function '{func_name}' is not allowed in expressions")
+    
+    def validate(self, expression: str) -> tuple[bool, str]:
+        """
+        Validate an expression without evaluating it.
+        
+        Args:
+            expression: Expression string to validate
+            
+        Returns:
+            Tuple of (is_valid, error_message)
+        """
+        try:
+            if not expression or not expression.strip():
+                return False, "Expression cannot be empty"
+            
+            tree = ast.parse(expression, mode='eval')
+            self._validate_ast(tree)
+            return True, ""
+            
+        except SyntaxError as e:
+            return False, f"Syntax error: {e}"
+        except ValueError as e:
+            return False, str(e)
+        except Exception as e:
+            return False, f"Validation error: {e}"
+
