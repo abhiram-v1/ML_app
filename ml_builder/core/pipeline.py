@@ -9,10 +9,12 @@ import numpy as np
 import pandas as pd
 # Plotly imports removed - all visualizations now use C++ backend
 
-from imblearn.over_sampling import SMOTE
+from imblearn.over_sampling import SMOTE, RandomOverSampler, ADASYN, BorderlineSMOTE
+from imblearn.under_sampling import RandomUnderSampler, EditedNearestNeighbours, TomekLinks
+from imblearn.combine import SMOTETomek, SMOTEENN
 from sklearn.cluster import KMeans
 from sklearn.ensemble import AdaBoostClassifier, GradientBoostingClassifier, GradientBoostingRegressor, RandomForestClassifier
-from sklearn.linear_model import LogisticRegression, LinearRegression
+from sklearn.linear_model import LogisticRegression, LinearRegression, SGDRegressor, Ridge, Lasso, ElasticNet
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -62,6 +64,7 @@ from .gpu_utils import is_cuml_available
 from .nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, NodeStatus, PortDirection
 from .variable_store import VariableStore
 from .expression_evaluator import ExpressionEvaluator
+from .data_profiler import DataProfiler, ProfilerFindings
 
 # Try to import C++ visualization bindings
 try:
@@ -279,8 +282,8 @@ class PipelineExecutor:
                 return ExecutionOutcome(False, f"Error in node '{instance.definition.display_name}': {str(exc)}")
 
             model_types = {
-                "random_forest", "polynomial_regression", "svm", "logistic_regression",
-                "linear_regression", "gradient_boosting", "adaboost", "knn",
+                "random_forest", "linear_regression", "svm", "logistic_regression",
+                "gradient_boosting", "adaboost", "knn",
                 "naive_bayes", "kmeans", "xgboost"
             }
             if instance.definition.type_name in model_types and "model" in result.outputs:
@@ -578,10 +581,18 @@ class PipelineExecutor:
             return self._exec_scaler(inputs)
         if type_name == "data_balancer":
             return self._exec_balancer(instance, inputs)
+        if type_name == "data_profiler":
+            return self._exec_data_profiler(instance, inputs)
+        if type_name == "console":
+            return self._exec_console(instance, inputs)
         if type_name == "random_forest":
             return self._exec_random_forest(instance, inputs)
+        # Backward compatibility: redirect polynomial_regression to linear_regression
         if type_name == "polynomial_regression":
-            return self._exec_polynomial_regression(instance, inputs)
+            # Set default degree to 2 if not set
+            if "degree" not in instance.properties:
+                instance.properties["degree"] = "2"
+            return self._exec_linear_regression(instance, inputs)
         if type_name == "svm":
             return self._exec_svm(instance, inputs)
         if type_name == "logistic_regression":
@@ -710,12 +721,16 @@ class PipelineExecutor:
         ref = self.datasets.get_dataset(dataset_id)
         if ref is None:
             raise ValueError("Dataset not found")
-        target_column = (
-            instance.properties.get("target_column")
-            or ref.target_column
-            or self._infer_target(ref.dataframe)
-        )
-        feature_frame = ref.dataframe.drop(columns=[target_column], errors="ignore").copy()
+        
+        # No auto-inference of target
+        target_column = instance.properties.get("target_column") or ref.target_column
+        
+        # If target is present, drop it from feature frame for schema
+        if target_column and target_column in ref.dataframe.columns:
+            feature_frame = ref.dataframe.drop(columns=[target_column], errors="ignore").copy()
+        else:
+            feature_frame = ref.dataframe.copy()
+            
         raw_schema = []
         for column in feature_frame.columns:
             series = feature_frame[column]
@@ -742,18 +757,7 @@ class PipelineExecutor:
             }
         )
 
-    def _infer_target(self, df: pd.DataFrame) -> str | None:
-        """Simple heuristic to guess target column if not specified."""
-        # Common target names
-        candidates = ["target", "label", "class", "y", "price", "outcome"]
-        for col in df.columns:
-            if col.lower() in candidates:
-                return col
-        # If last column is categorical or integer with few unique values, might be target
-        last_col = df.columns[-1]
-        if df[last_col].dtype == "object" or df[last_col].nunique() < 20:
-            return last_col
-        return None
+    # _infer_target removed as per user request for manual selection
 
     def _exec_cleaner(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
         payload = inputs.get("dataframe")
@@ -809,6 +813,117 @@ class PipelineExecutor:
                 }
             }
         )
+
+    def _exec_console(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Execute console node - displays text in the console."""
+        text_input = inputs.get("text")
+        
+        # Convert input to string representation
+        if text_input is None:
+            text = ""
+        elif isinstance(text_input, dict):
+            # If it's a payload, try to extract meaningful text
+            if "data" in text_input:
+                if isinstance(text_input["data"], pd.DataFrame):
+                    text = f"DataFrame shape: {text_input['data'].shape}\n{text_input['data'].head().to_string()}"
+                else:
+                    text = str(text_input["data"])
+            else:
+                text = str(text_input)
+        else:
+            text = str(text_input)
+        
+        # Store console output for UI to pick up
+        return NodeExecutionResult(
+            outputs={
+                "console_output": text
+            }
+        )
+    
+    def _exec_data_profiler(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Execute data profiler node - analyzes dataset without modifying it."""
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Data Profiler requires dataframe input")
+        
+        df: pd.DataFrame = payload["data"].copy()
+        
+        # Initialize profiler with target column if available
+        from pathlib import Path
+        config_dir = Path.home() / ".aurora_ml"
+        rules_path = config_dir / "profiler_rules.json"
+        
+        target_column = payload.get("target")
+        profiler = DataProfiler(
+            rules_path=rules_path if rules_path.exists() else None,
+            target_column=target_column
+        )
+        
+        # Run profiling
+        findings = profiler.profile(df)
+        
+        # Check for data leakage findings and create console notification message
+        leakage_findings = [f for f in findings.findings if f.issue_type == "DATA_LEAKAGE"]
+        console_message = None
+        
+        if leakage_findings:
+            leakage_columns = [f.column for f in leakage_findings if f.column]
+            
+            if leakage_columns:
+                console_message = "🚨 DATA LEAKAGE DETECTED\n"
+                console_message += "=" * 50 + "\n\n"
+                console_message += f"Leakage Columns ({len(leakage_findings)}):\n\n"
+                
+                for finding in leakage_findings:
+                    console_message += f"  • {finding.column}\n"
+                    details = finding.details
+                    leakage_type = details.get('leakage_type', 'Unknown')
+                    
+                    # Show relevant numeric data based on leakage type
+                    if leakage_type == "PERFECT_CORRELATION":
+                        match_ratio = details.get('match_ratio')
+                        if match_ratio is not None:
+                            console_message += f"    Match Ratio: {match_ratio:.4f}\n"
+                    elif leakage_type == "HIGH_CORRELATION":
+                        correlation = details.get('correlation')
+                        if correlation is not None:
+                            console_message += f"    Correlation: {correlation:.4f}\n"
+                    elif leakage_type == "PERFECT_SEPARATION":
+                        separation_ratio = details.get('separation_ratio')
+                        if separation_ratio is not None:
+                            console_message += f"    Separation Ratio: {separation_ratio:.4f}\n"
+                    elif leakage_type == "SUSPICIOUS_NAME":
+                        pattern = details.get('matched_pattern')
+                        if pattern:
+                            console_message += f"    Pattern: {pattern}\n"
+                    elif leakage_type == "POTENTIAL_AGGREGATION":
+                        unique_ratio = details.get('unique_ratio')
+                        if unique_ratio is not None:
+                            console_message += f"    Unique Ratio: {unique_ratio:.4f}\n"
+                    
+                    console_message += "\n"
+                
+                console_message += "=" * 50
+        
+        # Return findings and pass through original dataframe unchanged
+        outputs = {
+            "findings": findings.to_dict(),
+            "dataframe": {
+                "data": df,  # Original dataframe, unchanged
+                "target": payload.get("target"),
+                "problem_type": payload.get("problem_type"),
+                "dataset_id": payload.get("dataset_id"),
+                "dataset_name": payload.get("dataset_name"),
+                "raw_schema": payload.get("raw_schema"),
+                "preprocessors": payload.get("preprocessors", []),
+            }
+        }
+        
+        # Add console notification if leakage detected
+        if console_message:
+            outputs["console_notification"] = console_message
+        
+        return NodeExecutionResult(outputs=outputs)
 
     def _exec_outlier_treatment(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
         """Execute Outlier Treatment node - handles extreme values in numerical features."""
@@ -1273,25 +1388,43 @@ class PipelineExecutor:
         if payload is None:
             raise ValueError("Train/Test Split requires dataframe input")
         df: pd.DataFrame = payload["data"]
-        target_column = payload["target"]
+        target_column = payload.get("target")
         problem_type = payload.get("problem_type")
         dataset_id = payload.get("dataset_id")
         test_size = float(instance.properties.get("test_size", 0.2))
         random_state = int(instance.properties.get("random_state", 42))
-        y = df[target_column]
-        X = pd.get_dummies(df.drop(columns=[target_column]), drop_first=True)
-        stratify = None
-        if problem_type == "classification" and len(np.unique(y)) > 1:
-            stratify = y
+        
+        # If target is specified, split X and y
+        if target_column and target_column in df.columns:
+            y = df[target_column]
+            X = pd.get_dummies(df.drop(columns=[target_column]), drop_first=True)
+            stratify = None
+            if problem_type == "classification" and len(np.unique(y)) > 1:
+                stratify = y
 
-        X_train, X_test, y_train, y_test = train_test_split(
-            X,
-            y,
-            test_size=test_size,
-            random_state=random_state,
-            stratify=stratify,
-        )
-        encoded_columns = list(X.columns)
+            X_train, X_test, y_train, y_test = train_test_split(
+                X,
+                y,
+                test_size=test_size,
+                random_state=random_state,
+                stratify=stratify,
+            )
+            encoded_columns = list(X.columns)
+        else:
+            # No target specified - just split the dataframe rows
+            # This allows downstream nodes to select target later
+            train_df, test_df = train_test_split(
+                df,
+                test_size=test_size,
+                random_state=random_state
+            )
+            # Pass full dataframe as X, None as y
+            X_train = train_df
+            X_test = test_df
+            y_train = None
+            y_test = None
+            encoded_columns = []
+
         base_payload = {
             "problem_type": problem_type,
             "dataset_id": dataset_id,
@@ -1299,6 +1432,7 @@ class PipelineExecutor:
             "raw_schema": payload.get("raw_schema", []),
             "encoded_columns": encoded_columns,
             "preprocessors": list(payload.get("preprocessors", [])),
+            "target_column": target_column, # Pass target info if available
         }
         return NodeExecutionResult(
             outputs={
@@ -1439,19 +1573,51 @@ class PipelineExecutor:
         if train_payload is None:
             raise ValueError("Data Balancer requires train input")
         method = (instance.properties.get("method") or "none").lower()
+        random_state = int(instance.properties.get("random_state", 42))
+        
         if method in ("none", "", "off"):
             outputs = {"train": train_payload}
-        elif method == "smote":
+        else:
             X = train_payload["X"]
             y = train_payload["y"]
             if X is None or y is None:
-                raise ValueError("SMOTE requires both features and labels")
-            smote = SMOTE(random_state=int(instance.properties.get("random_state", 42)))
-            X_res, y_res = smote.fit_resample(X, y)
+                raise ValueError(f"{method.upper()} requires both features and labels")
+            
+            # Initialize resampler based on method
+            resampler = None
+            
+            if method == "smote":
+                resampler = SMOTE(random_state=random_state)
+            elif method == "random_oversampling":
+                resampler = RandomOverSampler(random_state=random_state)
+            elif method == "random_undersampling":
+                resampler = RandomUnderSampler(random_state=random_state)
+            elif method == "adasyn":
+                resampler = ADASYN(random_state=random_state)
+            elif method == "borderline_smote":
+                resampler = BorderlineSMOTE(random_state=random_state)
+            elif method == "tomek_links":
+                resampler = TomekLinks()
+            elif method == "edited_nearest_neighbours":
+                resampler = EditedNearestNeighbours()
+            elif method == "smote_tomek":
+                resampler = SMOTETomek(random_state=random_state)
+            elif method == "smote_enn":
+                resampler = SMOTEENN(random_state=random_state)
+            elif method == "select":
+                raise ValueError("Please select a balancing method for the Data Balancer node.")
+            else:
+                raise ValueError(f"Unknown balancing method: {method}")
+            
+            # Apply resampling
+            X_res, y_res = resampler.fit_resample(X, y)
+            
+            # Preserve DataFrame/Series types
             if isinstance(X, pd.DataFrame):
                 X_res = pd.DataFrame(X_res, columns=X.columns)
             if isinstance(y, pd.Series):
                 y_res = pd.Series(y_res, name=y.name)
+            
             outputs = {
                 "train": {
                     "X": X_res,
@@ -1464,19 +1630,64 @@ class PipelineExecutor:
                     "preprocessors": train_payload.get("preprocessors"),
                 }
             }
-        elif method == "select":
-            raise ValueError("Please select a balancing method for the Data Balancer node.")
-        else:
-            raise ValueError(f"Unknown balancing method: {method}")
+        
         if "test" in inputs:
             outputs["test"] = inputs["test"]
         return NodeExecutionResult(outputs=outputs)
+
+    def _prepare_model_data(self, instance: NodeInstance, payload: Dict[str, Any], target_col: Optional[str] = None, is_test: bool = False) -> tuple[pd.DataFrame, pd.Series | None, str | None, str | None]:
+        """
+        Helper to prepare X and y for ML models.
+        Handles:
+        1. Target selection (from payload or node properties)
+        2. Splitting X and y if payload has full dataframe
+        3. Encoding categorical variables if X is raw
+        """
+        df_or_X = payload.get("X") if "X" in payload else payload.get("data")
+        y = payload.get("y")
+        
+        # Determine target column
+        if not target_col:
+            target_col = instance.properties.get("target_column") or payload.get("target_column")
+        
+        # Determine problem type
+        problem_type = instance.properties.get("problem_type") or payload.get("problem_type")
+        
+        # If we have y, we assume X is already separated (e.g. from split node with target)
+        if y is not None:
+            return df_or_X, y, problem_type, target_col
+
+        # If we don't have y, we must have a target column to split
+        if target_col and target_col in df_or_X.columns:
+            y = df_or_X[target_col]
+            X = df_or_X.drop(columns=[target_col])
+        else:
+            # If no target column, we can't train. But for prediction (is_test=True), we might not need y.
+            if not is_test:
+                raise ValueError(f"Target column '{target_col}' not found in training data")
+            X = df_or_X
+            y = None
+
+        # Auto-encoding for raw data
+        # Check if we need to encode (if there are object columns)
+        if X.select_dtypes(include=['object', 'category']).shape[1] > 0:
+            X = pd.get_dummies(X, drop_first=True)
+            
+        return X, y, problem_type, target_col
 
     def _exec_random_forest(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         train_payload = inputs.get("train")
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("Random Forest requires train/test data")
+
+        # Handle target selection and encoding if needed
+        X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
+        X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
+        
+        # If problem type not set in payload or instance, default to classification
+        if not problem_type:
+             problem_type = "classification"
 
         n_estimators = int(instance.properties.get("n_estimators", 200))
         max_depth = instance.properties.get("max_depth")
@@ -1485,74 +1696,57 @@ class PipelineExecutor:
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
             from cuml.ensemble import RandomForestClassifier as cuRFClassifier  # type: ignore[import-untyped]
-            X_train = self._convert_to_gpu(train_payload["X"])
-            y_train = self._convert_to_gpu(train_payload["y"])
-            X_test = self._convert_to_gpu(test_payload["X"])
+            from cuml.ensemble import RandomForestRegressor as cuRFRegressor
             
-            model = cuRFClassifier(
-                n_estimators=n_estimators,
-                max_depth=None if max_depth in (None, "", "None") else int(max_depth),
-                random_state=random_state,
-            )
-            model.fit(X_train, y_train)
-            predictions_gpu = model.predict(X_test)
+            X_train_gpu = self._convert_to_gpu(X_train)
+            y_train_gpu = self._convert_to_gpu(y_train)
+            X_test_gpu = self._convert_to_gpu(X_test)
+            
+            if problem_type == "regression":
+                model = cuRFRegressor(
+                    n_estimators=n_estimators,
+                    max_depth=None if max_depth in (None, "", "None") else int(max_depth),
+                    random_state=random_state,
+                )
+            else:
+                model = cuRFClassifier(
+                    n_estimators=n_estimators,
+                    max_depth=None if max_depth in (None, "", "None") else int(max_depth),
+                    random_state=random_state,
+                )
+            model.fit(X_train_gpu, y_train_gpu)
+            predictions_gpu = model.predict(X_test_gpu)
             predictions = self._convert_to_cpu(predictions_gpu)
         else:
-            model = RandomForestClassifier(
-                n_estimators=n_estimators,
-                max_depth=None if max_depth in (None, "", "None") else int(max_depth),
-                random_state=random_state,
-            )
-            model.fit(train_payload["X"], train_payload["y"])
-            predictions = model.predict(test_payload["X"])
+            if problem_type == "regression":
+                from sklearn.ensemble import RandomForestRegressor
+                model = RandomForestRegressor(
+                    n_estimators=n_estimators,
+                    max_depth=None if max_depth in (None, "", "None") else int(max_depth),
+                    random_state=random_state,
+                )
+            else:
+                model = RandomForestClassifier(
+                    n_estimators=n_estimators,
+                    max_depth=None if max_depth in (None, "", "None") else int(max_depth),
+                    random_state=random_state,
+                )
+            model.fit(X_train, y_train)
+            predictions = model.predict(X_test)
+            
         model_payload = {
             "estimator": model,
-            "X_test": test_payload["X"],  # Store test features for graph generation
-            "y_true": test_payload["y"],
+            "X_test": X_test,  # Store test features for graph generation
+            "y_true": y_test,
             "y_pred": predictions,
-            "problem_type": train_payload.get("problem_type") or test_payload.get("problem_type"),
+            "problem_type": problem_type,
             "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
             "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
             "raw_schema": train_payload.get("raw_schema"),
-            "encoded_columns": train_payload.get("encoded_columns") or [],
+            "encoded_columns": list(X_train.columns) if hasattr(X_train, "columns") else [],
             "preprocessors": train_payload.get("preprocessors", []),
-            "algorithm": "RandomForestClassifier",
+            "algorithm": "RandomForest" + ("Regressor" if problem_type == "regression" else "Classifier"),
         }
-        return NodeExecutionResult(outputs={"model": model_payload})
-
-    def _exec_polynomial_regression(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        train_payload = inputs.get("train")
-        test_payload = inputs.get("test")
-        if train_payload is None or test_payload is None:
-            raise ValueError("Polynomial Regression requires train/test data")
-
-        degree = int(instance.properties.get("degree", 2) or 2)
-        include_bias = (instance.properties.get("include_bias", "true").lower() == "true")
-        interaction_only = instance.properties.get("interaction_only", "false").lower() == "true"
-
-        poly = PolynomialFeatures(degree=degree, include_bias=include_bias, interaction_only=interaction_only)
-        X_train = poly.fit_transform(train_payload["X"])
-        X_test = poly.transform(test_payload["X"])
-        preprocessors = list(train_payload.get("preprocessors", []))
-        preprocessors.append({"type": "polynomial_features", "object": poly})
-
-        model = LinearRegression()
-        model.fit(X_train, train_payload["y"])
-        predictions = model.predict(X_test)
-
-        model_payload = {
-            "estimator": model,
-            "y_true": test_payload["y"],
-            "y_pred": predictions,
-            "problem_type": "regression",
-            "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
-            "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
-            "raw_schema": train_payload.get("raw_schema"),
-            "encoded_columns": train_payload.get("encoded_columns") or [],
-            "preprocessors": preprocessors,
-            "algorithm": "PolynomialRegression",
-        }
-
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_svm(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -1561,7 +1755,13 @@ class PipelineExecutor:
         if train_payload is None or test_payload is None:
             raise ValueError("SVM requires train/test data")
         
-        problem_type = train_payload.get("problem_type") or test_payload.get("problem_type") or "classification"
+        # Handle target selection and encoding if needed
+        X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
+        X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
+        
+        if not problem_type:
+             problem_type = "classification"
+
         kernel = instance.properties.get("kernel", "rbf")
         c = float(instance.properties.get("c", "1.0"))
         gamma_str = instance.properties.get("gamma", "scale")
@@ -1571,17 +1771,17 @@ class PipelineExecutor:
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
             from cuml.svm import SVC as cuSVC, SVR as cuSVR  # type: ignore[import-untyped]
-            X_train = self._convert_to_gpu(train_payload["X"])
-            y_train = self._convert_to_gpu(train_payload["y"])
-            X_test = self._convert_to_gpu(test_payload["X"])
+            X_train_gpu = self._convert_to_gpu(X_train)
+            y_train_gpu = self._convert_to_gpu(y_train)
+            X_test_gpu = self._convert_to_gpu(X_test)
             
             if problem_type == "regression":
                 model = cuSVR(kernel=kernel, C=c, gamma=gamma)
             else:
                 model = cuSVC(kernel=kernel, C=c, gamma=gamma, probability=True)
             
-            model.fit(X_train, y_train)
-            predictions_gpu = model.predict(X_test)
+            model.fit(X_train_gpu, y_train_gpu)
+            predictions_gpu = model.predict(X_test_gpu)
             predictions = self._convert_to_cpu(predictions_gpu)
         else:
             if problem_type == "regression":
@@ -1589,19 +1789,19 @@ class PipelineExecutor:
             else:
                 model = SVC(kernel=kernel, C=c, gamma=gamma, random_state=random_state, probability=True)
             
-            model.fit(train_payload["X"], train_payload["y"])
-            predictions = model.predict(test_payload["X"])
+            model.fit(X_train, y_train)
+            predictions = model.predict(X_test)
         
         model_payload = {
             "estimator": model,
-            "X_test": test_payload["X"],  # Store test features for graph generation
-            "y_true": test_payload["y"],
+            "X_test": X_test,  # Store test features for graph generation
+            "y_true": y_test,
             "y_pred": predictions,
             "problem_type": problem_type,
             "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
             "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
             "raw_schema": train_payload.get("raw_schema"),
-            "encoded_columns": train_payload.get("encoded_columns") or [],
+            "encoded_columns": list(X_train.columns) if hasattr(X_train, "columns") else [],
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "SVM",
         }
@@ -1613,6 +1813,10 @@ class PipelineExecutor:
         if train_payload is None or test_payload is None:
             raise ValueError("Logistic Regression requires train/test data")
         
+        # Handle target selection and encoding if needed
+        X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
+        X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
+        
         c = float(instance.properties.get("c", "1.0"))
         max_iter = int(instance.properties.get("max_iter", "1000"))
         random_state = int(instance.properties.get("random_state", 42))
@@ -1620,29 +1824,29 @@ class PipelineExecutor:
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
             from cuml.linear_model import LogisticRegression as cuLogisticRegression  # type: ignore[import-untyped]
-            X_train = self._convert_to_gpu(train_payload["X"])
-            y_train = self._convert_to_gpu(train_payload["y"])
-            X_test = self._convert_to_gpu(test_payload["X"])
+            X_train_gpu = self._convert_to_gpu(X_train)
+            y_train_gpu = self._convert_to_gpu(y_train)
+            X_test_gpu = self._convert_to_gpu(X_test)
             
             model = cuLogisticRegression(C=c, max_iter=max_iter)
-            model.fit(X_train, y_train)
-            predictions_gpu = model.predict(X_test)
+            model.fit(X_train_gpu, y_train_gpu)
+            predictions_gpu = model.predict(X_test_gpu)
             predictions = self._convert_to_cpu(predictions_gpu)
         else:
             model = LogisticRegression(C=c, max_iter=max_iter, random_state=random_state)
-            model.fit(train_payload["X"], train_payload["y"])
-            predictions = model.predict(test_payload["X"])
+            model.fit(X_train, y_train)
+            predictions = model.predict(X_test)
         
         model_payload = {
             "estimator": model,
-            "X_test": test_payload["X"],  # Store test features for graph generation
-            "y_true": test_payload["y"],
+            "X_test": X_test,  # Store test features for graph generation
+            "y_true": y_test,
             "y_pred": predictions,
             "problem_type": "classification",
             "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
             "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
             "raw_schema": train_payload.get("raw_schema"),
-            "encoded_columns": train_payload.get("encoded_columns") or [],
+            "encoded_columns": list(X_train.columns) if hasattr(X_train, "columns") else [],
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "LogisticRegression",
         }
@@ -1654,35 +1858,137 @@ class PipelineExecutor:
         if train_payload is None or test_payload is None:
             raise ValueError("Linear Regression requires train/test data")
         
-        fit_intercept = instance.properties.get("fit_intercept", "true").lower() == "true"
+        # Handle target selection and encoding if needed
+        X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
+        X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
         
-        # Use GPU if available and requested
-        if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
-            from cuml.linear_model import LinearRegression as cuLinearRegression  # type: ignore[import-untyped]
-            X_train = self._convert_to_gpu(train_payload["X"])
-            y_train = self._convert_to_gpu(train_payload["y"])
-            X_test = self._convert_to_gpu(test_payload["X"])
-            
-            model = cuLinearRegression(fit_intercept=fit_intercept)
-            model.fit(X_train, y_train)
-            predictions_gpu = model.predict(X_test)
-            predictions = self._convert_to_cpu(predictions_gpu)
+        # Get parameters
+        degree = int(instance.properties.get("degree", "1") or "1")
+        solver = instance.properties.get("solver", "normal").lower()
+        loss = instance.properties.get("loss", "squared_error").lower()
+        regularization = instance.properties.get("regularization", "none").lower()
+        alpha = float(instance.properties.get("alpha", "1.0") or "1.0")
+        l1_ratio = float(instance.properties.get("l1_ratio", "0.5") or "0.5")  # For elasticnet
+        fit_intercept = instance.properties.get("fit_intercept", "true").lower() == "true"
+        max_iter = int(instance.properties.get("max_iter", "1000") or "1000")
+        learning_rate = instance.properties.get("learning_rate", "constant").lower()
+        learning_rate_init = float(instance.properties.get("learning_rate_init", "0.01") or "0.01")
+        random_state = int(instance.properties.get("random_state", "42") or "42")
+        tol = float(instance.properties.get("tolerance", "1e-3") or "1e-3")
+        include_bias = instance.properties.get("include_bias", "true").lower() == "true"
+        interaction_only = instance.properties.get("interaction_only", "false").lower() == "true"
+        
+        # Apply polynomial features if degree > 1
+        poly_transformer = None
+        preprocessors = list(train_payload.get("preprocessors", []))
+        
+        if degree > 1:
+            poly_transformer = PolynomialFeatures(
+                degree=degree,
+                include_bias=include_bias,
+                interaction_only=interaction_only
+            )
+            X_train_poly = poly_transformer.fit_transform(X_train)
+            X_test_poly = poly_transformer.transform(X_test)
+            preprocessors.append({"type": "polynomial_features", "object": poly_transformer})
         else:
-            model = LinearRegression(fit_intercept=fit_intercept)
-            model.fit(train_payload["X"], train_payload["y"])
-            predictions = model.predict(test_payload["X"])
+            X_train_poly = X_train
+            X_test_poly = X_test
+        
+        # Determine algorithm name for display
+        if degree > 1:
+            algorithm_name = "Polynomial Regression"
+        else:
+            algorithm_name = "Linear Regression"
+        
+        # Build model based on solver
+        if solver == "sgd":
+            # Use SGDRegressor for gradient descent
+            penalty_map = {
+                "none": None,
+                "l1": "l1",
+                "l2": "l2",
+                "elasticnet": "elasticnet"
+            }
+            penalty = penalty_map.get(regularization, None)
+            
+            # Map loss functions
+            loss_map = {
+                "squared_error": "squared_error",
+                "huber": "huber",
+                "epsilon_insensitive": "epsilon_insensitive",
+                "squared_epsilon_insensitive": "squared_epsilon_insensitive"
+            }
+            sgd_loss = loss_map.get(loss, "squared_error")
+            
+            model = SGDRegressor(
+                loss=sgd_loss,
+                penalty=penalty,
+                alpha=alpha if penalty else 0.0,
+                l1_ratio=l1_ratio if penalty == "elasticnet" else 0.0,
+                fit_intercept=fit_intercept,
+                max_iter=max_iter,
+                learning_rate=learning_rate,
+                eta0=learning_rate_init,
+                random_state=random_state,
+                tol=tol,
+                early_stopping=False
+            )
+        else:
+            # Use normal equation or regularized regression
+            if regularization == "ridge" or regularization == "l2":
+                model = Ridge(alpha=alpha, fit_intercept=fit_intercept, max_iter=max_iter, tol=tol, random_state=random_state)
+            elif regularization == "lasso" or regularization == "l1":
+                model = Lasso(alpha=alpha, fit_intercept=fit_intercept, max_iter=max_iter, tol=tol, random_state=random_state)
+            elif regularization == "elasticnet":
+                model = ElasticNet(alpha=alpha, l1_ratio=l1_ratio, fit_intercept=fit_intercept, max_iter=max_iter, tol=tol, random_state=random_state)
+            else:
+                # Standard LinearRegression (normal equation / least squares)
+                # Use GPU if available and requested
+                if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
+                    from cuml.linear_model import LinearRegression as cuLinearRegression  # type: ignore[import-untyped]
+                    X_train_gpu = self._convert_to_gpu(X_train_poly)
+                    y_train_gpu = self._convert_to_gpu(y_train)
+                    X_test_gpu = self._convert_to_gpu(X_test_poly)
+                    
+                    model = cuLinearRegression(fit_intercept=fit_intercept)
+                    model.fit(X_train_gpu, y_train_gpu)
+                    predictions_gpu = model.predict(X_test_gpu)
+                    predictions = self._convert_to_cpu(predictions_gpu)
+                    
+                    model_payload = {
+                        "estimator": model,
+                        "y_true": y_test,
+                        "y_pred": predictions,
+                        "problem_type": "regression",
+                        "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
+                        "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
+                        "raw_schema": train_payload.get("raw_schema"),
+                        "encoded_columns": list(X_train.columns) if hasattr(X_train, "columns") else [],
+                        "preprocessors": preprocessors,
+                        "algorithm": algorithm_name,
+                        "X_test": X_test,
+                    }
+                    return NodeExecutionResult(outputs={"model": model_payload})
+                
+                model = LinearRegression(fit_intercept=fit_intercept)
+        
+        # Fit model (CPU path)
+        model.fit(X_train_poly, y_train)
+        predictions = model.predict(X_test_poly)
         
         model_payload = {
             "estimator": model,
-            "y_true": test_payload["y"],
+            "y_true": y_test,
             "y_pred": predictions,
             "problem_type": "regression",
             "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
             "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
             "raw_schema": train_payload.get("raw_schema"),
-            "encoded_columns": train_payload.get("encoded_columns") or [],
-            "preprocessors": train_payload.get("preprocessors", []),
-            "algorithm": "LinearRegression",
+            "encoded_columns": list(X_train.columns) if hasattr(X_train, "columns") else [],
+            "preprocessors": preprocessors,
+            "algorithm": algorithm_name,
+            "X_test": X_test,
         }
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -1692,7 +1998,13 @@ class PipelineExecutor:
         if train_payload is None or test_payload is None:
             raise ValueError("Gradient Boosting requires train/test data")
         
-        problem_type = train_payload.get("problem_type") or test_payload.get("problem_type") or "classification"
+        # Handle target selection and encoding if needed
+        X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
+        X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
+        
+        if not problem_type:
+             problem_type = "classification"
+
         n_estimators = int(instance.properties.get("n_estimators", "100"))
         learning_rate = float(instance.properties.get("learning_rate", "0.1"))
         max_depth = int(instance.properties.get("max_depth", "3"))
@@ -1713,19 +2025,19 @@ class PipelineExecutor:
                 random_state=random_state,
             )
         
-        model.fit(train_payload["X"], train_payload["y"])
-        predictions = model.predict(test_payload["X"])
+        model.fit(X_train, y_train)
+        predictions = model.predict(X_test)
         
         model_payload = {
             "estimator": model,
-            "X_test": test_payload["X"],  # Store test features for graph generation
-            "y_true": test_payload["y"],
+            "X_test": X_test,  # Store test features for graph generation
+            "y_true": y_test,
             "y_pred": predictions,
             "problem_type": problem_type,
             "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
             "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
             "raw_schema": train_payload.get("raw_schema"),
-            "encoded_columns": train_payload.get("encoded_columns") or [],
+            "encoded_columns": list(X_train.columns) if hasattr(X_train, "columns") else [],
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "GradientBoosting",
         }
@@ -4383,7 +4695,7 @@ class PipelineExecutor:
         model_type = instance.properties.get("model_type", "none")
         if model_type == "none" or model_type not in ["random_forest", "svm", "logistic_regression", "linear_regression", 
                                                        "gradient_boosting", "adaboost", "knn", "naive_bayes", 
-                                                       "polynomial_regression", "kmeans"]:
+                                                       "kmeans"]:
             # Try to detect from base_model input
             base_model_input = inputs.get("base_model", {})
             if isinstance(base_model_input, dict) and "algorithm" in base_model_input:
@@ -4398,7 +4710,6 @@ class PipelineExecutor:
                     "adaboost": "adaboost",
                     "knn": "knn",
                     "naive_bayes": "naive_bayes",
-                    "polynomial_regression": "polynomial_regression",
                     "kmeans": "kmeans",
                 }
                 model_type = algorithm_to_type.get(algorithm, "random_forest")
@@ -4458,7 +4769,6 @@ class PipelineExecutor:
             "adaboost": "adaboost",
             "knn": "knn",
             "naive_bayes": "naive_bayes",
-            "polynomial_regression": "polynomial_regression",
             "kmeans": "kmeans",
         }
         
@@ -4527,10 +4837,15 @@ class PipelineExecutor:
             return {
                 "var_smoothing": [1e-9, 1e-8, 1e-7, 1e-6],
             }
-        elif model_type == "polynomial_regression":
+        elif model_type == "linear_regression":
+            # Return hyperparameters for linear regression (including polynomial case)
             return {
-                "degree": [2, 3, 4],
-                "include_bias": [True, False],
+                "degree": [1, 2, 3, 4],
+                "solver": ["normal", "sgd"],
+                "regularization": ["none", "l1", "l2", "elasticnet"],
+                "alpha": [0.01, 0.1, 1.0, 10.0],
+                "l1_ratio": [0.1, 0.3, 0.5, 0.7, 0.9],
+                "fit_intercept": [True, False],
             }
         elif model_type == "kmeans":
             return {

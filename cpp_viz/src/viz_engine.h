@@ -86,10 +86,24 @@ public:
         const std::map<std::string, std::string>& properties = std::map<std::string, std::string>()
     );
 
+    // Modern renderer methods (opt-in via properties)
+    QWidget* createModernScatterPlot(
+        const py::array_t<double>& x,
+        const py::array_t<double>& y,
+        const py::array_t<double>& z = py::array_t<double>(),
+        const py::array_t<double>& colors = py::array_t<double>(),
+        bool is3D = false,
+        const std::string& title = "Scatter Plot",
+        const std::map<std::string, std::string>& properties = std::map<std::string, std::string>()
+    );
+
 private:
     // Helper methods
     std::vector<double> numpyToVector(const py::array_t<double>& arr);
     std::vector<int> numpyToVectorInt(const py::array_t<int>& arr);
+    
+    // Check if modern renderer should be used
+    bool shouldUseModernRenderer(const std::map<std::string, std::string>& properties) const;
 };
 
 #endif // VIZ_ENGINE_H

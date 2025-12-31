@@ -11,6 +11,9 @@
 #include <QFont>
 #include <Qt>
 #include <QtCharts>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 QWidget* createLossCurveChart(
     const std::vector<double>& epochs,
@@ -123,7 +126,10 @@ QWidget* createLossCurveChart(
     trainSeries->setPen(QPen(trainLineColor, lineWidth));
     
     for (size_t i = 0; i < epochs.size(); ++i) {
-        trainSeries->append(epochs[i], train_loss[i]);
+        // Skip NaN and Inf values to prevent Qt Charts warnings
+        if (std::isfinite(epochs[i]) && std::isfinite(train_loss[i])) {
+            trainSeries->append(epochs[i], train_loss[i]);
+        }
     }
     
     chart->addSeries(trainSeries);
@@ -136,7 +142,10 @@ QWidget* createLossCurveChart(
         valSeries->setPen(QPen(valLineColor, lineWidth));
         
         for (size_t i = 0; i < epochs.size(); ++i) {
-            valSeries->append(epochs[i], val_loss[i]);
+            // Skip NaN and Inf values to prevent Qt Charts warnings
+            if (std::isfinite(epochs[i]) && std::isfinite(val_loss[i])) {
+                valSeries->append(epochs[i], val_loss[i]);
+            }
         }
         
         chart->addSeries(valSeries);

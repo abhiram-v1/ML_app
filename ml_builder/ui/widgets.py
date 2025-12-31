@@ -13,7 +13,8 @@ except ImportError:
 
 import pandas as pd
 from PySide6.QtCore import Qt, QSize, Signal, QMimeData, QAbstractTableModel, QRectF
-from PySide6.QtGui import QDrag, QColor, QPainter, QPen, QBrush, QFont, QFontMetrics
+from PySide6.QtGui import QDrag, QColor, QPainter, QPen, QBrush, QFont, QFontMetrics, QIcon
+from pathlib import Path
 from .material_icons import icon, icon_label, get_icon_name
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -62,6 +63,7 @@ class DatasetListWidget(QListWidget):
         super().__init__()
         self.setSelectionMode(QAbstractItemView.SingleSelection)
         self.setDragEnabled(True)
+        # Remove focus rectangle (white circle) - stylesheet handles outline removal
 
     def startDrag(self, supportedActions) -> None:  # noqa: D401
         item = self.currentItem()
@@ -82,6 +84,7 @@ class SavedModelListWidget(QListWidget):
         super().__init__()
         self.setSelectionMode(QAbstractItemView.SingleSelection)
         self.setDragEnabled(True)
+        # Remove focus rectangle (white circle) - stylesheet handles outline removal
 
     def startDrag(self, supportedActions) -> None:  # noqa: D401
         item = self.currentItem()
@@ -121,7 +124,7 @@ class SavedModelsPanel(QWidget):
         
         # Models category
         models_group = QGroupBox("Saved Models")
-        models_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        # Use global theme style for QGroupBox
         models_group_layout = QVBoxLayout()
         models_group_layout.setContentsMargins(8, 20, 8, 8)
         
@@ -129,17 +132,19 @@ class SavedModelsPanel(QWidget):
         self.list_widget.itemDoubleClicked.connect(self._handle_double_click)
         models_group_layout.addWidget(self.list_widget)
         
-        # Control buttons
+        # Control buttons (Simplified: Removed refresh/delete from here, moved to context menu)
+        # We can add an 'Import Model' button here later if needed
+        # For now, let's keep it clean or maybe kept Refresh if user wants to force reload
         controls = QHBoxLayout()
         refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self.refresh_models)
         controls.addWidget(refresh_btn)
-        delete_btn = QPushButton("Delete")
-        delete_btn.setIcon(icon("delete", color="#cccccc", size=14))
-        delete_btn.clicked.connect(self._delete_selected_model)
-        controls.addWidget(delete_btn)
         controls.addStretch()
         models_group_layout.addLayout(controls)
+        
+        # Enable context menu
+        self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self._show_context_menu)
         
         models_group.setLayout(models_group_layout)
         content_layout.addWidget(models_group)
@@ -152,10 +157,14 @@ class SavedModelsPanel(QWidget):
     def refresh_models(self) -> None:
         """Refresh the list of saved models."""
         self.list_widget.clear()
+        # Load model icon
+        model_icon_path = Path(__file__).parent / "icons" / "models.svg"
+        model_icon = QIcon(str(model_icon_path)) if model_icon_path.exists() else QIcon()
         try:
-            models = self.model_store.list_models()
+            models = self.model_store.list_active_models()
             for meta in models:
                 item = QListWidgetItem(f"{meta.name} ({meta.algorithm})")
+                item.setIcon(model_icon)
                 item.setData(Qt.UserRole, meta.model_id)
                 self.list_widget.addItem(item)
         except Exception:  # noqa: BLE001
@@ -166,12 +175,46 @@ class SavedModelsPanel(QWidget):
         if model_id:
             self.model_double_clicked.emit(model_id)
     
+    def _show_context_menu(self, position) -> None:
+        """Show context menu for model items."""
+        item = self.list_widget.itemAt(position)
+        if not item:
+            return
+            
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu()
+        
+        delete_action = menu.addAction("Delete Permanently")
+        archive_action = menu.addAction("Archive")
+        
+        action = menu.exec(self.list_widget.mapToGlobal(position))
+        
+        if action == delete_action:
+            self._delete_selected_model()
+        elif action == archive_action:
+            self._archive_selected_model()
+
+    def _archive_selected_model(self) -> None:
+        """Archive the currently selected model."""
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        
+        model_id = item.data(Qt.UserRole)
+        if not model_id:
+            return
+            
+        try:
+            self.model_store.archive_model(model_id)
+            self.refresh_models()
+        except Exception as e:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(self, "Error", f"Failed to archive model: {e}")
+
     def _delete_selected_model(self) -> None:
         """Delete the currently selected model."""
         item = self.list_widget.currentItem()
         if not item:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "No Selection", "Please select a model to delete.")
             return
         
         model_id = item.data(Qt.UserRole)
@@ -185,7 +228,7 @@ class SavedModelsPanel(QWidget):
         reply = QMessageBox.question(
             self,
             "Delete Model",
-            f"Are you sure you want to delete '{model_name}'?\n\nThis action cannot be undone.",
+            f"Are you sure you want to PERMANENTLY delete '{model_name}'?\n\nThis action cannot be undone.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
@@ -194,14 +237,15 @@ class SavedModelsPanel(QWidget):
             try:
                 self.model_store.delete_model(model_id)
                 self.refresh_models()
-                QMessageBox.information(self, "Success", "Model deleted successfully.")
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to delete model: {e}")
 
 
 class DatasetPanel(QWidget):
     dataset_double_clicked = Signal(str)
-    dataset_deleted = Signal(str)  # Emit when dataset is deleted
+    dataset_double_clicked = Signal(str)
+    dataset_deleted = Signal(str)  # Emit when dataset is deleted (permanently)
+    dataset_archived = Signal(str) # Emit when dataset is archived
 
     def __init__(self) -> None:
         super().__init__()
@@ -223,7 +267,7 @@ class DatasetPanel(QWidget):
         
         # Datasets category
         datasets_group = QGroupBox("Datasets")
-        datasets_group.setStyleSheet("QGroupBox { font-weight: bold; margin-top: 8px; padding-top: 12px; } QGroupBox::title { subcontrol-origin: margin; left: 8px; }")
+        # Use global theme style for QGroupBox
         datasets_group_layout = QVBoxLayout()
         datasets_group_layout.setContentsMargins(8, 20, 8, 8)
         
@@ -231,14 +275,13 @@ class DatasetPanel(QWidget):
         self.list_widget.itemDoubleClicked.connect(self._handle_double_click)
         datasets_group_layout.addWidget(self.list_widget)
         
-        # Control buttons
-        controls = QHBoxLayout()
-        delete_btn = QPushButton("Delete")
-        delete_btn.setIcon(icon("delete", color="#cccccc", size=14))
-        delete_btn.clicked.connect(self._delete_selected_dataset)
-        controls.addWidget(delete_btn)
-        controls.addStretch()
-        datasets_group_layout.addLayout(controls)
+        # Control buttons removed - using context menu instead
+        # We can add an 'Import Dataset' button here if not present elsewhere, 
+        # but importing is usually done via File menu or toolbar.
+        
+        # Enable context menu
+        self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self._show_context_menu)
         
         datasets_group.setLayout(datasets_group_layout)
         content_layout.addWidget(datasets_group)
@@ -248,12 +291,38 @@ class DatasetPanel(QWidget):
         scroll.setWidget(content_widget)
         layout.addWidget(scroll, 1)
     
+    def _show_context_menu(self, position) -> None:
+        """Show context menu for dataset items."""
+        item = self.list_widget.itemAt(position)
+        if not item:
+            return
+            
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu()
+        
+        delete_action = menu.addAction("Delete (Remove from list)")
+        archive_action = menu.addAction("Archive")
+        
+        action = menu.exec(self.list_widget.mapToGlobal(position))
+        
+        if action == delete_action:
+            self._delete_selected_dataset()
+        elif action == archive_action:
+            self._archive_selected_dataset()
+
+    def _archive_selected_dataset(self) -> None:
+        """Archive selection."""
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        dataset_id = item.data(Qt.UserRole)
+        if dataset_id:
+            self.dataset_archived.emit(dataset_id)
+
     def _delete_selected_dataset(self) -> None:
         """Delete the currently selected dataset."""
         item = self.list_widget.currentItem()
         if not item:
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "No Selection", "Please select a dataset to delete.")
             return
         
         dataset_id = item.data(Qt.UserRole)
@@ -278,8 +347,12 @@ class DatasetPanel(QWidget):
     def update_datasets(self, datasets: list[DatasetRef]) -> None:
         current_id = self.current_dataset_id
         self.list_widget.clear()
+        # Load dataset icon
+        dataset_icon_path = Path(__file__).parent / "icons" / "datasets.svg"
+        dataset_icon = QIcon(str(dataset_icon_path)) if dataset_icon_path.exists() else QIcon()
         for ref in datasets:
             item = QListWidgetItem(f"{ref.name} ({ref.shape_text})")
+            item.setIcon(dataset_icon)
             item.setData(Qt.UserRole, ref.dataset_id)
             self.list_widget.addItem(item)
             if current_id == ref.dataset_id:
@@ -363,7 +436,7 @@ class TargetDropWidget(QFrame):
         super().__init__()
         self.setAcceptDrops(True)
         self.setFrameShape(QFrame.StyledPanel)
-        self.setFrameShadow(QFrame.Raised)
+        self.setFrameShadow(QFrame.Plain)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         self.title = QLabel("Target Feature")
@@ -371,7 +444,8 @@ class TargetDropWidget(QFrame):
         self.target_label = QLabel("Drop a column here")
         self.target_label.setWordWrap(True)
         self.problem_label = QLabel("")
-        self.problem_label.setStyleSheet("color: #bbbbbb; font-size: 11px;")
+        self.problem_label.setObjectName("subtextLabel")
+        self.problem_label.setStyleSheet("color: #bbbbbb;") # font-size handled by theme
         layout.addWidget(self.title)
         layout.addSpacing(6)
         layout.addWidget(self.target_label)
@@ -478,14 +552,15 @@ class ColumnDropWidget(QFrame):
         super().__init__()
         self.setAcceptDrops(True)
         self.setFrameShape(QFrame.StyledPanel)
-        self.setFrameShadow(QFrame.Raised)
+        self.setFrameShadow(QFrame.Plain)
         self._column_name: Optional[str] = None
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         self.label = QLabel(label)
         self.label.setWordWrap(True)
-        self.label.setStyleSheet("color: #888888; font-size: 11px;")
+        self.label.setObjectName("subtextLabel")
+        self.label.setStyleSheet("color: #888888;")
         layout.addWidget(self.label)
         
         self.current_column_label = QLabel("")
@@ -537,6 +612,169 @@ class ColumnDropWidget(QFrame):
             self.set_column(column)
             self.column_dropped.emit(column)
             event.acceptProposedAction()
+
+
+class _DropZoneFrame(QFrame):
+    """Internal frame for handling drag-and-drop in MultiColumnDropWidget."""
+    
+    def __init__(self, label_text: str, drop_callback) -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setFrameShadow(QFrame.Plain)
+        self._drop_callback = drop_callback
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        
+        self.label = QLabel(label_text)
+        self.label.setWordWrap(True)
+        self.label.setObjectName("subtextLabel")
+        self.label.setStyleSheet("color: #888888;")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.label)
+    
+    def set_label_text(self, text: str) -> None:
+        """Update label text."""
+        self.label.setText(text)
+    
+    def set_label_style(self, style: str) -> None:
+        """Update label style."""
+        # Remove font-size from style if present to allow theme to control it
+        cleaned_style = style.replace("font-size: 11px;", "").replace("font-size:11px;", "").replace("font-size: 11px", "")
+        self.label.setStyleSheet(cleaned_style)
+    
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            event.acceptProposedAction()
+            self.setStyleSheet("QFrame { background-color: #2a5a8a; border: 2px dashed #5a9eff; }")
+    
+    def dragLeaveEvent(self, event) -> None:
+        self.setStyleSheet("")
+    
+    def dropEvent(self, event) -> None:
+        self.setStyleSheet("")
+        if not event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            return
+        
+        data = json.loads(bytes(event.mimeData().data(COLUMN_MIME_TYPE)).decode("utf-8"))
+        column = data.get("column")
+        if column and self._drop_callback:
+            self._drop_callback(column)
+        event.acceptProposedAction()
+
+
+class MultiColumnDropWidget(QWidget):
+    """Widget for dropping multiple columns from Data Inspector."""
+    
+    columns_changed = Signal(list)  # Emits list of column names
+    
+    def __init__(self, label: str = "Drop columns here", allow_multiple: bool = True) -> None:
+        super().__init__()
+        self.setAcceptDrops(True)
+        self._columns: list[str] = []
+        self._allow_multiple = allow_multiple
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+        
+        # Drop zone
+        self.drop_zone = _DropZoneFrame(label, self._handle_drop)
+        self.drop_zone.setMinimumHeight(50)
+        layout.addWidget(self.drop_zone)
+        
+        # List of selected columns
+        self.columns_list = QListWidget()
+        self.columns_list.setMaximumHeight(150)
+        self.columns_list.itemDoubleClicked.connect(self._remove_column_item)
+        layout.addWidget(self.columns_list)
+        
+        # Remove all button
+        remove_all_btn = QPushButton("Clear All")
+        remove_all_btn.clicked.connect(self._clear_all)
+        remove_all_btn.setMaximumWidth(100)
+        layout.addWidget(remove_all_btn)
+    
+    def _handle_drop(self, column_name: str) -> None:
+        """Handle column drop."""
+        self._add_column(column_name)
+    
+    def _add_column(self, column_name: str) -> None:
+        """Add a column to the list if not already present."""
+        if not self._allow_multiple:
+            # If single column mode, replace existing
+            self._columns.clear()
+            self.columns_list.clear()
+            self._columns.append(column_name)
+        else:
+            # Add only if not already present
+            if column_name not in self._columns:
+                self._columns.append(column_name)
+            else:
+                return  # Already exists
+        
+        # Update list widget
+        item = QListWidgetItem(column_name)
+        item.setData(Qt.UserRole, column_name)
+        self.columns_list.addItem(item)
+        
+        # Update drop zone label
+        if self._columns:
+            self.drop_zone.set_label_text(f"{len(self._columns)} column(s) selected")
+            self.drop_zone.set_label_style("color: #4ec9b0; font-size: 11px;")
+        else:
+            self.drop_zone.set_label_text("Drop columns here")
+            self.drop_zone.set_label_style("color: #888888; font-size: 11px;")
+        
+        self.columns_changed.emit(self._columns.copy())
+    
+    def _remove_column_item(self, item: QListWidgetItem) -> None:
+        """Remove a column when double-clicked."""
+        column_name = item.data(Qt.UserRole)
+        if column_name in self._columns:
+            self._columns.remove(column_name)
+        self.columns_list.takeItem(self.columns_list.row(item))
+        
+        # Update drop zone label
+        if self._columns:
+            self.drop_zone.set_label_text(f"{len(self._columns)} column(s) selected")
+            self.drop_zone.set_label_style("color: #4ec9b0; font-size: 11px;")
+        else:
+            self.drop_zone.set_label_text("Drop columns here")
+            self.drop_zone.set_label_style("color: #888888; font-size: 11px;")
+        
+        self.columns_changed.emit(self._columns.copy())
+    
+    def _clear_all(self) -> None:
+        """Clear all columns."""
+        self._columns.clear()
+        self.columns_list.clear()
+        self.drop_zone.set_label_text("Drop columns here")
+        self.drop_zone.set_label_style("color: #888888; font-size: 11px;")
+        self.columns_changed.emit([])
+    
+    def set_columns(self, columns: list[str]) -> None:
+        """Set the columns list."""
+        self._columns = columns.copy() if columns else []
+        self.columns_list.clear()
+        
+        for col in self._columns:
+            item = QListWidgetItem(col)
+            item.setData(Qt.UserRole, col)
+            self.columns_list.addItem(item)
+        
+        # Update drop zone label
+        if self._columns:
+            self.drop_zone.set_label_text(f"{len(self._columns)} column(s) selected")
+            self.drop_zone.set_label_style("color: #4ec9b0; font-size: 11px;")
+        else:
+            self.drop_zone.set_label_text("Drop columns here")
+            self.drop_zone.set_label_style("color: #888888; font-size: 11px;")
+    
+    def get_columns(self) -> list[str]:
+        """Get the current list of column names."""
+        return self._columns.copy()
 
 
 class QualityScoreGauge(QWidget):
@@ -829,7 +1067,7 @@ class DataInspector(QWidget):
     dataset_double_clicked = Signal(str)
     target_column_dropped = Signal(str, str)
     problem_type_changed = Signal(str, object)
-    analysis_requested = Signal(str)  # Emits dataset_id when analysis is requested
+    target_suggestions_requested = Signal(str)  # Emits dataset_id when target suggestions are requested
 
     def __init__(self) -> None:
         super().__init__()
@@ -871,29 +1109,6 @@ class DataInspector(QWidget):
         dataset_group_layout = QVBoxLayout()
         dataset_group_layout.setContentsMargins(8, 20, 8, 8)
         
-        # Run Analysis button at the top
-        self.run_analysis_btn = QPushButton("Run Analysis")
-        self.run_analysis_btn.setEnabled(False)
-        self.run_analysis_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #007acc;
-                color: white;
-                font-weight: bold;
-                padding: 8px;
-                border: none;
-                border-radius: 4px;
-            }
-            QPushButton:hover {
-                background-color: #0098ff;
-            }
-            QPushButton:disabled {
-                background-color: #3e3e42;
-                color: #888;
-            }
-        """)
-        self.run_analysis_btn.clicked.connect(self._on_run_analysis_clicked)
-        dataset_group_layout.addWidget(self.run_analysis_btn)
-        
         self.dataset_list = DatasetListWidget()
         self.dataset_list.itemDoubleClicked.connect(self._emit_dataset_double_click)
         self.dataset_list.currentItemChanged.connect(self._handle_dataset_selection)
@@ -922,6 +1137,13 @@ class DataInspector(QWidget):
         self.target_drop.setEnabled(False)
         self.target_drop.target_dropped.connect(self._handle_target_dropped)
         target_group_layout.addWidget(self.target_drop)
+        
+        # Add "Suggest Target" button
+        suggest_target_btn = QPushButton("Suggest Target Features")
+        suggest_target_btn.setEnabled(False)
+        suggest_target_btn.clicked.connect(self._handle_suggest_target)
+        target_group_layout.addWidget(suggest_target_btn)
+        self.suggest_target_btn = suggest_target_btn
 
         self.problem_combo = QComboBox()
         self.problem_combo.addItem("Auto detect", "auto")
@@ -970,8 +1192,12 @@ class DataInspector(QWidget):
         current_id = self._current_dataset_id
         self._datasets = {ref.dataset_id: ref for ref in datasets}
         self.dataset_list.clear()
+        # Load dataset icon
+        dataset_icon_path = Path(__file__).parent / "icons" / "datasets.svg"
+        dataset_icon = QIcon(str(dataset_icon_path)) if dataset_icon_path.exists() else QIcon()
         for ref in datasets:
             item = QListWidgetItem(f"{ref.name} ({ref.shape_text})")
+            item.setIcon(dataset_icon)
             item.setData(Qt.UserRole, ref.dataset_id)
             self.dataset_list.addItem(item)
             if current_id == ref.dataset_id:
@@ -991,7 +1217,7 @@ class DataInspector(QWidget):
         self.column_list.set_columns(dataset_id, list(ref.dataframe.columns))
         self.column_list.setEnabled(True)
         self.target_drop.setEnabled(True)
-        self.run_analysis_btn.setEnabled(True)
+        self.suggest_target_btn.setEnabled(True)
         info = {
             "column": getattr(ref, "target_column", None),
             "problem_type": getattr(ref, "problem_type", None),
@@ -1039,6 +1265,7 @@ class DataInspector(QWidget):
             self.column_list.clear()
             self.column_list.setEnabled(False)
             self.target_drop.setEnabled(False)
+            self.suggest_target_btn.setEnabled(False)
             self.problem_combo.setEnabled(False)
             self.problem_combo.setCurrentIndex(0)
             self.target_drop.set_target(None, None, None)
@@ -1046,7 +1273,6 @@ class DataInspector(QWidget):
             self._update_warning(None)
             self.imbalance_summary.clear()
             self.missing_summary.clear()
-            self.run_analysis_btn.setEnabled(False)
 
     def _select_dataset(self, dataset_id: str) -> None:
         for i in range(self.dataset_list.count()):
@@ -1062,6 +1288,14 @@ class DataInspector(QWidget):
             self._select_dataset(dataset_id)
             self.display_dataset(dataset_id)
         self.target_column_dropped.emit(dataset_id, column)
+    
+    def _handle_suggest_target(self) -> None:
+        """Handle Suggest Target Features button click."""
+        if not self._current_dataset_id:
+            return
+        
+        # Emit signal to request target suggestions
+        self.target_suggestions_requested.emit(self._current_dataset_id)
 
     def _handle_problem_selection(self) -> None:
         if self._suspend_problem_signal:
@@ -1117,11 +1351,6 @@ class DataInspector(QWidget):
         self._update_missing_summary()
         self._update_imbalance_summary()
     
-    def _on_run_analysis_clicked(self) -> None:
-        """Handle Run Analysis button click."""
-        if self._current_dataset_id:
-            self.analysis_requested.emit(self._current_dataset_id)
-
     def _update_missing_summary(self) -> None:
         if not self._current_dataset_id:
             self.missing_summary.clear()
@@ -1259,8 +1488,30 @@ class NodePalette(QWidget):
         self.tree.clear()
         self._all_items.clear()
         categories = self.registry.list_by_category()
-        # Sort categories for consistent display (Testing should appear)
-        sorted_categories = sorted(categories.items())
+        # Define category order (preprocessing/processing should come before models)
+        category_order = [
+            "Data",
+            "Processing",  # Preprocessing nodes
+            "Models",
+            "Visualization",
+            "Outputs",
+            "Testing",
+            "Debugging",
+            "Logic",
+            "Variables",
+            "Error Handling",
+            "System Integration",
+            "Custom",
+        ]
+        # Sort categories according to defined order
+        def get_category_priority(category: str) -> int:
+            try:
+                return category_order.index(category)
+            except ValueError:
+                # Categories not in the list go to the end
+                return len(category_order)
+        
+        sorted_categories = sorted(categories.items(), key=lambda x: get_category_priority(x[0]))
         for category, definitions in sorted_categories:
             cat_item = QTreeWidgetItem([category])
             self.tree.addTopLevelItem(cat_item)
@@ -1273,6 +1524,18 @@ class NodePalette(QWidget):
                 cat_item.addChild(node_item)
                 self._all_items[definition.type_name] = node_item
             cat_item.setExpanded(True)
+        
+        # Add special Prototype category at the very bottom for testing new designs
+        proto_cat = QTreeWidgetItem(["🧪 Prototype Nodes"])
+        proto_cat.setExpanded(True)
+        self.tree.addTopLevelItem(proto_cat)
+        self._all_items["__prototype__"] = proto_cat
+        
+        # Add Blender-style dummy Random Forest node
+        dummy_node = QTreeWidgetItem(["⭐ Blender-Style Random Forest (NEW!)"])
+        dummy_node.setData(0, Qt.UserRole, "__dummy_random_forest__")
+        proto_cat.addChild(dummy_node)
+        self._all_items["__dummy_random_forest__"] = dummy_node
     
     def refresh(self) -> None:
         """Refresh the palette to show newly registered nodes."""
@@ -1407,33 +1670,86 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "num_inputs": PropertyField("Number of Models", "2"),
     },
     "data_balancer": {
-        "method": PropertyField("Method", "select", ["select", "none", "smote"], True),
+        "method": PropertyField(
+            "Method",
+            "select",
+            [
+                "select",
+                "none",
+                "random_oversampling",
+                "random_undersampling",
+                "smote",
+                "adasyn",
+                "borderline_smote",
+                "tomek_links",
+                "edited_nearest_neighbours",
+                "smote_tomek",
+                "smote_enn",
+            ],
+            True,
+        ),
         "random_state": PropertyField("Random State", "42"),
     },
     "random_forest": {
+        "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
         "n_estimators": PropertyField("Trees", "200"),
         "max_depth": PropertyField("Max Depth", "", None, True),
     },
-    "polynomial_regression": {
-        "degree": PropertyField("Polynomial Degree", "", None, True),
-        "include_bias": PropertyField("Include Bias", "true", ["true", "false"]),
-        "interaction_only": PropertyField("Interaction Only", "false", ["true", "false"]),
-    },
     "svm": {
+        "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
         "kernel": PropertyField("Kernel", "rbf", ["rbf", "linear", "poly", "sigmoid"]),
         "c": PropertyField("C (Regularization)", "1.0"),
         "gamma": PropertyField("Gamma", "scale", ["scale", "auto"]),
         "random_state": PropertyField("Random State", "42"),
     },
     "logistic_regression": {
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
         "c": PropertyField("C (Regularization)", "1.0"),
         "max_iter": PropertyField("Max Iterations", "1000"),
         "random_state": PropertyField("Random State", "42"),
     },
     "linear_regression": {
-        "fit_intercept": PropertyField("Fit Intercept", "true", ["true", "false"]),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
+        "degree": PropertyField("Degree", "1", None, False),
+        "solver": PropertyField(
+            "Solver",
+            "normal",
+            ["normal", "sgd"],
+            False,
+        ),
+        "loss": PropertyField(
+            "Loss Function",
+            "squared_error",
+            ["squared_error", "huber", "epsilon_insensitive", "squared_epsilon_insensitive"],
+            False,
+        ),
+        "regularization": PropertyField(
+            "Regularization",
+            "none",
+            ["none", "l1", "l2", "elasticnet"],
+            False,
+        ),
+        "alpha": PropertyField("Regularization Strength", "1.0", None, False),
+        "l1_ratio": PropertyField("L1 Ratio (for ElasticNet)", "0.5", None, False),
+        "fit_intercept": PropertyField("Fit Intercept", "true", ["true", "false"], False),
+        "max_iter": PropertyField("Max Iterations", "1000", None, False),
+        "learning_rate": PropertyField(
+            "Learning Rate Schedule",
+            "constant",
+            ["constant", "optimal", "invscaling", "adaptive"],
+            False,
+        ),
+        "learning_rate_init": PropertyField("Initial Learning Rate", "0.01", None, False),
+        "random_state": PropertyField("Random State", "42", None, False),
+        "tolerance": PropertyField("Tolerance", "0.001", None, False),
+        "include_bias": PropertyField("Include Bias (for polynomial)", "true", ["true", "false"], False),
+        "interaction_only": PropertyField("Interaction Only (for polynomial)", "false", ["true", "false"], False),
     },
     "gradient_boosting": {
+        "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
         "n_estimators": PropertyField("Estimators", "100"),
         "learning_rate": PropertyField("Learning Rate", "0.1"),
         "max_depth": PropertyField("Max Depth", "3"),
@@ -2093,6 +2409,49 @@ class PropertiesPanel(QWidget):
                             break
         return columns
     
+    def _get_target_from_connected_dataset(self, node: NodeInstance) -> Optional[str]:
+        """Get target column from connected dataset node (traces back through connections)."""
+        if not self.graph_model or not self.dataset_manager:
+            return None
+        
+        # Trace back through connections to find dataset node
+        visited = set()
+        to_check = [node.node_id]
+        
+        while to_check:
+            current_id = to_check.pop(0)
+            if current_id in visited:
+                continue
+            visited.add(current_id)
+            
+            # Check all incoming connections
+            for connection in self.graph_model.connections:
+                if connection.target_node == current_id:
+                    source_node = self.graph_model.nodes.get(connection.source_node)
+                    if not source_node:
+                        continue
+                    
+                    # If this is a dataset node, get target from it
+                    if source_node.definition.type_name == "dataset":
+                        dataset_id = source_node.properties.get("dataset_id")
+                        if dataset_id:
+                            # Get target from Data Inspector config first, then from dataset ref
+                            if self.data_inspector:
+                                config = self.data_inspector.get_dataset_config(dataset_id)
+                                if config and config.get("target_column"):
+                                    return config.get("target_column")
+                            
+                            # Fallback to dataset ref
+                            dataset = self.dataset_manager.get_dataset(dataset_id)
+                            if dataset and dataset.target_column:
+                                return dataset.target_column
+                    
+                    # Continue tracing back (for train/test split nodes, etc.)
+                    if connection.source_node not in visited:
+                        to_check.append(connection.source_node)
+        
+        return None
+    
     def _detect_connected_model_type(self, node: NodeInstance) -> Optional[str]:
         """Detect model type from connected algorithm nodes."""
         if not self.graph_model:
@@ -2108,7 +2467,6 @@ class PropertiesPanel(QWidget):
             "adaboost": "adaboost",
             "knn": "knn",
             "naive_bayes": "naive_bayes",
-            "polynomial_regression": "polynomial_regression",
             "kmeans": "kmeans",
         }
         
@@ -2181,6 +2539,16 @@ class PropertiesPanel(QWidget):
         if node.definition.type_name in ("outlier_treatment", "distribution_transform", "categorical_normalize", 
                                          "rare_category_consolidation", "categorical_encoding", "feature_scaling"):
             self._build_preprocessing_node_ui(node, schema)
+            return
+        
+        # Special handling for linear regression node (dynamic display name and conditional properties)
+        if node.definition.type_name == "linear_regression":
+            self._build_linear_regression_ui(node, schema)
+            return
+        
+        # Special handling for nodes that accept multiple columns via drag-and-drop
+        if node.definition.type_name in ("select_columns", "drop_columns", "group_by", "aggregate"):
+            self._build_multi_column_node_ui(node, schema)
             return
         
         # Get default form layout for backward compatibility
@@ -2779,7 +3147,7 @@ class PropertiesPanel(QWidget):
             return editor
         
         # Numeric inputs
-        if any(key.endswith(suffix) for suffix in ["_size", "_width", "_alpha", "bins", "_window", "_sigma"]):
+        if any(key.endswith(suffix) for suffix in ["_size", "_width", "_alpha", "bins", "_window", "_sigma", "degree", "l1_ratio", "learning_rate_init", "tolerance"]) or key in ["alpha", "l1_ratio", "learning_rate_init", "tolerance", "degree", "max_iter", "random_state"]:
             try:
                 num_value = float(current_value) if current_value else float(field.default)
                 if key.endswith("_alpha"):
@@ -3030,6 +3398,417 @@ class PropertiesPanel(QWidget):
             # Set initial visibility
             method = node.properties.get("encoding_method", "one_hot")
             update_encoding_visibility()
+    
+    def _build_algorithm_node_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
+        """Build UI for algorithm nodes with auto-populated target_column from dataset."""
+        form_layout = self._get_form_layout("Configuration")
+        
+        # Auto-populate target_column from connected dataset if not set
+        current_target = node.properties.get("target_column", "")
+        if not current_target:
+            auto_target = self._get_target_from_connected_dataset(node)
+            if auto_target:
+                node.properties["target_column"] = auto_target
+                current_target = auto_target
+        
+        # Add all properties
+        for key, field in schema.items():
+            if key == "target_column":
+                # Use ColumnDropWidget for target column with auto-populated value
+                target_drop = ColumnDropWidget("Drop target column here (or auto from dataset)")
+                if current_target:
+                    target_drop.set_column(current_target)
+                
+                def handle_target_drop(column_name: str) -> None:
+                    if not self._active_node or self._active_node.node_id != node.node_id:
+                        return
+                    node.properties["target_column"] = column_name if column_name else ""
+                    self.properties_changed.emit(node.node_id, dict(node.properties))
+                
+                target_drop.column_dropped.connect(handle_target_drop)
+                target_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                self._add_form_row(form_layout, f"{field.label}:", target_drop)
+                self._editors[key] = target_drop
+            elif key == "problem_type":
+                # For problem_type, try to auto-detect from dataset
+                current_problem = node.properties.get("problem_type", field.default)
+                if not current_problem or current_problem == field.default:
+                    # Try to get from connected dataset
+                    if self.graph_model:
+                        for connection in self.graph_model.connections:
+                            if connection.target_node == node.node_id:
+                                source_node = self.graph_model.nodes.get(connection.source_node)
+                                if source_node and source_node.definition.type_name == "dataset":
+                                    dataset_id = source_node.properties.get("dataset_id")
+                                    if dataset_id and self.data_inspector:
+                                        config = self.data_inspector.get_dataset_config(dataset_id)
+                                        if config and config.get("problem_type"):
+                                            current_problem = config.get("problem_type")
+                                            node.properties["problem_type"] = current_problem
+                                            break
+                
+                editor = QComboBox()
+                editor.addItems(field.options or [])
+                if current_problem not in (field.options or []):
+                    editor.addItem(current_problem)
+                editor.setCurrentText(current_problem)
+                editor.currentTextChanged.connect(lambda value, k=key: self._handle_choice_change(k, value))
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                label_text = f"{field.label}:"
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors[key] = editor
+            else:
+                # Generic property editor for other fields
+                self._add_property_editor(node, key, field, form_layout)
+    
+    def _build_linear_regression_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
+        """Build UI for linear regression node with conditional properties based on solver and degree."""
+        form_layout = self._get_form_layout("Configuration")
+        
+        # Auto-populate target_column from connected dataset if not set
+        current_target = node.properties.get("target_column", "")
+        if not current_target:
+            auto_target = self._get_target_from_connected_dataset(node)
+            if auto_target:
+                node.properties["target_column"] = auto_target
+                current_target = auto_target
+        
+        # Store editors for conditional visibility
+        degree_editor = None
+        solver_editor = None
+        loss_editor = None
+        regularization_editor = None
+        alpha_editor = None
+        l1_ratio_editor = None
+        max_iter_editor = None
+        learning_rate_editor = None
+        learning_rate_init_editor = None
+        tolerance_editor = None
+        include_bias_editor = None
+        interaction_only_editor = None
+        
+        editor_rows = {}
+        
+        # Add all properties
+        for key, field in schema.items():
+            if key == "target_column":
+                # Use ColumnDropWidget for target column with auto-populated value
+                target_drop = ColumnDropWidget("Drop target column here (or auto from dataset)")
+                if current_target:
+                    target_drop.set_column(current_target)
+                
+                def handle_target_drop(column_name: str) -> None:
+                    if not self._active_node or self._active_node.node_id != node.node_id:
+                        return
+                    node.properties["target_column"] = column_name if column_name else ""
+                    self.properties_changed.emit(node.node_id, dict(node.properties))
+                
+                target_drop.column_dropped.connect(handle_target_drop)
+                target_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                self._add_form_row(form_layout, f"{field.label}:", target_drop)
+                self._editors[key] = target_drop
+                continue
+            
+            editor = self._add_property_editor(node, key, field, form_layout)
+            if editor:
+                # Store editors for conditional visibility
+                if key == "degree":
+                    degree_editor = editor
+                elif key == "solver":
+                    solver_editor = editor
+                elif key == "loss":
+                    loss_editor = editor
+                elif key == "regularization":
+                    regularization_editor = editor
+                elif key == "alpha":
+                    alpha_editor = editor
+                elif key == "l1_ratio":
+                    l1_ratio_editor = editor
+                elif key == "max_iter":
+                    max_iter_editor = editor
+                elif key == "learning_rate":
+                    learning_rate_editor = editor
+                elif key == "learning_rate_init":
+                    learning_rate_init_editor = editor
+                elif key == "tolerance":
+                    tolerance_editor = editor
+                elif key == "include_bias":
+                    include_bias_editor = editor
+                elif key == "interaction_only":
+                    interaction_only_editor = editor
+                
+                # Store row index for visibility control
+                for i in range(form_layout.rowCount()):
+                    item = form_layout.itemAt(i, QFormLayout.FieldRole)
+                    if item and item.widget() == editor:
+                        editor_rows[key] = i
+                        break
+        
+        # Function to update visibility based on solver and degree
+        def update_visibility() -> None:
+            if not solver_editor or not degree_editor:
+                return
+            
+            solver = solver_editor.currentText() if isinstance(solver_editor, QComboBox) else ""
+            try:
+                if isinstance(degree_editor, QSpinBox):
+                    degree_val = degree_editor.value()
+                elif isinstance(degree_editor, QLineEdit):
+                    degree_val = int(degree_editor.text())
+                else:
+                    degree_val = int(node.properties.get("degree", "1") or "1")
+            except (ValueError, TypeError):
+                degree_val = 1
+            
+            is_sgd = solver == "sgd"
+            is_polynomial = degree_val > 1
+            
+            # Loss function: only visible for SGD
+            if loss_editor:
+                loss_editor.setVisible(is_sgd)
+                if "loss" in editor_rows:
+                    row_idx = editor_rows["loss"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(is_sgd)
+            
+            # Learning rate options: only visible for SGD
+            if learning_rate_editor:
+                learning_rate_editor.setVisible(is_sgd)
+                if "learning_rate" in editor_rows:
+                    row_idx = editor_rows["learning_rate"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(is_sgd)
+            
+            if learning_rate_init_editor:
+                learning_rate_init_editor.setVisible(is_sgd)
+                if "learning_rate_init" in editor_rows:
+                    row_idx = editor_rows["learning_rate_init"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(is_sgd)
+            
+            # Regularization: visible for SGD or when using normal solver with regularization
+            if regularization_editor:
+                reg_visible = is_sgd or solver == "normal"
+                regularization_editor.setVisible(reg_visible)
+                if "regularization" in editor_rows:
+                    row_idx = editor_rows["regularization"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(reg_visible)
+            
+            # Alpha: visible when regularization is enabled
+            reg_value = ""
+            if regularization_editor and isinstance(regularization_editor, QComboBox):
+                reg_value = regularization_editor.currentText()
+            
+            alpha_visible = is_sgd or (solver == "normal" and reg_value not in ("none", ""))
+            if alpha_editor:
+                alpha_editor.setVisible(alpha_visible)
+                if "alpha" in editor_rows:
+                    row_idx = editor_rows["alpha"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(alpha_visible)
+            
+            # L1 ratio: visible for elasticnet regularization
+            l1_visible = (is_sgd or solver == "normal") and reg_value == "elasticnet"
+            if l1_ratio_editor:
+                l1_ratio_editor.setVisible(l1_visible)
+                if "l1_ratio" in editor_rows:
+                    row_idx = editor_rows["l1_ratio"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(l1_visible)
+            
+            # Max iterations: visible for SGD or regularized normal solver
+            max_iter_visible = is_sgd or (solver == "normal" and reg_value not in ("none", ""))
+            if max_iter_editor:
+                max_iter_editor.setVisible(max_iter_visible)
+                if "max_iter" in editor_rows:
+                    row_idx = editor_rows["max_iter"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(max_iter_visible)
+            
+            # Tolerance: visible for SGD or regularized normal solver
+            tol_visible = is_sgd or (solver == "normal" and reg_value not in ("none", ""))
+            if tolerance_editor:
+                tolerance_editor.setVisible(tol_visible)
+                if "tolerance" in editor_rows:
+                    row_idx = editor_rows["tolerance"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(tol_visible)
+            
+            # Polynomial-specific options: only visible when degree > 1
+            if include_bias_editor:
+                include_bias_editor.setVisible(is_polynomial)
+                if "include_bias" in editor_rows:
+                    row_idx = editor_rows["include_bias"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(is_polynomial)
+            
+            if interaction_only_editor:
+                interaction_only_editor.setVisible(is_polynomial)
+                if "interaction_only" in editor_rows:
+                    row_idx = editor_rows["interaction_only"]
+                    label_item = form_layout.itemAt(row_idx, QFormLayout.LabelRole)
+                    if label_item and label_item.widget():
+                        label_item.widget().setVisible(is_polynomial)
+            
+                # Note: Display name update is handled by get_display_name() method in NodeInstance
+        
+        # Connect signals to update visibility
+        if solver_editor and isinstance(solver_editor, QComboBox):
+            solver_editor.currentTextChanged.connect(update_visibility)
+        
+        if degree_editor and isinstance(degree_editor, (QLineEdit, QSpinBox)):
+            if isinstance(degree_editor, QLineEdit):
+                degree_editor.editingFinished.connect(update_visibility)
+            else:
+                degree_editor.valueChanged.connect(update_visibility)
+        
+        if regularization_editor and isinstance(regularization_editor, QComboBox):
+            regularization_editor.currentTextChanged.connect(update_visibility)
+        
+        # Set initial visibility
+        update_visibility()
+        
+        # Connect degree change to also trigger node update in main window
+        def handle_degree_change() -> None:
+            update_visibility()
+            # Emit properties changed to update node display name
+            if self._active_node and self._active_node.node_id == node.node_id:
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+        
+        if degree_editor:
+            if isinstance(degree_editor, QLineEdit):
+                degree_editor.editingFinished.connect(handle_degree_change)
+            elif isinstance(degree_editor, QSpinBox):
+                degree_editor.valueChanged.connect(handle_degree_change)
+    
+    def _build_multi_column_node_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
+        """Build UI for nodes that accept multiple columns via drag-and-drop."""
+        form_layout = self._get_form_layout("Configuration")
+        node_type = node.definition.type_name
+        
+        if node_type == "select_columns":
+            # Multi-column drop widget for selecting columns
+            columns_drop = MultiColumnDropWidget("Drop columns here to select", allow_multiple=True)
+            current_value = node.properties.get("columns", "[]")
+            try:
+                columns_json = json.loads(current_value) if isinstance(current_value, str) else current_value
+                if isinstance(columns_json, list):
+                    columns_drop.set_columns([str(c) for c in columns_json])
+            except (json.JSONDecodeError, TypeError):
+                pass
+            
+            def handle_columns_change(columns: list[str]) -> None:
+                if not self._active_node or self._active_node.node_id != node.node_id:
+                    return
+                # Store as JSON array
+                node.properties["columns"] = json.dumps(columns)
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            
+            columns_drop.columns_changed.connect(handle_columns_change)
+            columns_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            self._add_form_row(form_layout, "Columns to Select:", columns_drop)
+            self._editors["columns"] = columns_drop
+        
+        elif node_type == "drop_columns":
+            # Multi-column drop widget for dropping columns
+            columns_drop = MultiColumnDropWidget("Drop columns here to remove", allow_multiple=True)
+            current_value = node.properties.get("columns", "[]")
+            try:
+                columns_json = json.loads(current_value) if isinstance(current_value, str) else current_value
+                if isinstance(columns_json, list):
+                    columns_drop.set_columns([str(c) for c in columns_json])
+            except (json.JSONDecodeError, TypeError):
+                pass
+            
+            def handle_columns_change(columns: list[str]) -> None:
+                if not self._active_node or self._active_node.node_id != node.node_id:
+                    return
+                # Store as JSON array
+                node.properties["columns"] = json.dumps(columns)
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            
+            columns_drop.columns_changed.connect(handle_columns_change)
+            columns_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            self._add_form_row(form_layout, "Columns to Drop:", columns_drop)
+            self._editors["columns"] = columns_drop
+        
+        elif node_type == "group_by":
+            # Multi-column drop widget for group_by columns
+            group_by_drop = MultiColumnDropWidget("Drop columns here to group by", allow_multiple=True)
+            current_value = node.properties.get("group_by_columns", "[]")
+            try:
+                columns_json = json.loads(current_value) if isinstance(current_value, str) else current_value
+                if isinstance(columns_json, list):
+                    group_by_drop.set_columns([str(c) for c in columns_json])
+            except (json.JSONDecodeError, TypeError):
+                pass
+            
+            def handle_group_by_change(columns: list[str]) -> None:
+                if not self._active_node or self._active_node.node_id != node.node_id:
+                    return
+                # Store as JSON array
+                node.properties["group_by_columns"] = json.dumps(columns)
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            
+            group_by_drop.columns_changed.connect(handle_group_by_change)
+            group_by_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            self._add_form_row(form_layout, "Group By Columns:", group_by_drop)
+            self._editors["group_by_columns"] = group_by_drop
+            
+            # Aggregations (keep as JSON text for now, could be enhanced later)
+            if "aggregations" in schema:
+                field = schema["aggregations"]
+                current_agg = node.properties.get("aggregations", field.default)
+                editor = ResponsiveLineEdit(current_agg)
+                editor.editingFinished.connect(lambda key="aggregations", widget=editor: self._handle_text_change(key, widget))
+                editor.setPlaceholderText('e.g., {"column1": "mean", "column2": "sum"}')
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors["aggregations"] = editor
+        
+        elif node_type == "aggregate":
+            # Single column drop for aggregate (or empty for all numeric)
+            column_drop = ColumnDropWidget("Drop column here (or leave empty for all numeric)")
+            current_value = node.properties.get("column", "")
+            if current_value:
+                column_drop.set_column(current_value)
+            
+            def handle_aggregate_column(column_name: str) -> None:
+                if not self._active_node or self._active_node.node_id != node.node_id:
+                    return
+                node.properties["column"] = column_name
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            
+            column_drop.column_dropped.connect(handle_aggregate_column)
+            column_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(form_layout, "Column (optional):", column_drop)
+            self._editors["column"] = column_drop
+            
+            # Aggregation method (dropdown)
+            if "method" in schema:
+                field = schema["method"]
+                current_method = node.properties.get("method", field.default)
+                editor = QComboBox()
+                editor.addItems(field.options or [])
+                if current_method not in (field.options or []):
+                    editor.addItem(current_method)
+                editor.setCurrentText(current_method)
+                editor.currentTextChanged.connect(lambda value, key="method": self._handle_choice_change(key, value))
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors["method"] = editor
     
     def _update_filter_condition(self, node: NodeInstance) -> None:
         """Update condition expression from filter components."""

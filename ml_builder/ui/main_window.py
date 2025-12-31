@@ -9,7 +9,9 @@ import numpy as np
 
 from PySide6.QtCore import QPointF, Qt, QTimer
 from PySide6.QtGui import QAction, QIcon
-from PySide6.QtWidgets import QApplication, QDockWidget, QInputDialog, QMainWindow, QMessageBox, QSizePolicy, QSplitter, QTabWidget, QTabBar, QVBoxLayout, QWidget, QFileDialog, QStatusBar, QLabel, QPushButton, QDialog, QHBoxLayout, QProgressBar
+from pathlib import Path
+from PySide6.QtWidgets import QApplication, QDockWidget, QInputDialog, QMainWindow, QMessageBox, QSizePolicy, QSplitter, QTabWidget, QTabBar, QVBoxLayout, QWidget, QFileDialog, QStatusBar, QLabel, QPushButton, QDialog, QHBoxLayout, QProgressBar, QListWidget, QListWidgetItem
+from PySide6.QtCore import QSize
 from PySide6.QtCore import QThreadPool
 from ..core.worker import PipelineWorker
 from ..core.nodes import NodeStatus
@@ -20,20 +22,18 @@ from ..core.config_manager import ConfigManager
 from ..core.model_store import ModelStore
 from ..core.nodes import NodeDefinition, NodeInstance, build_default_registry
 from ..core.pipeline import PipelineExecutor
-from .dialogs import select_dataset_file
+from .dialogs import select_dataset_file, ArchivedItemsDialog
 from .node_editor import NodeGraphScene, NodeGraphView
 from PySide6.QtCore import QPointF
 from .widgets import (
     DataInspector,
     DatasetPanel,
     NodePalette,
-    PropertiesPanel,
     SavedModelsPanel,
     PROPERTY_SCHEMAS,
 )
+from .profiler_console import ProfilerConsole
 from .metrics_window import MetricsPanel
-from .analysis_window import DatasetAnalysisWindow
-from ..core.dataset_intelligence import DatasetIntelligenceAnalyzer, AnalysisError
 from .settings_panel import SettingsPanel
 from .themes import get_theme, get_default_theme
 
@@ -57,11 +57,10 @@ class MainWindow(QMainWindow):
         self.registry = build_default_registry()
         self.model_store = ModelStore(Path(__file__).resolve().parents[2] / "saved_models")
         self.graph_manager = GraphManager()
-        self.node_scene = NodeGraphScene(self.registry)
+        self.data_inspector = DataInspector()  # Create before node_scene for inline editors
+        self.node_scene = NodeGraphScene(self.registry, self.dataset_manager, self.data_inspector)
         self.node_view = NodeGraphView(self.node_scene)
         self.thread_pool = QThreadPool()
-
-        self.data_inspector = DataInspector()
         
         # Create metrics panel
         self.metrics_panel = MetricsPanel(self)
@@ -72,20 +71,68 @@ class MainWindow(QMainWindow):
         pipeline_layout.setContentsMargins(0, 0, 0, 0)
         pipeline_layout.setSpacing(0)
         
+        # Run button toolbar at top
+        run_toolbar = QWidget()
+        run_toolbar_layout = QHBoxLayout(run_toolbar)
+        run_toolbar_layout.setContentsMargins(8, 8, 8, 8)
+        run_toolbar_layout.setSpacing(8)
+        
+        # Load play icon
+        play_icon_path = Path(__file__).parent / "icons" / "play.svg"
+        play_icon = QIcon(str(play_icon_path)) if play_icon_path.exists() else QIcon()
+        
+        self.run_button = QPushButton()
+        self.run_button.setIcon(play_icon)
+        self.run_button.setIconSize(QSize(14, 14))
+        self.run_button.setToolTip("Run Pipeline")
+        self.run_button.setStyleSheet("""
+            QPushButton {
+                background-color: #007acc;
+                color: white;
+                border: none;
+                border-radius: 4px;
+                padding: 6px;
+                min-width: 28px;
+                min-height: 28px;
+                outline: none;
+            }
+            QPushButton:hover {
+                background-color: #0098ff;
+            }
+            QPushButton:pressed {
+                background-color: #005a9e;
+            }
+            QPushButton:disabled {
+                background-color: #3e3e42;
+                color: #888888;
+            }
+            QPushButton:focus {
+                outline: none;
+                border: none;
+            }
+        """)
+        # Remove focus policy to prevent focus outline
+        self.run_button.setFocusPolicy(Qt.NoFocus)
+        self.run_button.clicked.connect(self._handle_train)
+        run_toolbar_layout.addWidget(self.run_button)
+        run_toolbar_layout.addStretch()
+        
+        pipeline_layout.addWidget(run_toolbar)
+        
         # Node editor view
         pipeline_layout.addWidget(self.node_view, 1)  # Takes most space
         
-        # Minimizable node palette at bottom
-        self.palette_collapsible = QWidget()
-        palette_collapsible_layout = QVBoxLayout(self.palette_collapsible)
-        palette_collapsible_layout.setContentsMargins(0, 0, 0, 0)
-        palette_collapsible_layout.setSpacing(0)
+        # Console at bottom (replaces Node Palette)
+        self.console_collapsible = QWidget()
+        console_collapsible_layout = QVBoxLayout(self.console_collapsible)
+        console_collapsible_layout.setContentsMargins(0, 0, 0, 0)
+        console_collapsible_layout.setSpacing(0)
         
         # Collapse button
-        self.palette_toggle_btn = QPushButton("▼ Node Palette")
-        self.palette_toggle_btn.setCheckable(True)
-        self.palette_toggle_btn.setChecked(True)  # Start expanded
-        self.palette_toggle_btn.setStyleSheet("""
+        self.console_toggle_btn = QPushButton("▼ Console")
+        self.console_toggle_btn.setCheckable(True)
+        self.console_toggle_btn.setChecked(True)  # Start expanded
+        self.console_toggle_btn.setStyleSheet("""
             QPushButton {
                 text-align: left;
                 padding: 5px 10px;
@@ -97,24 +144,19 @@ class MainWindow(QMainWindow):
                 background-color: #3e3e42;
             }
         """)
-        self.palette_toggle_btn.toggled.connect(self._toggle_palette)
-        palette_collapsible_layout.addWidget(self.palette_toggle_btn)
+        self.console_toggle_btn.toggled.connect(self._toggle_console)
+        console_collapsible_layout.addWidget(self.console_toggle_btn)
         
-        # Node palette widget
-        self.node_palette = NodePalette(self.registry, show_search=False)
-        self.node_palette.setMaximumHeight(200)  # Limit height
-        palette_collapsible_layout.addWidget(self.node_palette)
+        # Profiler Console widget (can be extended for other uses in the future)
+        self.profiler_console = ProfilerConsole()
+        self.profiler_console.column_selected.connect(self._on_profiler_column_selected)
+        self.profiler_console.setMaximumHeight(300)  # Limit height
+        console_collapsible_layout.addWidget(self.profiler_console)
         
-        pipeline_layout.addWidget(self.palette_collapsible)
-
-        # Track properties dock visibility state
-        self._properties_dock_visible = False
-        self._properties_dock_manually_kept = False
-        self._properties_dock_programmatic_change = False
+        pipeline_layout.addWidget(self.console_collapsible)
 
         self.dataset_panel = DatasetPanel()
         self.saved_models_panel = SavedModelsPanel(self.model_store)
-        self.properties_panel = PropertiesPanel(self.node_scene.graph_model, self.dataset_manager)
         
         # Create settings panel (will be added as a closable tab)
         self.settings_panel = SettingsPanel(self.config_manager, self)
@@ -126,17 +168,25 @@ class MainWindow(QMainWindow):
         self.tab_widget.setTabsClosable(True)  # Enable close buttons (we'll control visibility)
         self.tab_widget.tabCloseRequested.connect(self._on_tab_close_requested)
         
+        # Load close icon for tab buttons
+        close_icon_path = Path(__file__).parent / "icons" / "close.svg"
+        self.close_icon = QIcon(str(close_icon_path)) if close_icon_path.exists() else QIcon()
+        
+        # Customize tab close buttons with custom icon
+        self._customize_tab_close_buttons()
+        
         # Add permanent tabs (not closable)
         self.tab_widget.addTab(self.pipeline_container, "Pipeline")
         self.tab_widget.addTab(self.data_inspector, "Data Inspector")
         self.tab_widget.addTab(self.metrics_panel, "Training Results")
+        # Customize close buttons for initial tabs
+        QTimer.singleShot(0, self._customize_tab_close_buttons)
         
         # Connect tab change signal to hide/show panels
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
         
         # Hide all close buttons by default
         # We'll show them on hover for Settings tab only
-        from PySide6.QtCore import QTimer
         QTimer.singleShot(0, self._hide_all_tab_close_buttons)
         
         # Install event filter on tab bar to detect hover
@@ -150,14 +200,6 @@ class MainWindow(QMainWindow):
         self._selected_node_id: Optional[str] = None
         self._last_model_artifacts: Optional[Dict[str, Any]] = None
         self._current_project_path: Optional[Path] = None
-        self._analysis_window: Optional[DatasetAnalysisWindow] = None
-        self._analysis_tab_index: Optional[int] = None
-        try:
-            self._quality_analyzer = DatasetIntelligenceAnalyzer()
-        except AnalysisError as e:
-            # If libraries are not available, show error on first use
-            self._quality_analyzer = None
-            self._analyzer_error = str(e)
 
         self.executor = PipelineExecutor(self.dataset_manager, self.registry, self.graph_manager)
 
@@ -165,6 +207,9 @@ class MainWindow(QMainWindow):
         from .undo_manager import UndoManager
         self.undo_manager = UndoManager()
         self.node_scene.set_undo_manager(self.undo_manager)
+        
+        # Track if pipeline has been executed (to show green outlines until click)
+        self._pipeline_executed = False
 
         self._create_actions()
         self._create_menus()
@@ -174,6 +219,9 @@ class MainWindow(QMainWindow):
         
         # Connect device selection to executor
         self.metrics_panel.device_changed.connect(self.executor.set_device)
+        
+        # Connect background click to clear execution outlines
+        self.node_view.background_clicked.connect(self._clear_execution_outlines)
         
         # Initialize autosave timer
         self._autosave_timer = QTimer(self)
@@ -188,14 +236,14 @@ class MainWindow(QMainWindow):
         # Defer refresh operations until after window is shown for faster startup
         QTimer.singleShot(0, self._refresh_dataset_views)
     
-    def _toggle_palette(self, checked: bool) -> None:
-        """Toggle the bottom node palette visibility."""
+    def _toggle_console(self, checked: bool) -> None:
+        """Toggle the bottom console visibility."""
         if checked:
-            self.palette_toggle_btn.setText("▼ Node Palette")
-            self.node_palette.show()
+            self.console_toggle_btn.setText("▼ Console")
+            self.profiler_console.show()
         else:
-            self.palette_toggle_btn.setText("▶ Node Palette")
-            self.node_palette.hide()
+            self.console_toggle_btn.setText("▶ Console")
+            self.profiler_console.hide()
     
     def _show_popup_palette(self, pos: QPointF) -> None:
         """Show popup node palette on middle-click."""
@@ -204,6 +252,14 @@ class MainWindow(QMainWindow):
         popup = NodePalettePopup(self.registry, self)
         
         def handle_node_activation(type_name: str) -> None:
+            # Special handling for dummy Blender-style node
+            if type_name == "__dummy_random_forest__":
+                from .node_editor import BlenderStyleNodeItem
+                dummy_node = BlenderStyleNodeItem(pos)
+                self.node_scene.addItem(dummy_node)
+                popup.close()
+                return
+            
             self._add_node_from_palette(type_name, position=pos)
             popup.close()
         
@@ -263,7 +319,14 @@ class MainWindow(QMainWindow):
         self.redo_action.triggered.connect(self._handle_redo)
 
         self.settings_action = QAction("Settings...", self)
+        self.settings_action = QAction("Settings...", self)
         self.settings_action.triggered.connect(self._handle_settings)
+
+        self.archived_datasets_action = QAction("Archived Datasets...", self)
+        self.archived_datasets_action.triggered.connect(self._handle_archived_datasets)
+
+        self.archived_models_action = QAction("Archived Models...", self)
+        self.archived_models_action.triggered.connect(self._handle_archived_models)
 
     def _create_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
@@ -275,6 +338,14 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.export_code_action)
         file_menu.addSeparator()
         file_menu.addAction(self.import_action)
+        file_menu.addSeparator()
+        file_menu.addAction(self.import_action)
+        file_menu.addSeparator()
+        
+        archive_menu = file_menu.addMenu("Archived Items")
+        archive_menu.addAction(self.archived_datasets_action)
+        archive_menu.addAction(self.archived_models_action)
+        
         file_menu.addSeparator()
         quit_action = QAction("Exit", self)
         quit_action.triggered.connect(QApplication.instance().quit)
@@ -289,7 +360,7 @@ class MainWindow(QMainWindow):
         window_menu = self.menuBar().addMenu("&Window")
         window_menu.addAction("Show Datasets Panel", lambda: self.dataset_dock.show())
         window_menu.addAction("Show Saved Models Panel", lambda: self.models_dock.show())
-        window_menu.addAction("Show Properties Panel", self._show_properties_panel)
+        # Properties panel removed - properties are now inline on nodes
         window_menu.addSeparator()
         window_menu.addAction("Open Visualization Window", self._open_visualization_window_manual)
 
@@ -327,33 +398,6 @@ class MainWindow(QMainWindow):
         self.models_dock = models_dock
         
 
-        # Properties dock with minimize functionality
-        self.properties_dock = QDockWidget("Properties", self)
-        self.properties_dock.setWidget(self.properties_panel)
-        self.properties_dock.setMinimumWidth(340)
-        # Enable minimize/maximize features
-        self.properties_dock.setFeatures(
-            QDockWidget.DockWidgetFeature.DockWidgetMovable |
-            QDockWidget.DockWidgetFeature.DockWidgetFloatable |
-            QDockWidget.DockWidgetFeature.DockWidgetClosable
-        )
-        
-        # Create custom title bar with minimize button
-        title_bar = self._create_properties_title_bar()
-        self.properties_dock.setTitleBarWidget(title_bar)
-        
-        self.addDockWidget(Qt.RightDockWidgetArea, self.properties_dock)
-        # Start the Properties dock at a reasonable width without covering the editor
-        self.resizeDocks([self.properties_dock], [380], Qt.Horizontal)
-        
-        # Start properties dock hidden by default
-        self.properties_dock.hide()
-        self._properties_dock_visible = False
-        self._properties_dock_minimized = False
-        
-        # Connect dock visibility changes to track manual state
-        self.properties_dock.visibilityChanged.connect(self._on_properties_dock_visibility_changed)
-        
         # Defer saved models refresh until after window is shown for faster startup
         QTimer.singleShot(0, self.saved_models_panel.refresh_models)
     
@@ -363,59 +407,6 @@ class MainWindow(QMainWindow):
             self.dataset_dock.visibilityChanged.connect(self.datasets_toggle.setChecked)
         if hasattr(self, 'models_dock') and hasattr(self, 'models_toggle'):
             self.models_dock.visibilityChanged.connect(self.models_toggle.setChecked)
-        if hasattr(self, 'properties_dock') and hasattr(self, 'properties_toggle'):
-            self.properties_dock.visibilityChanged.connect(self.properties_toggle.setChecked)
-    
-    def _create_properties_title_bar(self) -> QWidget:
-        """Create a custom title bar for properties dock with minimize button."""
-        title_bar = QWidget()
-        layout = QHBoxLayout(title_bar)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(4)
-        
-        # Title label
-        title_label = QLabel("Properties")
-        title_label.setStyleSheet("font-weight: bold;")
-        layout.addWidget(title_label)
-        
-        layout.addStretch()
-        
-        # Minimize button
-        self.properties_minimize_btn = QPushButton("−")
-        self.properties_minimize_btn.setFixedSize(20, 20)
-        self.properties_minimize_btn.setToolTip("Minimize")
-        self.properties_minimize_btn.setStyleSheet("""
-            QPushButton {
-                background-color: transparent;
-                border: 1px solid #3e3e42;
-                border-radius: 3px;
-                font-size: 14px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #3e3e42;
-                border-color: #007acc;
-            }
-        """)
-        self.properties_minimize_btn.clicked.connect(self._toggle_properties_minimize)
-        layout.addWidget(self.properties_minimize_btn)
-        
-        return title_bar
-    
-    def _toggle_properties_minimize(self) -> None:
-        """Toggle minimize state of properties panel."""
-        if self._properties_dock_minimized:
-            # Restore
-            self.properties_dock.setWidget(self.properties_panel)
-            self.properties_minimize_btn.setText("−")
-            self.properties_minimize_btn.setToolTip("Minimize")
-            self._properties_dock_minimized = False
-        else:
-            # Minimize - replace widget with empty widget
-            self.properties_dock.setWidget(QWidget())
-            self.properties_minimize_btn.setText("+")
-            self.properties_minimize_btn.setToolTip("Restore")
-            self._properties_dock_minimized = True
     
     def _create_status_bar(self) -> None:
         """Create status bar with double-clickable training status."""
@@ -535,13 +526,8 @@ class MainWindow(QMainWindow):
             self.models_toggle.setChecked(True)
     
     def _toggle_properties_dock(self) -> None:
-        """Toggle Properties dock visibility."""
-        if self.properties_dock.isVisible():
-            self.properties_dock.hide()
-            self.properties_toggle.setChecked(False)
-        else:
-            self._show_properties_panel()
-            self.properties_toggle.setChecked(True)
+        """Toggle Properties dock visibility - removed, properties are now inline."""
+        pass
     
     def _reset_layout(self) -> None:
         """Reset the window layout to default."""
@@ -557,9 +543,6 @@ class MainWindow(QMainWindow):
                 if dock.isFloating():
                     dock.hide()
             
-            # Reset properties dock
-            self.properties_dock.hide()
-            
             # Show left docks
             self.dataset_dock.show()
             self.models_dock.show()
@@ -572,67 +555,24 @@ class MainWindow(QMainWindow):
                 self.datasets_toggle.setChecked(True)
             if hasattr(self, 'models_toggle'):
                 self.models_toggle.setChecked(True)
-            if hasattr(self, 'properties_toggle'):
-                self.properties_toggle.setChecked(False)
-    
-    def _on_properties_dock_visibility_changed(self, visible: bool) -> None:
-        """Track when properties dock visibility changes (user manually toggles)."""
-        self._properties_dock_visible = visible
-        
-        # Only update manually_kept flag if this is a user-initiated change
-        if not self._properties_dock_programmatic_change:
-            # If user manually shows it, mark as manually kept (user wants it open)
-            if visible:
-                self._properties_dock_manually_kept = True
-            # If user manually closes it (X button), clear the flag (allow auto-hide)
-            elif not visible:
-                self._properties_dock_manually_kept = False
-    
-    def _show_properties_panel(self) -> None:
-        """Show the properties panel."""
-        # Restore widget if minimized
-        if self._properties_dock_minimized:
-            self.properties_dock.setWidget(self.properties_panel)
-            self.properties_minimize_btn.setText("−")
-            self.properties_minimize_btn.setToolTip("Minimize")
-            self._properties_dock_minimized = False
-        
-        if not self.properties_dock.isVisible():
-            self._properties_dock_programmatic_change = True
-            self.properties_dock.show()
-            self._properties_dock_visible = True
-            self._properties_dock_programmatic_change = False
-    
-    def _hide_properties_panel(self) -> None:
-        """Hide the properties panel (unless manually kept open)."""
-        # Only hide if not manually kept open by user
-        if not self._properties_dock_manually_kept:
-            if self.properties_dock.isVisible():
-                self._properties_dock_programmatic_change = True
-                self.properties_dock.hide()
-                self._properties_dock_visible = False
-                self._properties_dock_programmatic_change = False
-                # Reset minimize state when hiding
-                if self._properties_dock_minimized:
-                    self.properties_dock.setWidget(self.properties_panel)
-                    self.properties_minimize_btn.setText("−")
-                    self.properties_minimize_btn.setToolTip("Minimize")
-                    self._properties_dock_minimized = False
 
 
     def _connect_signals(self) -> None:
         self.dataset_panel.dataset_double_clicked.connect(self._create_dataset_node)
+        self.dataset_panel.dataset_double_clicked.connect(self._create_dataset_node)
         self.dataset_panel.dataset_deleted.connect(self._delete_dataset)
+        self.dataset_panel.dataset_archived.connect(self._archive_dataset)
         self.data_inspector.dataset_double_clicked.connect(self._create_dataset_node)
         self.data_inspector.target_column_dropped.connect(self._handle_target_override)
         self.data_inspector.problem_type_changed.connect(self._handle_problem_choice)
-        self.data_inspector.analysis_requested.connect(self._handle_analysis_request)
-        self.node_palette.node_activated.connect(self._add_node_from_palette)
+        self.data_inspector.target_suggestions_requested.connect(self._handle_target_suggestions)
+        # Node palette is now only in right-click popup, not bottom panel
         self.node_view.right_clicked.connect(self._show_popup_palette)
         self.node_scene.node_selected.connect(self._handle_selection_changed)
         self.node_view.node_drop_requested.connect(self._handle_node_drop)
-        self.properties_panel.properties_changed.connect(self._handle_properties_changed)
-        self.properties_panel.generate_graph_requested.connect(self._handle_generate_graph)
+        # Connect inline property changes from nodes
+        self.node_scene.properties_changed.connect(self._handle_properties_changed)
+        self.node_scene.generate_graph_requested.connect(self._handle_generate_graph)
         self.saved_models_panel.model_double_clicked.connect(self._create_saved_model_node)
         self.node_scene.generate_pipeline_requested.connect(self._handle_generate_default_pipeline)
         self.metrics_panel.save_model_requested.connect(self._handle_save_model)
@@ -676,9 +616,7 @@ class MainWindow(QMainWindow):
             drop_position,
             properties=props,
         )
-        self.properties_panel.bind_node(instance)
-        # Show properties panel when adding nodes
-        self._show_properties_panel()
+        # Properties are now inline on nodes, no need to show panel
 
     def _add_node_from_palette(self, type_name: str, position: Optional[QPointF] = None) -> None:
         definition: Optional[NodeDefinition] = self.registry.get(type_name)
@@ -687,9 +625,7 @@ class MainWindow(QMainWindow):
         pos = position or self.node_view.mapToScene(self.node_view.viewport().rect().center())
         props = self._default_properties(type_name)
         node = self.node_scene.create_node(definition, pos, props)
-        self.properties_panel.bind_node(node)
-        # Show properties panel when adding nodes
-        self._show_properties_panel()
+        # Properties are now inline on nodes, no need to show panel
 
     def _create_saved_model_node(self, model_id: str, position: Optional[QPointF] = None) -> None:
         definition = self.registry.get("saved_model_ref")
@@ -708,31 +644,22 @@ class MainWindow(QMainWindow):
             drop_position,
             properties=props,
         )
-        self.properties_panel.bind_node(instance)
-        # Show properties panel when adding nodes
-        self._show_properties_panel()
+        # Properties are now inline on nodes, no need to show panel
 
     def _handle_connection_created_for_hyperparameter(self, connection) -> None:
         """Handle connection creation to auto-update hyperparameter_tuner model_type."""
         # Check if the target node is a hyperparameter_tuner
         target_node = self.node_scene.graph_model.nodes.get(connection.target_node)
         if target_node and target_node.definition.type_name == "hyperparameter_tuner":
-            # Refresh properties panel if this node is currently selected
+            # Refresh inline editors if this node is currently selected
             if self._selected_node_id == connection.target_node:
-                self.properties_panel.bind_node(target_node)
+                node_item = self.node_scene._node_items.get(connection.target_node)
+                if node_item:
+                    node_item.refresh_inline_editors()
     
     def _handle_selection_changed(self, node_id: Optional[str]) -> None:
-        node = self.node_scene.graph_model.nodes.get(node_id) if node_id else None
-        self.properties_panel.bind_node(node)
         self._selected_node_id = node_id
-        
-        # Manage properties panel visibility
-        if node_id:
-            # Show properties panel when node is selected
-            self._show_properties_panel()
-        elif not node_id and not self._properties_dock_manually_kept:
-            # Hide if no node selected and not manually kept open
-            self._hide_properties_panel()
+        # Properties are now inline on nodes, no panel needed
 
     def _handle_properties_changed(self, node_id: str, properties: dict) -> None:
         """Handle property changes, refreshing ports for nodes with dynamic outputs."""
@@ -749,6 +676,12 @@ class MainWindow(QMainWindow):
             node_item = self.node_scene._node_items.get(node_id)
             if node_item:
                 node_item.refresh_ports()
+        
+        # Update node display name if it has dynamic naming (e.g., linear regression based on degree)
+        if node.definition.type_name == "linear_regression":
+            node_item = self.node_scene._node_items.get(node_id)
+            if node_item:
+                node_item.update()  # Trigger repaint with new display name
         
         # Check if this is a visualization node - if so, update existing graphs
         viz_node_types = [
@@ -806,9 +739,13 @@ class MainWindow(QMainWindow):
         # Reset node statuses
         for item in self.node_scene._node_items.values():
             item.update_status(NodeStatus.IDLE)
+        
+        # Mark that pipeline execution is starting
+        self._pipeline_executed = False
             
-        # Disable train action during training
+        # Disable train action and run button during training
         self.train_action.setEnabled(False)
+        self.run_button.setEnabled(False)
         
         worker = PipelineWorker(self.executor, self.node_scene.graph_model)
         worker.signals.progress.connect(lambda msg: self._update_training_status(msg, False))
@@ -829,10 +766,52 @@ class MainWindow(QMainWindow):
         item = self.node_scene._node_items.get(node_id)
         if item:
             item.update_status(NodeStatus.SUCCESS if success else NodeStatus.ERROR)
+        
+        # Check if this is a profiler or console node
+        node = self.node_scene.graph_model.nodes.get(node_id)
+        if node and success:
+            if hasattr(self.executor, '_current_port_values'):
+                if node.definition.type_name == "data_profiler":
+                    # Get findings from executor's port values
+                    findings_key = (node_id, "findings")
+                    findings_data = self.executor._current_port_values.get(findings_key)
+                    if findings_data:
+                        from ..core.data_profiler import ProfilerFindings
+                        findings = ProfilerFindings.from_dict(findings_data)
+                        self.profiler_console.display_findings(findings)
+                elif node.definition.type_name == "console":
+                    # Get console output
+                    console_key = (node_id, "console_output")
+                    console_output = self.executor._current_port_values.get(console_key)
+                    if console_output:
+                        self.profiler_console.append_text(console_output)
+    
+    def _on_profiler_column_selected(self, column_name: str) -> None:
+        """Handle column selection from profiler console - highlight in Data Inspector."""
+        # Switch to Data Inspector tab
+        for i in range(self.tab_widget.count()):
+            if self.tab_widget.widget(i) == self.data_inspector:
+                self.tab_widget.setCurrentIndex(i)
+                break
+        
+        # TODO: Implement column highlighting in Data Inspector when a profiler finding column is selected
+    
+    def _clear_execution_outlines(self) -> None:
+        """Clear execution outlines (green/red) from all nodes when clicking on background."""
+        if self._pipeline_executed:
+            for item in self.node_scene._node_items.values():
+                # Clear execution-related statuses (SUCCESS, ERROR, RUNNING) back to IDLE
+                if item.instance.status in (NodeStatus.SUCCESS, NodeStatus.ERROR, NodeStatus.RUNNING):
+                    item.update_status(NodeStatus.IDLE)
+            self._pipeline_executed = False
 
     def _on_pipeline_finished(self, outcome) -> None:
         self.train_action.setEnabled(True)
+        self.run_button.setEnabled(True)
         self.metrics_panel.reset_progress()
+        
+        # Mark that pipeline execution completed - nodes will stay green until user clicks
+        self._pipeline_executed = True
         
         # Refresh dataset views in case any datasets were saved during pipeline execution
         self._refresh_dataset_views()
@@ -872,6 +851,7 @@ class MainWindow(QMainWindow):
 
     def _on_pipeline_error(self, error_msg: str) -> None:
         self.train_action.setEnabled(True)
+        self.run_button.setEnabled(True)
         self._update_training_status(f"Error: {error_msg} - Double-click to view details", True)
         self.metrics_panel.reset_progress()
         self.metrics_panel.show_status(f"Error: {error_msg}")
@@ -1221,9 +1201,64 @@ class MainWindow(QMainWindow):
         try:
             self.dataset_manager.remove_dataset(dataset_id)
             self._refresh_dataset_views()
-            QMessageBox.information(self, "Success", "Dataset deleted successfully.")
+            QMessageBox.information(self, "Success", "Dataset deleted permanently.")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to delete dataset: {e}")
+
+    def _archive_dataset(self, dataset_id: str) -> None:
+        """Handle dataset archiving."""
+        try:
+            self.dataset_manager.archive_dataset(dataset_id)
+            self._refresh_dataset_views()
+            QMessageBox.information(self, "Archived", "Dataset moved to archive.")
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to archive dataset: {e}")
+
+    def _handle_archived_datasets(self) -> None:
+        """Open dialog to manage archived datasets."""
+        archived = self.dataset_manager.list_archived_datasets()
+        
+        def restore_cb(did: str):
+            self.dataset_manager.restore_dataset(did)
+            self._refresh_dataset_views()
+            
+        def delete_cb(did: str):
+            self.dataset_manager.remove_dataset(did)
+            # No need to refresh main view as item was already archived/hidden
+        
+        dialog = ArchivedItemsDialog(
+            "Archived Datasets",
+            archived,
+            lambda d: f"{d.name} ({d.shape_text})",
+            lambda d: d.dataset_id,
+            restore_cb,
+            delete_cb,
+            self
+        )
+        dialog.exec()
+
+    def _handle_archived_models(self) -> None:
+        """Open dialog to manage archived models."""
+        archived = self.model_store.list_archived_models()
+        
+        def restore_cb(mid: str):
+            self.model_store.restore_model(mid)
+            self.saved_models_panel.refresh_models()
+            
+        def delete_cb(mid: str):
+            self.model_store.delete_model(mid)
+            # No need to refresh main panel
+            
+        dialog = ArchivedItemsDialog(
+            "Archived Models",
+            archived,
+            lambda m: f"{m.name} ({m.algorithm})",
+            lambda m: m.model_id,
+            restore_cb,
+            delete_cb,
+            self
+        )
+        dialog.exec()
 
     def _refresh_dataset_views(self, focus_id: Optional[str] = None) -> None:
         datasets = self.dataset_manager.list_datasets()
@@ -1252,7 +1287,10 @@ class MainWindow(QMainWindow):
         if self._selected_node_id in affected_nodes:
             active_node = self.node_scene.graph_model.nodes.get(self._selected_node_id)  # type: ignore[arg-type]
             if active_node:
-                self.properties_panel.bind_node(active_node)
+                # Refresh inline editors for the selected node
+                node_item = self.node_scene._node_items.get(self._selected_node_id)
+                if node_item:
+                    node_item.refresh_inline_editors()
         self._update_dataset_hint(dataset_id)
 
     def _handle_problem_choice(self, dataset_id: str, selection: Optional[str]) -> None:
@@ -1266,88 +1304,6 @@ class MainWindow(QMainWindow):
             dataset.analysis_warning = None
         self._update_dataset_hint(dataset_id)
     
-    def _handle_analysis_request(self, dataset_id: str) -> None:
-        """Handle analysis request from Data Inspector."""
-        dataset = self.dataset_manager.get_dataset(dataset_id)
-        if dataset is None:
-            QMessageBox.warning(self, "Dataset Missing", "Dataset not found.")
-            return
-        
-        # Show loading screen
-        loading_dialog = QDialog(self)
-        loading_dialog.setWindowTitle("Analyzing Dataset")
-        loading_dialog.setModal(True)
-        loading_dialog.setMinimumWidth(300)
-        loading_layout = QVBoxLayout(loading_dialog)
-        loading_layout.setContentsMargins(20, 20, 20, 20)
-        loading_layout.setSpacing(15)
-        
-        loading_label = QLabel("Running data quality analysis...")
-        loading_label.setStyleSheet("font-size: 12px; color: #cccccc;")
-        loading_label.setAlignment(Qt.AlignCenter)
-        loading_layout.addWidget(loading_label)
-        
-        progress_bar = QProgressBar()
-        progress_bar.setRange(0, 0)  # Indeterminate
-        progress_bar.setTextVisible(False)
-        loading_layout.addWidget(progress_bar)
-        
-        loading_dialog.show()
-        QApplication.processEvents()  # Process events to show dialog
-        
-        try:
-            # Check if analyzer is available
-            if self._quality_analyzer is None:
-                loading_dialog.close()
-                QMessageBox.critical(
-                    self,
-                    "Analysis Unavailable",
-                    f"Dataset Intelligence System is not available:\n\n{getattr(self, '_analyzer_error', 'Required libraries not installed')}\n\n"
-                    "Please install required dependencies:\n"
-                    "  pip install ydata-profiling>=4.0.0 cleanlab>=2.5.0 pyod>=1.1.0 great-expectations>=0.18.0"
-                )
-                return
-            
-            # Get target column
-            config = self.data_inspector.get_dataset_config(dataset_id)
-            target_column = config.get("target_column") if config else None
-            
-            # Run analysis
-            results = self._quality_analyzer.analyze(dataset.dataframe, target_column)
-            
-            # Close loading dialog
-            loading_dialog.close()
-            
-            # Create or update analysis tab
-            if self._analysis_window is None:
-                self._analysis_window = DatasetAnalysisWindow()
-                self._analysis_tab_index = self.tab_widget.addTab(self._analysis_window, "Dataset Analysis")
-            else:
-                # Tab already exists, just update content
-                pass
-            
-            # Display results
-            self._analysis_window.display_analysis(results)
-            
-            # Switch to analysis tab
-            self.tab_widget.setCurrentIndex(self._analysis_tab_index)
-            
-        except AnalysisError as e:
-            loading_dialog.close()
-            QMessageBox.critical(
-                self,
-                "Analysis Error",
-                f"Dataset Intelligence Analysis failed:\n\n{str(e)}\n\n"
-                "This may indicate missing dependencies or dataset issues."
-            )
-        except Exception as e:
-            loading_dialog.close()
-            QMessageBox.critical(
-                self,
-                "Analysis Error",
-                f"An unexpected error occurred during analysis:\n{str(e)}"
-            )
-
     def _update_dataset_hint(self, dataset_id: str) -> None:
         dataset = self.dataset_manager.get_dataset(dataset_id)
         if not dataset:
@@ -1359,6 +1315,88 @@ class MainWindow(QMainWindow):
             dataset.problem_source,
             dataset.analysis_warning,
         )
+    
+    def _handle_target_suggestions(self, dataset_id: str) -> None:
+        """Handle request for target feature suggestions."""
+        
+        dataset = self.dataset_manager.get_dataset(dataset_id)
+        if not dataset:
+            QMessageBox.warning(self, "Dataset Missing", "Dataset not found.")
+            return
+        
+        # Get target candidates (suggested ones)
+        candidates = self.dataset_manager.get_target_candidates(dataset_id, top_n=10)
+        candidate_names = {c["column_name"] for c in candidates}
+        
+        # Create dialog
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Select Target Feature")
+        dialog.setMinimumWidth(500)
+        dialog.setMinimumHeight(400)
+        layout = QVBoxLayout(dialog)
+        
+        info_label = QLabel(
+            "Select a target feature from the list below.\n"
+            "Suggested targets are marked with ★ and shown at the top."
+        )
+        info_label.setWordWrap(True)
+        layout.addWidget(info_label)
+        
+        list_widget = QListWidget()
+        
+        # First, add suggested candidates (if any)
+        if candidates:
+            for candidate in candidates:
+                confidence_pct = int(candidate["confidence"] * 100)
+                problem_type = candidate.get("problem_type", "unknown")
+                problem_conf = candidate.get("problem_confidence", 0.0)
+                problem_conf_pct = int(problem_conf * 100)
+                
+                # Format reasons
+                reasons = candidate.get("reasons", [])
+                reasons_text = "; ".join(reasons[:2]) if reasons else "Auto-detected"
+                
+                item_text = (
+                    f"★ {candidate['column_name']} (Suggested - {confidence_pct}% confidence)\n"
+                    f"  Problem Type: {problem_type.title()} ({problem_conf_pct}%)\n"
+                    f"  {reasons_text}"
+                )
+                item = QListWidgetItem(item_text)
+                item.setData(Qt.UserRole, candidate["column_name"])
+                list_widget.addItem(item)
+            
+            # Add separator
+            separator = QListWidgetItem("─────────────────────────────────────")
+            separator.setFlags(Qt.ItemFlag.NoItemFlags)  # Make it non-selectable
+            list_widget.addItem(separator)
+        
+        # Then add all other columns
+        all_columns = list(dataset.dataframe.columns)
+        for col in all_columns:
+            if col not in candidate_names:
+                item = QListWidgetItem(col)
+                item.setData(Qt.UserRole, col)
+                list_widget.addItem(item)
+        
+        list_widget.itemDoubleClicked.connect(lambda: dialog.accept())
+        layout.addWidget(list_widget)
+        
+        buttons_layout = QHBoxLayout()
+        select_btn = QPushButton("Select")
+        select_btn.clicked.connect(lambda: dialog.accept() if list_widget.currentItem() else None)
+        buttons_layout.addWidget(select_btn)
+        
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(dialog.reject)
+        buttons_layout.addWidget(cancel_btn)
+        layout.addLayout(buttons_layout)
+        
+        if dialog.exec() == QDialog.Accepted:
+            selected_item = list_widget.currentItem()
+            if selected_item:
+                column_name = selected_item.data(Qt.UserRole)
+                if column_name:
+                    self._handle_target_override(dataset_id, column_name)
 
     def _collect_validation_errors(self) -> list[str]:
         errors: list[str] = []
@@ -1612,10 +1650,20 @@ class MainWindow(QMainWindow):
         else:
             # Add settings tab
             self._settings_tab_index = self.tab_widget.addTab(self.settings_panel, "⚙️ Settings")
+            # Customize close button for new tab
+            QTimer.singleShot(0, self._customize_tab_close_buttons)
             self.tab_widget.setCurrentIndex(self._settings_tab_index)
             # Hide close button by default (will show on hover)
-            from PySide6.QtCore import QTimer
             QTimer.singleShot(0, lambda: self._show_settings_tab_close_button(False))
+    
+    def _customize_tab_close_buttons(self) -> None:
+        """Customize tab close buttons with custom icon."""
+        tab_bar = self.tab_widget.tabBar()
+        for i in range(tab_bar.count()):
+            close_button = tab_bar.tabButton(i, QTabBar.RightSide)
+            if close_button:
+                close_button.setIcon(self.close_icon)
+                close_button.setIconSize(QSize(16, 16))
     
     def _hide_all_tab_close_buttons(self) -> None:
         """Hide all close buttons by default."""
@@ -1624,6 +1672,9 @@ class MainWindow(QMainWindow):
             close_button = tab_bar.tabButton(i, QTabBar.RightSide)
             if close_button:
                 close_button.hide()
+                # Ensure icon is set when button is shown again
+                close_button.setIcon(self.close_icon)
+                close_button.setIconSize(QSize(16, 16))
     
     def _show_settings_tab_close_button(self, show: bool) -> None:
         """Show or hide close button on Settings tab."""
@@ -1686,14 +1737,8 @@ class MainWindow(QMainWindow):
             self.tab_widget.removeTab(index)
             self._settings_tab_index = -1
             # Re-hide all close buttons after removal
-            from PySide6.QtCore import QTimer
             QTimer.singleShot(0, self._hide_all_tab_close_buttons)
         
-        # Close analysis tab
-        if index == self._analysis_tab_index:
-            self.tab_widget.removeTab(index)
-            self._analysis_window = None
-            self._analysis_tab_index = None
     
     def _on_settings_changed(self) -> None:
         """Handle settings changes - update autosave timer and theme."""
@@ -1703,18 +1748,26 @@ class MainWindow(QMainWindow):
     def _apply_theme(self) -> None:
         """Apply the current theme to the application."""
         theme_name = self.config_manager.get_theme()
+        font_size = self.config_manager.get_font_size()
         theme = get_theme(theme_name) or get_default_theme()
         
         # Apply stylesheet to application
         app = QApplication.instance()
         if app:
-            app.setStyleSheet(theme.get_stylesheet())
+            app.setStyleSheet(theme.get_stylesheet(font_size=font_size))
         
         # Update node scene colors if needed
         if hasattr(self, 'node_scene'):
             # The node scene will use theme colors from the Colors class
             # We need to update the node editor to use theme colors dynamically
-            pass
+            # Force update of all nodes to apply potentially new styles
+            for item in self.node_scene.items():
+                if hasattr(item, 'update'):
+                    item.update()
+                    
+        # Update node style preference globally (hacky but effective for now)
+        from .node_editor import NodeItem
+        NodeItem.CURRENT_STYLE = self.config_manager.get_node_style()
     
     def _update_autosave_timer(self) -> None:
         """Update autosave timer based on current settings."""

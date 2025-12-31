@@ -31,11 +31,11 @@ class DatasetAnalysisWindow(QWidget):
         score_layout.setContentsMargins(0, 0, 0, 0)
         
         score_label = QLabel("Dataset Quality Score:")
-        score_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #cccccc; background: transparent; border: none; padding: 0;")
+        score_label.setObjectName("headerLabel")
         score_layout.addWidget(score_label)
         
         self.score_value_label = QLabel("—")
-        self.score_value_label.setStyleSheet("font-size: 24px; font-weight: bold; color: #4a9eff; background: transparent; border: none; padding: 0;")
+        self.score_value_label.setObjectName("scoreLabel")
         score_layout.addWidget(self.score_value_label)
         
         score_layout.addStretch()
@@ -63,7 +63,8 @@ class DatasetAnalysisWindow(QWidget):
         self._clear_content()
         empty_label = QLabel("No analysis results available.\nRun analysis from the Data Inspector.")
         empty_label.setAlignment(Qt.AlignCenter)
-        empty_label.setStyleSheet("color: #888; font-size: 14px; padding: 40px; background: transparent; border: none;")
+        empty_label.setObjectName("subtextLabel")
+        empty_label.setStyleSheet("padding: 40px;")
         self.content_layout.addWidget(empty_label)
         self.content_layout.addStretch()
     
@@ -90,7 +91,7 @@ class DatasetAnalysisWindow(QWidget):
             color = "#ffc107"  # Yellow
         else:
             color = "#28a745"  # Green
-        self.score_value_label.setStyleSheet(f"font-size: 24px; font-weight: bold; color: {color};")
+        self.score_value_label.setStyleSheet(f"color: {color};")
         
         # Get issues by category
         issues_by_category = results.get("issues_by_category", {})
@@ -98,7 +99,8 @@ class DatasetAnalysisWindow(QWidget):
         if not issues_by_category:
             # No issues found
             no_issues_label = QLabel("No data quality issues detected. Dataset appears clean.")
-            no_issues_label.setStyleSheet("color: #4a9eff; font-size: 14px; padding: 20px; background: transparent; border: none;")
+            no_issues_label.setObjectName("successLabel")
+            no_issues_label.setStyleSheet("padding: 20px;")
             self.content_layout.addWidget(no_issues_label)
             self.content_layout.addStretch()
             return
@@ -135,7 +137,7 @@ class DatasetAnalysisWindow(QWidget):
         
         # Category header
         category_label = QLabel(category)
-        category_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #ffffff; margin-top: 15px; margin-bottom: 8px; background: transparent; border: none; padding: 0;")
+        category_label.setObjectName("sectionHeader")
         layout.addWidget(category_label)
         
         # Issue count
@@ -152,7 +154,8 @@ class DatasetAnalysisWindow(QWidget):
             count_text += f", {minor} minor"
         
         count_label = QLabel(count_text)
-        count_label.setStyleSheet("color: #888; font-size: 12px; margin-bottom: 15px; background: transparent; border: none; padding: 0;")
+        count_label.setObjectName("subtextLabel")
+        count_label.setStyleSheet("margin-bottom: 15px;")
         layout.addWidget(count_label)
         
         # Sort issues by severity (critical first)
@@ -196,13 +199,13 @@ class DatasetAnalysisWindow(QWidget):
         
         # Description
         desc_label = QLabel(issue.description)
-        desc_label.setStyleSheet("color: #cccccc; font-size: 12px; line-height: 1.4; background: transparent; border: none; padding: 0;")
+        desc_label.setObjectName("issueDescription")
         desc_label.setWordWrap(True)
         layout.addWidget(desc_label)
         
         # Impact
         impact_label = QLabel(f"Impact: {issue.impact}")
-        impact_label.setStyleSheet("color: #aaaaaa; font-size: 11px; font-style: italic; line-height: 1.4; background: transparent; border: none; padding: 0;")
+        impact_label.setObjectName("issueImpact")
         impact_label.setWordWrap(True)
         layout.addWidget(impact_label)
         

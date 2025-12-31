@@ -21,14 +21,544 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QPushButton,
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 
 from ..core.nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, PortDirection, PortSpec, NodeStatus
 from ..core.pipeline import GraphModel
-from .constants import DATASET_MIME_TYPE, MODEL_MIME_TYPE, NODE_MIME_TYPE
+from .constants import DATASET_MIME_TYPE, MODEL_MIME_TYPE, NODE_MIME_TYPE, COLUMN_MIME_TYPE
 from .styles import Colors
 from .undo_manager import UndoManager
-from PySide6.QtWidgets import QInputDialog, QColorDialog
+from PySide6.QtWidgets import QInputDialog, QColorDialog, QLineEdit, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QLabel
+from PySide6.QtCore import QMimeData
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
+from .widgets import PROPERTY_SCHEMAS, PropertyField, ColorPickerWidget
+import json
+
+
+class NodeDropdownButton(QPushButton):
+    """A custom dropdown button that shows a popup menu, works reliably in QGraphicsProxyWidget.
+    
+    QComboBox popups get clipped in graphics scenes, so we use QPushButton + QMenu instead.
+    """
+    
+    valueChanged = Signal(str)  # Emitted when selection changes
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items: List[Tuple[str, str]] = []  # List of (display_text, data)
+        self._current_data = ""
+        self._current_text = "— Select —"
+        self._placeholder = "— Select —"
+        
+        self.clicked.connect(self._show_popup)
+        self._update_display()
+    
+    def _update_display(self):
+        """Update button text to show current selection."""
+        display = self._current_text if self._current_text else self._placeholder
+        # Truncate if too long
+        if len(display) > 25:
+            display = display[:22] + "..."
+        self.setText(display)
+    
+    def addItem(self, text: str, data: str = None):
+        """Add an item to the dropdown."""
+        if data is None:
+            data = text
+        self._items.append((text, data))
+    
+    def clear(self):
+        """Clear all items."""
+        self._items.clear()
+        self._current_data = ""
+        self._current_text = self._placeholder
+        self._update_display()
+    
+    def setCurrentByData(self, data: str):
+        """Set current selection by data value."""
+        for text, item_data in self._items:
+            if item_data == data:
+                self._current_data = item_data
+                self._current_text = text
+                self._update_display()
+                return
+        # Not found - keep placeholder
+        self._current_data = ""
+        self._current_text = self._placeholder
+        self._update_display()
+    
+    def currentData(self) -> str:
+        """Get current selection data."""
+        return self._current_data
+    
+    def currentText(self) -> str:
+        """Get current selection text."""
+        return self._current_text
+    
+    def findData(self, data: str) -> int:
+        """Find index of item with given data."""
+        for idx, (_, item_data) in enumerate(self._items):
+            if item_data == data:
+                return idx
+        return -1
+    
+    def count(self) -> int:
+        """Return number of items."""
+        return len(self._items)
+    
+    def _show_popup(self):
+        """Show the dropdown menu as a top-level popup above everything."""
+        if not self._items:
+            return
+        
+        # Create menu without parent so it's a top-level window
+        menu = QMenu()
+        menu.setWindowFlags(menu.windowFlags() | Qt.WindowStaysOnTopHint)
+        menu.setStyleSheet("""
+            QMenu {
+                background-color: #252526;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 8px 16px;
+                color: #e0e0e0;
+                font-size: 11px;
+                border-radius: 3px;
+            }
+            QMenu::item:selected {
+                background-color: #094771;
+                color: #ffffff;
+            }
+            QMenu::item:disabled {
+                color: #6e6e6e;
+            }
+            QMenu::separator {
+                height: 1px;
+                background: #3e3e42;
+                margin: 4px 8px;
+            }
+        """)
+        
+        for text, data in self._items:
+            action = menu.addAction(text)
+            action.setData(data)
+            if data == self._current_data:
+                # Mark current selection
+                font = action.font()
+                font.setBold(True)
+                action.setFont(font)
+        
+        # Show menu at button position
+        action = menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
+        if action:
+            self._current_data = action.data()
+            self._current_text = action.text()
+            self._update_display()
+            self.valueChanged.emit(self._current_data)
+
+
+class ColumnDropdownButton(NodeDropdownButton):
+    """A dropdown button that also supports drag-and-drop for column selection."""
+    
+    def __init__(self, node_item, prop_key: str, parent=None):
+        super().__init__(parent)
+        self._node_item = node_item
+        self._prop_key = prop_key
+        self.setAcceptDrops(True)
+        self._normal_style = None
+    
+    def setNormalStyle(self, style: str) -> None:
+        """Store the normal style for restoration after drag operations."""
+        self._normal_style = style
+        self.setStyleSheet(style)
+    
+    def _show_popup(self):
+        """Override to refresh columns from connected dataset before showing popup."""
+        # Refresh items with latest columns from connected dataset
+        current_selection = self._current_data
+        
+        # Get fresh columns from the node's connections
+        columns = self._node_item._get_available_columns()
+        
+        # Clear and repopulate
+        self.clear()
+        self.addItem("— Select —", "")
+        for col in columns:
+            self.addItem(col, col)
+        
+        # Restore selection if it exists
+        if current_selection:
+            self.setCurrentByData(current_selection)
+        
+        # Now show the popup (call parent implementation)
+        super()._show_popup()
+    
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            event.acceptProposedAction()
+            self.setStyleSheet("""
+                QPushButton {
+                    background-color: #2a5a8a;
+                    border: 2px dashed #5a9eff;
+                    border-radius: 4px;
+                    padding: 3px 8px;
+                    color: #ffffff;
+                    font-size: 11px;
+                }
+            """)
+        else:
+            super().dragEnterEvent(event)
+    
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        if self._normal_style:
+            self.setStyleSheet(self._normal_style)
+        super().dragLeaveEvent(event)
+    
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasFormat(COLUMN_MIME_TYPE):
+            try:
+                data = json.loads(bytes(event.mimeData().data(COLUMN_MIME_TYPE)).decode("utf-8"))
+                column = data.get("column")
+                if column:
+                    # Add to items if not present
+                    if self.findData(column) < 0:
+                        self.addItem(column, column)
+                    # Select it
+                    self.setCurrentByData(column)
+                    self.valueChanged.emit(column)
+                    event.acceptProposedAction()
+                    if self._normal_style:
+                        self.setStyleSheet(self._normal_style)
+            except (json.JSONDecodeError, KeyError):
+                pass
+
+
+# ============================================================================
+# BLENDER-STYLE NODE PROTOTYPE
+# A completely new node design inspired by Blender's node editor
+# ============================================================================
+
+from PySide6.QtWidgets import QSlider, QFrame, QGraphicsDropShadowEffect
+
+class BlenderStyleNodeItem(QGraphicsRectItem):
+    """A Blender-inspired node with inline sliders, colored header, and modern styling."""
+    
+    # Design constants
+    NODE_WIDTH = 200
+    HEADER_HEIGHT = 26
+    ROW_HEIGHT = 22
+    SOCKET_RADIUS = 5
+    SOCKET_MARGIN = 8
+    CORNER_RADIUS = 0  # Blender nodes have sharp corners
+    
+    # Colors
+    HEADER_COLOR = "#4a6fa5"  # Blue header for ML nodes
+    BODY_COLOR = "#2d2d2d"
+    BODY_BORDER = "#1a1a1a"
+    TEXT_COLOR = "#e0e0e0"
+    TEXT_MUTED = "#909090"
+    SLIDER_BG = "#1a1a1a"
+    SLIDER_FILL = "#4a6fa5"
+    SOCKET_INPUT = "#a1a1a1"
+    SOCKET_OUTPUT = "#6fa54a"
+    
+    def __init__(self, position: QPointF):
+        # Calculate total height based on properties
+        self._properties = {
+            "n_estimators": {"type": "slider", "value": 100, "min": 10, "max": 500, "label": "N Estimators"},
+            "max_depth": {"type": "slider", "value": 10, "min": 1, "max": 50, "label": "Max Depth"},
+            "min_samples_split": {"type": "slider", "value": 2, "min": 2, "max": 20, "label": "Min Samples Split"},
+            "min_samples_leaf": {"type": "slider", "value": 1, "min": 1, "max": 20, "label": "Min Samples Leaf"},
+            "criterion": {"type": "dropdown", "value": "gini", "options": ["gini", "entropy", "log_loss"], "label": "Criterion"},
+            "max_features": {"type": "dropdown", "value": "sqrt", "options": ["sqrt", "log2", "auto", "None"], "label": "Max Features"},
+            "bootstrap": {"type": "checkbox", "value": True, "label": "Bootstrap"},
+            "random_state": {"type": "slider", "value": 42, "min": 0, "max": 100, "label": "Random State"},
+        }
+        
+        self._inputs = [("train", "Train Data"), ("test", "Test Data")]
+        self._outputs = [("model", "Model"), ("predictions", "Predictions")]
+        
+        # Calculate height
+        num_rows = len(self._properties) + max(len(self._inputs), len(self._outputs))
+        total_height = self.HEADER_HEIGHT + num_rows * self.ROW_HEIGHT + 10
+        
+        super().__init__(0, 0, self.NODE_WIDTH, total_height)
+        
+        self.setPos(position)
+        self.setFlag(QGraphicsItem.ItemIsMovable)
+        self.setFlag(QGraphicsItem.ItemIsSelectable)
+        self.setFlag(QGraphicsItem.ItemSendsGeometryChanges)
+        self.setAcceptHoverEvents(True)
+        self.setZValue(1)
+        
+        self._is_hovered = False
+        self._is_selected = False
+        self._property_widgets = {}
+        
+        # Create inline editors
+        self._create_property_widgets()
+    
+    def _create_property_widgets(self):
+        """Create all property widgets as embedded QGraphicsProxyWidgets."""
+        y_offset = self.HEADER_HEIGHT + 4
+        
+        # Add port rows first (for inputs/outputs)
+        port_rows = max(len(self._inputs), len(self._outputs))
+        y_offset += port_rows * self.ROW_HEIGHT
+        
+        for prop_key, prop_data in self._properties.items():
+            widget = self._create_property_row(prop_key, prop_data)
+            if widget:
+                proxy = QGraphicsProxyWidget(self)
+                proxy.setWidget(widget)
+                proxy.setPos(4, y_offset)
+                proxy.setZValue(10)
+                self._property_widgets[prop_key] = proxy
+                y_offset += self.ROW_HEIGHT
+    
+    def _create_property_row(self, prop_key: str, prop_data: dict) -> Optional[QWidget]:
+        """Create a single property row widget."""
+        prop_type = prop_data.get("type", "text")
+        
+        if prop_type == "slider":
+            return self._create_slider_row(prop_key, prop_data)
+        elif prop_type == "dropdown":
+            return self._create_dropdown_row(prop_key, prop_data)
+        elif prop_type == "checkbox":
+            return self._create_checkbox_row(prop_key, prop_data)
+        return None
+    
+    def _create_slider_row(self, prop_key: str, prop_data: dict) -> QWidget:
+        """Create a Blender-style inline slider with label and value."""
+        container = QWidget()
+        container.setFixedSize(self.NODE_WIDTH - 8, self.ROW_HEIGHT - 2)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(2, 0, 2, 0)
+        layout.setSpacing(4)
+        
+        # Label
+        label = QLabel(prop_data["label"])
+        label.setFixedWidth(90)
+        label.setStyleSheet(f"color: {self.TEXT_MUTED}; font-size: 10px; background: transparent;")
+        layout.addWidget(label)
+        
+        # Slider container (acts as the slider background)
+        slider_container = QWidget()
+        slider_container.setStyleSheet(f"""
+            background-color: {self.SLIDER_BG};
+            border-radius: 2px;
+        """)
+        slider_layout = QHBoxLayout(slider_container)
+        slider_layout.setContentsMargins(4, 0, 4, 0)
+        slider_layout.setSpacing(0)
+        
+        # Custom slider widget
+        slider = QSlider(Qt.Horizontal)
+        slider.setMinimum(prop_data.get("min", 0))
+        slider.setMaximum(prop_data.get("max", 100))
+        slider.setValue(prop_data.get("value", 50))
+        slider.setStyleSheet(f"""
+            QSlider::groove:horizontal {{
+                background: {self.SLIDER_BG};
+                height: 16px;
+                border-radius: 2px;
+            }}
+            QSlider::handle:horizontal {{
+                background: transparent;
+                width: 0px;
+            }}
+            QSlider::sub-page:horizontal {{
+                background: {self.SLIDER_FILL};
+                border-radius: 2px;
+            }}
+        """)
+        slider_layout.addWidget(slider)
+        
+        # Value label overlay
+        value_label = QLabel(str(prop_data.get("value", 50)))
+        value_label.setStyleSheet(f"""
+            color: {self.TEXT_COLOR}; 
+            font-size: 10px; 
+            background: transparent;
+            font-weight: 500;
+        """)
+        value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        value_label.setFixedWidth(40)
+        
+        # Update value label when slider changes
+        def update_value(val):
+            value_label.setText(str(val))
+            self._properties[prop_key]["value"] = val
+        
+        slider.valueChanged.connect(update_value)
+        slider_layout.addWidget(value_label)
+        
+        layout.addWidget(slider_container)
+        
+        return container
+    
+    def _create_dropdown_row(self, prop_key: str, prop_data: dict) -> QWidget:
+        """Create a Blender-style dropdown row."""
+        container = QWidget()
+        container.setFixedSize(self.NODE_WIDTH - 8, self.ROW_HEIGHT - 2)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(2, 0, 2, 0)
+        layout.setSpacing(4)
+        
+        # Label
+        label = QLabel(prop_data["label"])
+        label.setFixedWidth(90)
+        label.setStyleSheet(f"color: {self.TEXT_MUTED}; font-size: 10px; background: transparent;")
+        layout.addWidget(label)
+        
+        # Dropdown button
+        dropdown = NodeDropdownButton()
+        dropdown.setFixedHeight(18)
+        dropdown.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {self.SLIDER_BG};
+                border: none;
+                border-radius: 2px;
+                padding: 0 8px;
+                color: {self.TEXT_COLOR};
+                font-size: 10px;
+                text-align: left;
+            }}
+            QPushButton:hover {{
+                background-color: #252525;
+            }}
+        """)
+        
+        for option in prop_data.get("options", []):
+            dropdown.addItem(option, option)
+        dropdown.setCurrentByData(prop_data.get("value", ""))
+        
+        def on_changed(val):
+            self._properties[prop_key]["value"] = val
+        
+        dropdown.valueChanged.connect(on_changed)
+        layout.addWidget(dropdown)
+        
+        return container
+    
+    def _create_checkbox_row(self, prop_key: str, prop_data: dict) -> QWidget:
+        """Create a Blender-style checkbox row."""
+        container = QWidget()
+        container.setFixedSize(self.NODE_WIDTH - 8, self.ROW_HEIGHT - 2)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(2, 0, 2, 0)
+        layout.setSpacing(4)
+        
+        checkbox = QCheckBox(prop_data["label"])
+        checkbox.setChecked(prop_data.get("value", False))
+        checkbox.setStyleSheet(f"""
+            QCheckBox {{
+                color: {self.TEXT_MUTED};
+                font-size: 10px;
+                background: transparent;
+                spacing: 6px;
+            }}
+            QCheckBox::indicator {{
+                width: 14px;
+                height: 14px;
+                border-radius: 2px;
+                background-color: {self.SLIDER_BG};
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {self.SLIDER_FILL};
+            }}
+        """)
+        
+        def on_toggled(checked):
+            self._properties[prop_key]["value"] = checked
+        
+        checkbox.toggled.connect(on_toggled)
+        layout.addWidget(checkbox)
+        layout.addStretch()
+        
+        return container
+    
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        """Paint the Blender-style node."""
+        painter.setRenderHint(QPainter.Antialiasing)
+        
+        rect = self.rect()
+        
+        # Selection glow
+        if self.isSelected():
+            glow_rect = rect.adjusted(-2, -2, 2, 2)
+            painter.setPen(QPen(QColor("#ff8c00"), 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(glow_rect)
+        
+        # Body
+        painter.setPen(QPen(QColor(self.BODY_BORDER), 1))
+        painter.setBrush(QBrush(QColor(self.BODY_COLOR)))
+        painter.drawRect(rect)
+        
+        # Header bar
+        header_rect = QRectF(rect.x(), rect.y(), rect.width(), self.HEADER_HEIGHT)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(QColor(self.HEADER_COLOR)))
+        painter.drawRect(header_rect)
+        
+        # Node title
+        painter.setPen(QPen(QColor(self.TEXT_COLOR)))
+        title_font = QFont("Segoe UI", 10, QFont.Bold)
+        painter.setFont(title_font)
+        title_rect = QRectF(8, 0, rect.width() - 16, self.HEADER_HEIGHT)
+        painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, "Random Forest")
+        
+        # Draw port labels and sockets
+        port_y_start = self.HEADER_HEIGHT + 4
+        port_font = QFont("Segoe UI", 9)
+        painter.setFont(port_font)
+        
+        # Input ports (left side)
+        for idx, (port_name, port_label) in enumerate(self._inputs):
+            y = port_y_start + idx * self.ROW_HEIGHT + self.ROW_HEIGHT / 2
+            
+            # Socket circle
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(QColor(self.SOCKET_INPUT)))
+            painter.drawEllipse(QPointF(0, y), self.SOCKET_RADIUS, self.SOCKET_RADIUS)
+            
+            # Label
+            painter.setPen(QPen(QColor(self.TEXT_MUTED)))
+            painter.drawText(QRectF(self.SOCKET_MARGIN + 4, y - 8, 80, 16), 
+                           Qt.AlignLeft | Qt.AlignVCenter, port_label)
+        
+        # Output ports (right side)
+        for idx, (port_name, port_label) in enumerate(self._outputs):
+            y = port_y_start + idx * self.ROW_HEIGHT + self.ROW_HEIGHT / 2
+            
+            # Socket circle
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(QColor(self.SOCKET_OUTPUT)))
+            painter.drawEllipse(QPointF(rect.width(), y), self.SOCKET_RADIUS, self.SOCKET_RADIUS)
+            
+            # Label
+            painter.setPen(QPen(QColor(self.TEXT_MUTED)))
+            label_rect = QRectF(rect.width() - 80 - self.SOCKET_MARGIN, y - 8, 80, 16)
+            painter.drawText(label_rect, Qt.AlignRight | Qt.AlignVCenter, port_label)
+    
+    def hoverEnterEvent(self, event) -> None:
+        self._is_hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+    
+    def hoverLeaveEvent(self, event) -> None:
+        self._is_hovered = False
+        self.update()
+        super().hoverLeaveEvent(event)
 
 
 class PortItem(QGraphicsEllipseItem):
@@ -50,8 +580,9 @@ class PortItem(QGraphicsEllipseItem):
         self._is_hovered = False
         
         # Calculate port position using NodeItem's layout constants
-        # Y position: from node top, offset by title area + gap + spacing per port
-        port_y = NodeItem._first_port_y_offset() + index * NodeItem.PORT_SPACING
+        # Y position: from node top, offset by title area + editors + gap + spacing per port
+        num_editors = len(node._inline_editors) if hasattr(node, '_inline_editors') else 0
+        port_y = NodeItem._first_port_y_offset(num_editors) + index * NodeItem.PORT_SPACING
         
         # X position: inset from node edge
         if port_spec.direction == PortDirection.INPUT:
@@ -76,6 +607,7 @@ class PortItem(QGraphicsEllipseItem):
     def hoverLeaveEvent(self, event) -> None:
         self._is_hovered = False
         self.setBrush(QBrush(self._base_color))
+        self.setPen(QPen(QColor(Colors.BACKGROUND_PRIMARY), 2))
         self.update()
         super().hoverLeaveEvent(event)
 
@@ -329,59 +861,120 @@ class CommentBoxItem(QGraphicsItem):
         return QRectF(-self.width / 2, -self.height / 2, self.width, self.height)
     
     def paint(self, painter, option, widget=None) -> None:  # noqa: D401
+        style_mode = getattr(NodeItem, "CURRENT_STYLE", "modern")
+        
         rect = self.boundingRect()
         painter.setRenderHint(QPainter.Antialiasing)
         
-        # Draw background with semi-transparent color
-        bg_rect = QRectF(
-            rect.left(),
-            rect.top() + self.TITLE_HEIGHT,
-            rect.width(),
-            rect.height() - self.TITLE_HEIGHT
-        )
-        
-        # Background fill
-        painter.setBrush(QBrush(self.color))
-        painter.setPen(Qt.NoPen)
-        painter.drawRoundedRect(bg_rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-        
-        # Title bar (slightly more opaque than background)
-        title_rect = QRectF(
-            rect.left(),
-            rect.top(),
-            rect.width(),
-            self.TITLE_HEIGHT
-        )
-        title_color = QColor(self.color)
-        title_color.setAlpha(min(80, self.color.alpha() + 50))  # More visible but still semi-transparent
-        painter.setBrush(QBrush(title_color))
-        painter.drawRoundedRect(
-            QRectF(title_rect.left(), title_rect.top(), title_rect.width(), title_rect.height() + self.CORNER_RADIUS),
-            self.CORNER_RADIUS, self.CORNER_RADIUS
-        )
-        
-        # Border (more visible for contrast)
-        border_color = QColor(self.color)
-        border_color.setAlpha(min(150, self.color.alpha() + 100))  # More visible border
-        if self.isSelected():
-            border_width = 3
+        # --- MODERN FLAT STYLE ---
+        if style_mode == "modern":
+            # Very subtle flat fill
+            bg_color = QColor(self.color)
+            bg_color.setAlpha(20) # Very light fill
+            
+            # Stronger border for nice definition
+            border_color = QColor(self.color)
+            border_color.setAlpha(180) 
+            
+            if self.isSelected():
+                border_width = 2
+                border_color.setAlpha(255)
+            else:
+                border_width = 1
+            
+            # Title Bar Area
+            title_rect = QRectF(
+                rect.left(),
+                rect.top(),
+                rect.width(),
+                self.TITLE_HEIGHT
+            )
+            
+            # Draw background
+            painter.setBrush(QBrush(bg_color))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            
+            # Draw Title Header (solid flat color)
+            header_color = QColor(self.color)
+            header_color.setAlpha(50) # Distinct but semi-transparent header
+            
+            # Clip header to rounded top
+            header_path = QPainterPath()
+            header_path.addRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            painter.setClipPath(header_path)
+            painter.fillRect(title_rect, header_color)
+            painter.setClipping(False)
+            
+            # Draw border
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(border_color, border_width))
+            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            
+            # Title text
+            painter.setPen(QColor(Colors.TEXT_PRIMARY))
+            font = QFont("Segoe UI", 11, QFont.Bold)
+            painter.setFont(font)
+            text_rect = QRectF(
+                title_rect.left() + 10,
+                title_rect.top(),
+                title_rect.width() - 20,
+                title_rect.height()
+            )
+            painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, self.name)
+
+        # --- CLASSIC STYLE ---
         else:
-            border_width = 2
-        painter.setPen(QPen(border_color, border_width))
-        painter.setBrush(Qt.NoBrush)
-        painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-        
-        # Title text
-        painter.setPen(QColor(Colors.TEXT_PRIMARY))
-        font = QFont("Segoe UI", 11, QFont.Bold)
-        painter.setFont(font)
-        text_rect = QRectF(
-            title_rect.left() + 10,
-            title_rect.top(),
-            title_rect.width() - 20,
-            title_rect.height()
-        )
-        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, self.name)
+            # Draw background with semi-transparent color
+            bg_rect = QRectF(
+                rect.left(),
+                rect.top() + self.TITLE_HEIGHT,
+                rect.width(),
+                rect.height() - self.TITLE_HEIGHT
+            )
+            
+            # Background fill
+            painter.setBrush(QBrush(self.color))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(bg_rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            
+            # Title bar (slightly more opaque than background)
+            title_rect = QRectF(
+                rect.left(),
+                rect.top(),
+                rect.width(),
+                self.TITLE_HEIGHT
+            )
+            title_color = QColor(self.color)
+            title_color.setAlpha(min(80, self.color.alpha() + 50))  # More visible but still semi-transparent
+            painter.setBrush(QBrush(title_color))
+            painter.drawRoundedRect(
+                QRectF(title_rect.left(), title_rect.top(), title_rect.width(), title_rect.height() + self.CORNER_RADIUS),
+                self.CORNER_RADIUS, self.CORNER_RADIUS
+            )
+            
+            # Border (more visible for contrast)
+            border_color = QColor(self.color)
+            border_color.setAlpha(min(150, self.color.alpha() + 100))  # More visible border
+            if self.isSelected():
+                border_width = 3
+            else:
+                border_width = 2
+            painter.setPen(QPen(border_color, border_width))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            
+            # Title text
+            painter.setPen(QColor(Colors.TEXT_PRIMARY))
+            font = QFont("Segoe UI", 11, QFont.Bold)
+            painter.setFont(font)
+            text_rect = QRectF(
+                title_rect.left() + 10,
+                title_rect.top(),
+                title_rect.width() - 20,
+                title_rect.height()
+            )
+            painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, self.name)
     
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionHasChanged:
@@ -499,9 +1092,14 @@ class NodeItem(QGraphicsItem):
     
     # === Layout Constants (all in pixels) ===
     # Node dimensions
-    NODE_WIDTH = 200
+    NODE_WIDTH = 340  # Wide enough for proper labels and controls
     MIN_NODE_HEIGHT = 80
-    CORNER_RADIUS = 12
+    CORNER_RADIUS = 10
+    EDITOR_SECTION_HEIGHT = 8  # Gap between title and editors
+    EDITOR_SPACING = 44  # Vertical spacing between editors (label + control + gap)
+    
+    # Global Style Preference
+    CURRENT_STYLE = "modern"
     
     # Vertical spacing
     PADDING_TOP = 8
@@ -511,7 +1109,7 @@ class NodeItem(QGraphicsItem):
     PADDING_BOTTOM = 12
     
     # Horizontal spacing
-    PADDING_HORIZONTAL = 12
+    PADDING_HORIZONTAL = 16  # Increased for better spacing
     PORT_INSET = 6       # How far port center is from node edge
     PORT_LABEL_GAP = 8   # Space between port circle and label
     
@@ -522,9 +1120,20 @@ class NodeItem(QGraphicsItem):
         return cls.PADDING_TOP + cls.TITLE_HEIGHT / 2
     
     @classmethod
-    def _first_port_y_offset(cls) -> float:
-        """Y offset from node top to first port center."""
-        return cls.PADDING_TOP + cls.TITLE_HEIGHT + cls.TITLE_PORT_GAP
+    def _first_port_y_offset(cls, num_editors: int = 0) -> float:
+        """Y offset from node top to first port center.
+        
+        Args:
+            num_editors: Number of inline editors (to position ports below them)
+        """
+        base_offset = cls.PADDING_TOP + cls.TITLE_HEIGHT + cls.EDITOR_SECTION_HEIGHT
+        if num_editors > 0:
+            # Ports go below editors
+            editor_height = num_editors * cls.EDITOR_SPACING + 8
+            return base_offset + editor_height + cls.TITLE_PORT_GAP
+        else:
+            # No editors, use original spacing
+            return base_offset + cls.TITLE_PORT_GAP
     
     @classmethod
     def _calculate_height(cls, num_ports: int) -> float:
@@ -548,14 +1157,17 @@ class NodeItem(QGraphicsItem):
         self.height = self.MIN_NODE_HEIGHT
         self.input_ports: Dict[str, PortItem] = {}
         self.output_ports: Dict[str, PortItem] = {}
+        self._inline_editors: Dict[str, QGraphicsProxyWidget] = {}  # Store inline property editors
         self.setFlags(
             QGraphicsItem.ItemIsMovable
             | QGraphicsItem.ItemIsSelectable
             | QGraphicsItem.ItemSendsGeometryChanges
         )
         self.setAcceptHoverEvents(True)
+        # Calculate size first (including space for editors), then create editors, then position ports
         self._update_size()
-        self._update_ports()
+        self._create_inline_editors()  # Create inline property editors
+        self._update_ports()  # Position ports after editors (ports go below editors)
         self.update_paused_state()
 
     def update_paused_state(self) -> None:
@@ -563,6 +1175,639 @@ class NodeItem(QGraphicsItem):
         is_paused = self.instance.is_paused
         self.setOpacity(0.4 if is_paused else 1.0)
         self.update()
+    
+    def _create_inline_editors(self) -> None:
+        """Create inline property editors for this node.
+        
+        Only shows essential properties inline, not styling/color options.
+        Limited to MAX_INLINE_EDITORS to keep nodes compact.
+        """
+        MAX_INLINE_EDITORS = 5  # Keep nodes compact
+        
+        # Clear existing editors
+        self._clear_inline_editors()
+        
+        schema = PROPERTY_SCHEMAS.get(self.instance.definition.type_name, {})
+        if not schema:
+            return
+        
+        # Skip styling/color properties for inline display (they clutter the node)
+        skip_patterns = [
+            "background_color", "grid_color", "line_color", "point_color", 
+            "curve_color", "bar_color", "train_color", "val_color", "value_color",
+            "diagonal_color", "gradient_start", "gradient_end", "colormap",
+            "x_label", "y_label", "z_label", "title", "legend_visible", 
+            "grid_visible", "show_values", "show_ap", "show_auc",
+            "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
+        ]
+        
+        # Calculate starting Y position for editors (below title, above ports)
+        editor_start_y = -self.height / 2 + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
+        editor_x = -self.width / 2 + self.PADDING_HORIZONTAL
+        editor_width = max(200, self.width - 2 * self.PADDING_HORIZONTAL)
+        
+        current_y = editor_start_y
+        editor_count = 0
+        
+        # Create editors for each property in schema
+        for prop_key, prop_field in schema.items():
+            # Stop if we've reached the limit
+            if editor_count >= MAX_INLINE_EDITORS:
+                break
+            
+            # Skip internal properties
+            if prop_key.startswith("_"):
+                continue
+            
+            # Skip styling/color properties
+            if any(pattern in prop_key.lower() for pattern in skip_patterns):
+                continue
+            
+            editor_widget = self._create_property_editor(prop_key, prop_field, editor_width)
+            if editor_widget:
+                proxy = QGraphicsProxyWidget(self)
+                proxy.setWidget(editor_widget)
+                proxy.setFlags(
+                    QGraphicsItem.ItemIsFocusable |
+                    QGraphicsItem.ItemIsSelectable |
+                    QGraphicsItem.ItemSendsGeometryChanges
+                )
+                proxy.setAcceptHoverEvents(True)
+                proxy.setAcceptedMouseButtons(Qt.LeftButton | Qt.RightButton)
+                proxy.setPos(editor_x, current_y)
+                proxy.setZValue(10)
+                self._inline_editors[prop_key] = proxy
+                current_y += self.EDITOR_SPACING
+                editor_count += 1
+    
+    def _clear_inline_editors(self) -> None:
+        """Remove all inline property editors."""
+        for proxy in self._inline_editors.values():
+            if proxy.scene():
+                proxy.scene().removeItem(proxy)
+        self._inline_editors.clear()
+    
+    def refresh_inline_editors(self) -> None:
+        """Refresh inline editors (e.g., when properties change)."""
+        self._create_inline_editors()
+        self.update()
+    
+    def _create_property_editor(self, prop_key: str, prop_field: PropertyField, width: int) -> Optional[QWidget]:
+        """Create an inline property editor widget."""
+        current_value = self.instance.properties.get(prop_key, prop_field.default)
+        
+        # Skip JSON array properties - these need special handling (too complex for inline)
+        if "json array" in prop_field.label.lower():
+            # For now, skip these - they would need a more complex UI
+            # TODO: Add support for multi-column inline editors
+            return None
+        
+        # Color properties - use color picker
+        if "color" in prop_key.lower() and prop_key != "color_by":
+            return self._create_color_editor(prop_key, prop_field, current_value, width)
+        
+        # Column dropdown (with drag-and-drop support) - single column only
+        if any(col_key in prop_key.lower() for col_key in ["column", "feature", "x_column", "y_column", "z_column", "color_by"]):
+            # Only handle single column properties, not multi-column (JSON arrays)
+            if "json array" not in prop_field.label.lower():
+                return self._create_column_dropdown(prop_key, prop_field, current_value, width)
+        
+        # Options/choices - use ComboBox
+        if prop_field.options:
+            # Boolean checkbox for true/false
+            if len(prop_field.options) == 2 and set(prop_field.options) == {"true", "false"}:
+                return self._create_checkbox_editor(prop_key, prop_field, current_value, width)
+            # Regular dropdown
+            return self._create_dropdown_editor(prop_key, prop_field, current_value, width)
+        
+        # Numeric inputs
+        if any(key in prop_key.lower() for key in ["size", "width", "alpha", "bins", "window", "sigma", "degree", "ratio", "rate", "tolerance", "state", "iter", "percentile", "multiplier", "threshold", "limit"]):
+            return self._create_numeric_editor(prop_key, prop_field, current_value, width)
+        
+        # Default: text input
+        return self._create_text_editor(prop_key, prop_field, current_value, width)
+    
+    def _create_column_dropdown(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a column dropdown that supports drag-and-drop with vertical layout."""
+        container = QWidget()
+        container.setFixedHeight(42)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        
+        # Clean up label text
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        if label_text.endswith(":"):
+            label_text = label_text[:-1]
+        
+        # Label on top
+        label = QLabel(label_text)
+        label.setStyleSheet("""
+            QLabel {
+                color: #9d9d9d;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        layout.addWidget(label)
+        
+        # Custom dropdown button (uses popup menu, works in graphics scene)
+        dropdown = ColumnDropdownButton(self, prop_key)
+        dropdown.setFixedHeight(24)
+        btn_style = """
+            QPushButton {
+                background-color: #2d2d30;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+                padding: 2px 8px;
+                padding-right: 20px;
+                color: #e0e0e0;
+                font-size: 11px;
+                text-align: left;
+            }
+            QPushButton:hover {
+                border: 1px solid #007acc;
+                background-color: #353535;
+            }
+            QPushButton:pressed {
+                background-color: #2a2a2a;
+            }
+        """
+        dropdown.setStyleSheet(btn_style)
+        dropdown.setNormalStyle(btn_style)
+        
+        # Populate with available columns
+        columns = self._get_available_columns()
+        dropdown.addItem("— Select —", "")
+        for col in columns:
+            dropdown.addItem(col, col)
+        
+        # Set current value
+        if current_value:
+            dropdown.setCurrentByData(current_value)
+        
+        # Handle selection change
+        def on_changed(value: str):
+            if value:
+                self.instance.properties[prop_key] = value
+                self._emit_property_changed()
+            else:
+                self.instance.properties.pop(prop_key, None)
+                self._emit_property_changed()
+        
+        dropdown.valueChanged.connect(on_changed)
+        layout.addWidget(dropdown)
+        
+        return container
+    
+    def _create_dropdown_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a dropdown editor with vertical layout using custom popup button."""
+        container = QWidget()
+        container.setFixedHeight(42)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        
+        # Clean up label text
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        if label_text.endswith(":"):
+            label_text = label_text[:-1]
+        
+        # Label on top
+        label = QLabel(label_text)
+        label.setStyleSheet("""
+            QLabel {
+                color: #9d9d9d;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        layout.addWidget(label)
+        
+        # Custom dropdown button (works reliably in graphics proxy)
+        dropdown = NodeDropdownButton()
+        dropdown.setFixedHeight(24)
+        dropdown.setStyleSheet("""
+            QPushButton {
+                background-color: #2d2d30;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+                padding: 2px 8px;
+                padding-right: 20px;
+                color: #e0e0e0;
+                font-size: 11px;
+                text-align: left;
+            }
+            QPushButton:hover {
+                border: 1px solid #007acc;
+                background-color: #353535;
+            }
+            QPushButton:pressed {
+                background-color: #2a2a2a;
+            }
+        """)
+        
+        # Add options
+        for option in prop_field.options:
+            dropdown.addItem(option, option)
+        
+        # Set current value
+        if current_value:
+            dropdown.setCurrentByData(current_value)
+        elif prop_field.default:
+            dropdown.setCurrentByData(prop_field.default)
+        
+        def on_changed(value: str):
+            self.instance.properties[prop_key] = value
+            self._emit_property_changed()
+        
+        dropdown.valueChanged.connect(on_changed)
+        layout.addWidget(dropdown)
+        
+        return container
+    
+    def _create_checkbox_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a checkbox editor with clean toggle style."""
+        container = QWidget()
+        container.setFixedHeight(28)  # Single row height for checkbox
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 4, 0, 4)
+        layout.setSpacing(8)
+        
+        # Clean up label text
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        
+        checkbox = QCheckBox(label_text)
+        checkbox.setStyleSheet("""
+            QCheckBox {
+                color: #b0b0b0;
+                font-size: 11px;
+                font-weight: 400;
+                background: transparent;
+                spacing: 6px;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border: 1px solid #4e4e52;
+                border-radius: 3px;
+                background-color: #2d2d30;
+            }
+            QCheckBox::indicator:hover {
+                border-color: #007acc;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #007acc;
+                border-color: #007acc;
+            }
+            QCheckBox::indicator:checked:hover {
+                background-color: #1e90ff;
+                border-color: #1e90ff;
+            }
+        """)
+        checkbox.setChecked(current_value.lower() == "true" if current_value else prop_field.default.lower() == "true")
+        
+        def on_toggled(checked: bool):
+            self.instance.properties[prop_key] = "true" if checked else "false"
+            self._emit_property_changed()
+        
+        checkbox.toggled.connect(on_toggled)
+        layout.addWidget(checkbox)
+        layout.addStretch()
+        
+        return container
+    
+    def _create_numeric_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a numeric editor with vertical layout."""
+        container = QWidget()
+        container.setFixedHeight(42)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        
+        # Clean up label text
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        if label_text.endswith(":"):
+            label_text = label_text[:-1]
+        
+        # Label on top
+        label = QLabel(label_text)
+        label.setStyleSheet("""
+            QLabel {
+                color: #9d9d9d;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        layout.addWidget(label)
+        
+        try:
+            num_value = float(current_value) if current_value else float(prop_field.default)
+            if prop_key.endswith("_alpha") or "ratio" in prop_key.lower():
+                spin = QDoubleSpinBox()
+                spin.setRange(0.0, 1.0)
+                spin.setSingleStep(0.1)
+                spin.setDecimals(2)
+            else:
+                spin = QSpinBox()
+                spin.setRange(0, 10000)
+            spin.setValue(int(num_value) if isinstance(spin, QSpinBox) else num_value)
+            spin.setFixedHeight(24)
+            spin.setStyleSheet("""
+                QSpinBox, QDoubleSpinBox {
+                    background-color: #2d2d30;
+                    border: 1px solid #3e3e42;
+                    border-radius: 4px;
+                    padding: 2px 8px;
+                    color: #e0e0e0;
+                    font-size: 11px;
+                }
+                QSpinBox:hover, QDoubleSpinBox:hover {
+                    border: 1px solid #007acc;
+                    background-color: #353535;
+                }
+                QSpinBox:focus, QDoubleSpinBox:focus {
+                    border: 1px solid #007acc;
+                }
+                QSpinBox::up-button, QDoubleSpinBox::up-button,
+                QSpinBox::down-button, QDoubleSpinBox::down-button {
+                    width: 16px;
+                    border: none;
+                    background: transparent;
+                }
+                QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+                    border-left: 4px solid transparent;
+                    border-right: 4px solid transparent;
+                    border-bottom: 5px solid #9d9d9d;
+                    width: 0;
+                    height: 0;
+                }
+                QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+                    border-left: 4px solid transparent;
+                    border-right: 4px solid transparent;
+                    border-top: 5px solid #9d9d9d;
+                    width: 0;
+                    height: 0;
+                }
+            """)
+            
+            def on_changed(value):
+                self.instance.properties[prop_key] = str(value)
+                self._emit_property_changed()
+            
+            spin.valueChanged.connect(on_changed)
+            layout.addWidget(spin)
+        except (ValueError, TypeError):
+            return self._create_text_editor(prop_key, prop_field, current_value, width)
+        
+        return container
+    
+    def _create_color_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a color picker editor with vertical layout."""
+        container = QWidget()
+        container.setFixedHeight(42)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        
+        # Clean up label text
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        if label_text.endswith(":"):
+            label_text = label_text[:-1]
+        
+        # Label on top
+        label = QLabel(label_text)
+        label.setStyleSheet("""
+            QLabel {
+                color: #9d9d9d;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        layout.addWidget(label)
+        
+        # Color picker
+        color_picker = ColorPickerWidget(current_value or prop_field.default or "#007acc")
+        
+        def on_color_changed(color_hex: str):
+            self.instance.properties[prop_key] = color_hex
+            self._emit_property_changed()
+        
+        color_picker.color_changed.connect(on_color_changed)
+        layout.addWidget(color_picker)
+        
+        return container
+    
+    def _create_text_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a text input editor with vertical layout."""
+        container = QWidget()
+        container.setFixedHeight(42)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        
+        # Clean up label text
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        if label_text.endswith(":"):
+            label_text = label_text[:-1]
+        
+        # Label on top
+        label = QLabel(label_text)
+        label.setStyleSheet("""
+            QLabel {
+                color: #9d9d9d;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        layout.addWidget(label)
+        
+        # Text input
+        line_edit = QLineEdit(str(current_value) if current_value else prop_field.default)
+        line_edit.setFixedHeight(24)
+        line_edit.setStyleSheet("""
+            QLineEdit {
+                background-color: #2d2d30;
+                border: 1px solid #3e3e42;
+                border-radius: 4px;
+                padding: 2px 8px;
+                color: #e0e0e0;
+                font-size: 11px;
+            }
+            QLineEdit:hover {
+                border: 1px solid #007acc;
+                background-color: #353535;
+            }
+            QLineEdit:focus {
+                border: 1px solid #007acc;
+            }
+        """)
+        
+        def on_changed():
+            self.instance.properties[prop_key] = line_edit.text()
+            self._emit_property_changed()
+        
+        line_edit.editingFinished.connect(on_changed)
+        layout.addWidget(line_edit)
+        
+        return container
+    
+    def _get_available_columns(self) -> List[str]:
+        """Get available columns from connected dataframe input.
+        
+        Traces backwards through the graph to find the source dataset node,
+        handling intermediate processing nodes that pass data through.
+        """
+        scene = self.scene()
+        if not isinstance(scene, NodeGraphScene) or not scene.dataset_manager:
+            return []
+        
+        # Common dataframe-like input port names
+        dataframe_ports = ["dataframe", "data", "input", "train", "test", "df"]
+        
+        def find_dataset_from_node(node_id: str, visited: set) -> Optional[List[str]]:
+            """Recursively trace back to find the source dataset."""
+            if node_id in visited:
+                return None
+            visited.add(node_id)
+            
+            node = scene.graph_model.nodes.get(node_id)
+            if not node:
+                return None
+            
+            # If this is a dataset node, get its columns
+            if node.definition.type_name == "dataset":
+                dataset_id = node.properties.get("dataset_id")
+                if dataset_id:
+                    dataset = scene.dataset_manager.get_dataset(dataset_id)
+                    if dataset and hasattr(dataset, 'dataframe'):
+                        return list(dataset.dataframe.columns)
+                return None
+            
+            # Otherwise, look for incoming dataframe connections and trace back
+            for connection in scene.graph_model.connections:
+                if connection.target_node == node_id:
+                    # Check if target port is a dataframe-like port
+                    if any(port in connection.target_port.lower() for port in dataframe_ports):
+                        result = find_dataset_from_node(connection.source_node, visited)
+                        if result:
+                            return result
+            
+            return None
+        
+        # Find connection to this node's dataframe input
+        for connection in scene.graph_model.connections:
+            if connection.target_node == self.instance.node_id:
+                # Check if target port is a dataframe-like port
+                if any(port in connection.target_port.lower() for port in dataframe_ports):
+                    columns = find_dataset_from_node(connection.source_node, set())
+                    if columns:
+                        return columns
+        
+        return []
+    
+    def _refresh_column_dropdown(self, prop_key: str, new_column: Optional[str] = None) -> None:
+        """Refresh a column dropdown when columns become available or column is dropped."""
+        proxy = self._inline_editors.get(prop_key)
+        if not proxy:
+            return
+        
+        widget = proxy.widget()
+        if not widget:
+            return
+        
+        # Find the dropdown button in the widget
+        dropdown = widget.findChild(ColumnDropdownButton)
+        if not dropdown:
+            return
+        
+        # Get current selection
+        current_selection = dropdown.currentData()
+        
+        # Refresh available columns
+        columns = self._get_available_columns()
+        
+        # Clear and repopulate
+        dropdown.clear()
+        dropdown.addItem("— Select —", "")
+        
+        for col in columns:
+            dropdown.addItem(col, col)
+        
+        # If new_column was provided but not found, add it
+        if new_column and dropdown.findData(new_column) < 0:
+            dropdown.addItem(new_column, new_column)
+        
+        # Set selection
+        target = new_column or current_selection
+        if target:
+            dropdown.setCurrentByData(target)
+    
+    def _refresh_all_column_dropdowns(self) -> None:
+        """Refresh all column dropdowns (e.g., when a dataset connection is made)."""
+        schema = PROPERTY_SCHEMAS.get(self.instance.definition.type_name, {})
+        for prop_key in schema.keys():
+            if any(col_key in prop_key.lower() for col_key in ["column", "feature", "group_by", "x_column", "y_column", "z_column", "color_by"]):
+                self._refresh_column_dropdown(prop_key)
+    
+    def _emit_property_changed(self) -> None:
+        """Emit property changed signal."""
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.properties_changed.emit(self.instance.node_id, dict(self.instance.properties))
+            # Refresh ports if needed (for dynamic outputs)
+            if self.instance.definition.supports_dynamic_outputs:
+                self.refresh_ports()
 
     def _update_ports(self) -> None:
         """Update ports based on current instance definition and properties."""
@@ -573,24 +1818,67 @@ class NodeItem(QGraphicsItem):
         self.input_ports.clear()
         self.output_ports.clear()
         
+        # Calculate number of editors for port positioning
+        num_editors = len(self._inline_editors)
+        
         # Add input ports
         effective_inputs = self.instance.get_effective_inputs() if hasattr(self.instance, 'get_effective_inputs') else self.instance.definition.inputs
         for idx, spec in enumerate(effective_inputs):
             port_item = PortItem(self, spec, idx)
+            # Manually position port to account for editors
+            port_y = self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
+            port_x = -self.width / 2 + self.PORT_INSET
+            port_item.setPos(QPointF(port_x, -self.height / 2 + port_y))
             self.input_ports[spec.name] = port_item
         
         # Add output ports
         effective_outputs = self.instance.get_effective_outputs()
         for idx, spec in enumerate(effective_outputs):
             port_item = PortItem(self, spec, idx)
+            # Manually position port to account for editors
+            port_y = self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
+            port_x = self.width / 2 - self.PORT_INSET
+            port_item.setPos(QPointF(port_x, -self.height / 2 + port_y))
             self.output_ports[spec.name] = port_item
     
     def _update_size(self) -> None:
-        """Update node size based on current ports."""
+        """Update node size based on current ports and inline editors."""
         effective_outputs = self.instance.get_effective_outputs()
         effective_inputs = self.instance.get_effective_inputs() if hasattr(self.instance, 'get_effective_inputs') else self.instance.definition.inputs
         max_ports = max(len(effective_inputs), len(effective_outputs))
-        self.height = self._calculate_height(max_ports)
+        
+        # Calculate base height for ports
+        base_height = self._calculate_height(max_ports)
+        
+        # Count inline editors with same logic as _create_inline_editors
+        MAX_INLINE_EDITORS = 5
+        skip_patterns = [
+            "background_color", "grid_color", "line_color", "point_color", 
+            "curve_color", "bar_color", "train_color", "val_color", "value_color",
+            "diagonal_color", "gradient_start", "gradient_end", "colormap",
+            "x_label", "y_label", "z_label", "title", "legend_visible", 
+            "grid_visible", "show_values", "show_ap", "show_auc",
+            "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
+        ]
+        
+        schema = PROPERTY_SCHEMAS.get(self.instance.definition.type_name, {})
+        num_editors = 0
+        for prop_key in schema.keys():
+            if num_editors >= MAX_INLINE_EDITORS:
+                break
+            if prop_key.startswith("_"):
+                continue
+            if any(pattern in prop_key.lower() for pattern in skip_patterns):
+                continue
+            if "json array" not in schema[prop_key].label.lower():
+                num_editors += 1
+        
+        if num_editors > 0:
+            editor_height = num_editors * self.EDITOR_SPACING + 8
+            port_offset = self.TITLE_PORT_GAP
+            self.height = base_height + editor_height + port_offset
+        else:
+            self.height = base_height
     
     def refresh_ports(self) -> None:
         """Refresh ports when properties change (for dynamic outputs)."""
@@ -695,6 +1983,31 @@ class NodeItem(QGraphicsItem):
         return path
 
     def paint(self, painter, option, widget=None) -> None:  # noqa: D401
+        # Retrieve style preference using singleton config_manager if possible, 
+        # or defaults. We need a way to access config.
+        # Since NodeItem doesn't hold config_manager directly, we can check 
+        # a global flag or access it via scene/view if we link them.
+        # For now, we will inspect the scene, assuming it has a reference to config,
+        # or we just use a simple import if config_manager is global variable.
+        # Better: The main window updates ConfigManager, dragging it down here is messy.
+        # We can accept it via constructor or set a static class variable.
+        
+        # Let's assume we can get it from the scene context for now, or use a class attribute
+        # that we update from MainWindow.
+        
+        # Access config via MainWindow -> Application instance? 
+        # Easier: ConfigManager is imported. BUT we need the *instance*.
+        # Let's check the scene.
+        scene = self.scene()
+        style_mode = "modern"
+        if hasattr(scene, 'graph_model'):
+             # We can't easily get ConfigManager instance here without refactoring.
+             # However, we can use a simpler approach: check user preferences from file directly? No, slow.
+             # We'll use a class-level variable on NodeItem that MainWindow updates.
+             pass
+        
+        style_mode = getattr(NodeItem, "CURRENT_STYLE", "modern")
+        
         rect = self.boundingRect()
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
@@ -710,66 +2023,130 @@ class NodeItem(QGraphicsItem):
         # Check if node is paused using proper state-driven property
         is_paused = self.instance.is_paused
         
-        # Draw node background with gradient
-        gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        if self.isSelected():
-            gradient.setColorAt(0, QColor(42, 45, 62))
-            gradient.setColorAt(1, QColor(35, 38, 52))
-            border_color = QColor(Colors.NODE_BORDER_SELECTED)
-            border_width = 3
-        else:
-            gradient.setColorAt(0, QColor(42, 45, 62))
-            gradient.setColorAt(1, QColor(30, 33, 45))
+        # --- MODERN FLAT STYLE ---
+        if style_mode == "modern":
+            # Draw node background (flat or very subtle gradient)
+            # We use a solid color from the theme for a clean flat look
+            bg_color = QColor(Colors.NODE_BACKGROUND)
+            if self.isSelected():
+                bg_color = QColor(Colors.NODE_BACKGROUND_SELECTED)
+            
+            # Determine border color/width
             border_color = QColor(Colors.NODE_BORDER)
-            border_width = 2
-        
-        # Indicate paused state with border
-        if is_paused:
-            border_color = QColor("#888888")  # Gray border for paused
-            border_width = 2
-            # Darken the gradient for paused nodes
-            gradient.setColorAt(0, QColor(35, 35, 45))
-            gradient.setColorAt(1, QColor(25, 25, 35))
-        
-        # Check for highlight color (user-defined)
+            border_width = 1
+            
+            if self.isSelected():
+                 border_color = QColor(Colors.NODE_BORDER_SELECTED)
+                 border_width = 2
+            
+            # Status overrides
+            if is_paused:
+                border_color = QColor(Colors.TEXT_DISABLED)
+                # Dim the background for paused nodes
+                bg_color = bg_color.darker(120)
+            elif self.instance.status == NodeStatus.RUNNING:
+                 border_color = QColor(Colors.STATUS_RUNNING)
+                 border_width = 2
+            elif self.instance.status == NodeStatus.SUCCESS:
+                 border_color = QColor(Colors.STATUS_SUCCESS)
+                 border_width = 2
+            elif self.instance.status == NodeStatus.ERROR:
+                 border_color = QColor(Colors.STATUS_ERROR)
+                 border_width = 2
+            elif self.instance.status == NodeStatus.SKIPPED:
+                 border_color = QColor(Colors.TEXT_DISABLED)
+                 
+            # Paint background
+            painter.setBrush(QBrush(bg_color))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            
+            # Paint border
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(border_color, border_width))
+            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            
+            # Draw Title Background (light gray header matching reference image)
+            title_rect = QRectF(rect.left(), rect.top(), rect.width(), self.TITLE_HEIGHT + self.PADDING_TOP)
+            title_path = QPainterPath()
+            title_path.addRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            # Clip top part
+            painter.setClipPath(title_path)
+            
+            # Light gray header (matching reference image)
+            header_color = QColor("#3e3e42")  # Light gray title bar
+            painter.fillRect(title_rect, header_color)
+            
+            # Subtle blue border at top (matching reference image)
+            painter.setPen(QPen(QColor("#007acc"), 1))
+            painter.drawLine(rect.left(), rect.top(), rect.right(), rect.top())
+            
+            # Separator line under title
+            painter.setPen(QPen(QColor(Colors.BORDER_LIGHT), 1))
+            painter.drawLine(rect.left(), rect.top() + self.TITLE_HEIGHT + self.PADDING_TOP,
+                             rect.right(), rect.top() + self.TITLE_HEIGHT + self.PADDING_TOP)
+            
+            painter.setClipping(False)
+
+        # --- CLASSIC GRADIENT STYLE ---
+        else:
+            # Draw node background with gradient
+            gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            if self.isSelected():
+                gradient.setColorAt(0, QColor(42, 45, 62))
+                gradient.setColorAt(1, QColor(35, 38, 52))
+                border_color = QColor(Colors.NODE_BORDER_SELECTED)
+                border_width = 3
+            else:
+                gradient.setColorAt(0, QColor(42, 45, 62))
+                gradient.setColorAt(1, QColor(30, 33, 45))
+                border_color = QColor(Colors.NODE_BORDER)
+                border_width = 2
+            
+            # Indicate paused state with border
+            if is_paused:
+                border_color = QColor("#888888")  # Gray border for paused
+                border_width = 2
+                # Darken the gradient for paused nodes
+                gradient.setColorAt(0, QColor(35, 35, 45))
+                gradient.setColorAt(1, QColor(25, 25, 35))
+            
+            # Override border color based on status
+            if is_paused:
+                border_color = QColor("#666666")  # Gray for paused
+                border_width = 2
+            elif self.instance.status == NodeStatus.RUNNING:
+                border_color = QColor("#FFD700")  # Gold
+                border_width = 3
+            elif self.instance.status == NodeStatus.SUCCESS:
+                border_color = QColor("#32CD32")  # Lime Green
+                border_width = 3
+            elif self.instance.status == NodeStatus.ERROR:
+                border_color = QColor("#FF4500")  # Orange Red
+                border_width = 3
+            elif self.instance.status == NodeStatus.PAUSED:
+                border_color = QColor("#666666")  # Dark Gray for paused
+                border_width = 2
+            elif self.instance.status == NodeStatus.SKIPPED:
+                border_color = QColor("#555555")  # Darker Gray for skipped
+                border_width = 2
+            
+            painter.setBrush(QBrush(gradient))
+            painter.setPen(QPen(border_color, border_width))
+            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+
+        # Common Elements (Highlight, Pause Icon, Text)
+
+        # Highlight if configured
         highlight_color = self.instance.properties.get("_highlight_color", "")
         if highlight_color:
-            try:
-                highlight_qcolor = QColor(highlight_color)
-                if highlight_qcolor.isValid():
-                    # Draw highlight border (outer border)
-                    highlight_pen = QPen(highlight_qcolor, 4)
-                    highlight_rect = rect.adjusted(-2, -2, 2, 2)
-                    painter.setPen(highlight_pen)
-                    painter.setBrush(Qt.NoBrush)
-                    painter.drawRoundedRect(highlight_rect, 14, 14)
-            except Exception:
-                pass
-        
-        # Override border color based on status
-        # But if node is paused, keep it gray (don't show SUCCESS green)
-        if is_paused:
-            border_color = QColor("#666666")  # Gray for paused
-            border_width = 2
-        elif self.instance.status == NodeStatus.RUNNING:
-            border_color = QColor("#FFD700")  # Gold
-            border_width = 3
-        elif self.instance.status == NodeStatus.SUCCESS:
-            border_color = QColor("#32CD32")  # Lime Green
-            border_width = 3
-        elif self.instance.status == NodeStatus.ERROR:
-            border_color = QColor("#FF4500")  # Orange Red
-            border_width = 3
-        elif self.instance.status == NodeStatus.PAUSED:
-            border_color = QColor("#666666")  # Dark Gray for paused
-            border_width = 2
-        elif self.instance.status == NodeStatus.SKIPPED:
-            border_color = QColor("#555555")  # Darker Gray for skipped
-            border_width = 2
-        
-        painter.setBrush(QBrush(gradient))
-        painter.setPen(QPen(border_color, border_width))
-        painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+             try:
+                 c = QColor(highlight_color)
+                 if c.isValid():
+                     painter.setPen(QPen(c, 2, Qt.DashLine))
+                     painter.setBrush(Qt.NoBrush)
+                     painter.drawRoundedRect(rect.adjusted(-3, -3, 3, 3), self.CORNER_RADIUS+2, self.CORNER_RADIUS+2)
+             except: pass
         
         
         # Draw pause icon/badge if paused
@@ -812,7 +2189,8 @@ class NodeItem(QGraphicsItem):
             rect.width() - 2 * self.PADDING_HORIZONTAL,
             self.TITLE_HEIGHT
         )
-        painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter | Qt.TextSingleLine, self.instance.definition.display_name)
+        display_name = self.instance.get_display_name()
+        painter.drawText(title_rect, Qt.AlignCenter | Qt.AlignVCenter | Qt.TextSingleLine, display_name)  # Centered title
         
         # Draw port labels next to ports
         painter.setPen(QColor(Colors.TEXT_SECONDARY))
@@ -825,9 +2203,12 @@ class NodeItem(QGraphicsItem):
         label_x_offset = self.PORT_INSET + port_radius + self.PORT_LABEL_GAP  # From node edge to label start
         label_width = self.width / 2 - label_x_offset - self.PADDING_HORIZONTAL
         
+        # Calculate number of editors for port positioning
+        num_editors = len(self._inline_editors)
+        
         # Input port labels (left side)
         for idx, (name, port) in enumerate(self.input_ports.items()):
-            port_y = -self.height / 2 + self._first_port_y_offset() + idx * self.PORT_SPACING
+            port_y = -self.height / 2 + self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
             label_rect = QRectF(
                 -self.width / 2 + label_x_offset,
                 port_y - label_height / 2,
@@ -838,7 +2219,7 @@ class NodeItem(QGraphicsItem):
         
         # Output port labels (right side)
         for idx, (name, port) in enumerate(self.output_ports.items()):
-            port_y = -self.height / 2 + self._first_port_y_offset() + idx * self.PORT_SPACING
+            port_y = -self.height / 2 + self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
             label_rect = QRectF(
                 self.PADDING_HORIZONTAL,
                 port_y - label_height / 2,
@@ -866,7 +2247,31 @@ class NodeItem(QGraphicsItem):
         self.update()
     
     def mousePressEvent(self, event) -> None:
-        """Handle mouse press - right-click selects node, left-click handled by parent."""
+        """Handle mouse press - check if click is on a proxy widget first."""
+        # Check if click is on a proxy widget (inline editor)
+        scene_pos = event.scenePos()
+        for proxy in self._inline_editors.values():
+            # Get proxy's bounding rect in scene coordinates
+            proxy_rect = proxy.boundingRect()
+            proxy_scene_pos = proxy.scenePos()
+            proxy_scene_rect = QRectF(
+                proxy_scene_pos.x() + proxy_rect.x(),
+                proxy_scene_pos.y() + proxy_rect.y(),
+                proxy_rect.width(),
+                proxy_rect.height()
+            )
+            if proxy_scene_rect.contains(scene_pos):
+                # Click is on a proxy widget - let Qt handle event propagation
+                # Don't accept the event here, let it propagate to the proxy
+                event.ignore()  # Let event propagate to proxy widget
+                super().mousePressEvent(event)
+                # If event was accepted by proxy, don't handle node movement
+                if event.isAccepted():
+                    return
+                # If not accepted, continue to normal handling
+                break
+        
+        # Not on a proxy widget or proxy didn't accept - handle normally
         if event.button() == Qt.RightButton:
             # Right-click selects the node (like left-click)
             scene: NodeGraphScene = self.scene()  # type: ignore[assignment]
@@ -919,6 +2324,13 @@ class NodeItem(QGraphicsItem):
         # Disconnect all connections action
         disconnect_action = menu.addAction("Disconnect All")
         disconnect_action.triggered.connect(lambda: scene._disconnect_node(self.instance.node_id))
+        
+        # Isolate (Pause) action - as requested by user
+        # Visual effect: opacity goes down (same as pause)
+        is_paused = self.instance.is_paused
+        isolate_text = "Resume Pipeline" if is_paused else "Isolate"
+        isolate_action = menu.addAction(isolate_text)
+        isolate_action.triggered.connect(lambda: scene._set_nodes_paused([self.instance.node_id], not is_paused))
         
         menu.addSeparator()
         
@@ -975,11 +2387,17 @@ class NodeGraphScene(QGraphicsScene):
     connection_created = Signal(object)  # Emits Connection object
     state_changed = Signal()  # Emitted when state changes (for undo/redo)
     generate_pipeline_requested = Signal(str)  # Emits node_id for dataset nodes requesting pipeline generation
+    properties_changed = Signal(str, dict)  # Emits (node_id, properties) when node properties change
+    generate_graph_requested = Signal(str)  # Emits node_id for visualization nodes requesting graph generation
 
-    def __init__(self, registry: NodeRegistry) -> None:
+    def __init__(self, registry: NodeRegistry, dataset_manager=None, data_inspector=None) -> None:
         super().__init__()
         self.registry = registry
+        self.dataset_manager = dataset_manager
+        self.data_inspector = data_inspector
         self.graph_model = GraphModel()
+        self.dataset_manager = dataset_manager  # Store dataset_manager for inline editors
+        self.data_inspector = data_inspector  # Store data_inspector for column dropdowns
         self._node_items: Dict[str, NodeItem] = {}
         self._connection_items: Dict[Tuple[str, str, str, str], ConnectionItem] = {}
         self._comment_boxes: Dict[str, CommentBoxItem] = {}
@@ -1196,6 +2614,11 @@ class NodeGraphScene(QGraphicsScene):
         self.addItem(item)
         self._connection_items[existing_key] = item
         self.connection_created.emit(connection)
+        
+        # Refresh column dropdowns for target node (columns may now be available)
+        target_item = self._node_items.get(connection.target_node)
+        if target_item:
+            target_item._refresh_all_column_dropdowns()
 
     def refresh_connections(self) -> None:
         for item in self._connection_items.values():
@@ -1832,10 +3255,12 @@ class NodeGraphScene(QGraphicsScene):
 class NodeGraphView(QGraphicsView):
     node_drop_requested = Signal(str, dict, QPointF)
     right_clicked = Signal(QPointF)  # Emits scene position on right click
+    background_clicked = Signal()  # Emitted when clicking on empty background
 
     def __init__(self, scene: NodeGraphScene) -> None:
         super().__init__(scene)
-        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+        # Use SmartViewportUpdate for better performance with dropdowns
+        self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
         self.setDragMode(QGraphicsView.RubberBandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         # Modern dark grid background
@@ -1843,6 +3268,9 @@ class NodeGraphView(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setRenderHint(QPainter.SmoothPixmapTransform)
         self.setAcceptDrops(True)
+        # Ensure viewport is set up correctly for dropdown popups
+        if self.viewport():
+            self.viewport().setAttribute(Qt.WA_AcceptTouchEvents, False)
         self._panning = False
         self._last_pan_pos = QPoint()
         self._right_click_drag_start = None
@@ -1933,6 +3361,14 @@ class NodeGraphView(QGraphicsView):
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
             return
+        elif event.button() == Qt.LeftButton:
+            # Check if clicking on empty background (for clearing execution outlines)
+            item = self.itemAt(event.pos())
+            # NodeItem is defined earlier in this same file, so we can use isinstance
+            # Check if we clicked on something other than a NodeItem (background, connection, etc.)
+            if item is None or not isinstance(item, NodeItem):
+                # Clicked on empty space - emit signal to clear execution outlines
+                self.background_clicked.emit()
         elif event.button() == Qt.RightButton:
             item = self.itemAt(event.pos())
             if item is None:

@@ -1,0 +1,38 @@
+{
+  "type_detection": {
+    "numeric_success_ratio": 0.95,
+    "datetime_formats": ["%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y"],
+    "text_min_length": 10,
+    "text_max_length": 1000
+  },
+  "id_column_detection": {
+    "unique_ratio_threshold": 0.98,
+    "min_rows": 50,
+    "monotonic_check": true
+  },
+  "constant_column_detection": {
+    "dominant_value_ratio": 0.995,
+    "variance_threshold": 0.0001,
+    "min_rows": 10
+  },
+  "mixed_type_detection": {
+    "enabled": true,
+    "max_examples": 5
+  },
+  "duplicate_rows": {
+    "enabled": true,
+    "min_duplicates": 1
+  },
+  "invalid_ranges": {
+    "age": { "min": 0, "max": 120 },
+    "percentage": { "min": 0, "max": 100 },
+    "year": { "min": 1900, "max": 2100 },
+    "rating": { "min": 0, "max": 10 },
+    "score": { "min": 0, "max": 100 }
+  },
+  "missing_values": {
+    "enabled": true,
+    "threshold_percentage": 5.0
+  }
+}
+

@@ -11,6 +11,9 @@
 #include <QFont>
 #include <Qt>
 #include <QtCharts>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <iostream>
 
 QWidget* createROCCurveChart(
@@ -163,7 +166,10 @@ QWidget* createROCCurveChart(
     rocSeries->setPen(QPen(lineColor, lineWidth));
     
     for (size_t i = 0; i < fpr.size(); ++i) {
-        rocSeries->append(fpr[i], tpr[i]);
+        // Skip NaN and Inf values to prevent Qt Charts warnings
+        if (std::isfinite(fpr[i]) && std::isfinite(tpr[i])) {
+            rocSeries->append(fpr[i], tpr[i]);
+        }
     }
     
     chart->addSeries(rocSeries);

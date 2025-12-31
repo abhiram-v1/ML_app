@@ -31,7 +31,7 @@ from ..core.nodes import Connection, build_sandbox_registry
 from ..core.pipeline import GraphModel
 from .constants import MODEL_MIME_TYPE
 from .node_editor import NodeGraphScene, NodeGraphView
-from .widgets import NodePalette, PropertiesPanel
+from .widgets import NodePalette
 
 
 class SyntheticEditorDialog(QDialog):
@@ -174,7 +174,12 @@ class ModelsWorkspace(QWidget):
         self.model_store = model_store
         self.executor = SandboxExecutor(model_store)
         self.graph_model = GraphModel()
-        self.scene = NodeGraphScene(build_sandbox_registry())
+        # Create dataset_manager and data_inspector for inline editors
+        from ..core.dataset_manager import DatasetManager
+        from .widgets import DataInspector
+        dataset_manager = DatasetManager()
+        data_inspector = DataInspector()
+        self.scene = NodeGraphScene(build_sandbox_registry(), dataset_manager, data_inspector)
         self.view = NodeGraphView(self.scene)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -212,15 +217,8 @@ class ModelsWorkspace(QWidget):
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         
-        # Top splitter for view and properties
-        top_splitter = QSplitter(Qt.Horizontal)
-        top_splitter.addWidget(self.view)
-        self.properties_panel = PropertiesPanel()
-        top_splitter.addWidget(self.properties_panel)
-        top_splitter.setStretchFactor(0, 3)
-        top_splitter.setStretchFactor(1, 1)
-        top_splitter.setSizes([800, 300])
-        right_layout.addWidget(top_splitter, 3)
+        # View only (properties are now inline on nodes)
+        right_layout.addWidget(self.view, 3)
         
         control_row = QHBoxLayout()
         self.edit_samples_btn = QPushButton("Edit Samples")
@@ -240,7 +238,8 @@ class ModelsWorkspace(QWidget):
         self.scene.node_selected.connect(self._handle_selection_changed)
         self.scene.connection_created.connect(self._handle_connection_created)
         self.view.node_drop_requested.connect(self._handle_node_drop)
-        self.properties_panel.edit_samples_requested.connect(self._edit_selected_synthetic)
+        # Connect inline property changes from nodes
+        self.scene.properties_changed.connect(self._handle_properties_changed)
         self._selected_node = None
         self.refresh_models()
 
@@ -392,9 +391,7 @@ class ModelsWorkspace(QWidget):
                     source_node.properties["schema"] = json.dumps(schema_data)
                     source_node.properties["model_id"] = model_id
                     source_node.properties["model_name"] = meta.name
-                    # Refresh properties panel if this node is selected
-                    if self._selected_node and self._selected_node.node_id == source_node.node_id:
-                        self.properties_panel.bind_node(source_node)
+                    # Properties are now inline on nodes, no need to refresh panel
                 except Exception as exc:  # noqa: BLE001
                     # Silent fail - model might not exist or other error
                     pass
@@ -403,8 +400,12 @@ class ModelsWorkspace(QWidget):
         node = self.scene.graph_model.nodes.get(node_id) if node_id else None
         self.edit_samples_btn.setEnabled(node is not None and node.definition.type_name == "synthetic_input")
         self._selected_node = node
-        # Update properties panel
-        self.properties_panel.bind_node(node)
+        # Properties are now inline on nodes
+    
+    def _handle_properties_changed(self, node_id: str, properties: dict) -> None:
+        """Handle property changes from inline editors."""
+        # Properties are handled inline, but we can add any workspace-specific logic here if needed
+        pass
 
     def _edit_selected_synthetic(self) -> None:
         node = getattr(self, "_selected_node", None)

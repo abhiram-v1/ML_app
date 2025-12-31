@@ -6,6 +6,11 @@
 #include "charts/feature_distribution_chart.h"
 #include "charts/correlation_heatmap_chart.h"
 #include "charts/loss_curve_chart.h"
+#include "charts/modern_chart_widget.h"
+#include "charts/modern_chart_node.h"
+#include "charts/chart_properties.h"
+#include <QCoreApplication>
+#include <Qt>
 
 #include <stdexcept>
 #include <algorithm>
@@ -35,6 +40,13 @@ QWidget* VizEngine::createScatterPlot(
     const std::string& title,
     const std::map<std::string, std::string>& properties) {
     
+    // Check if modern renderer should be used
+    bool useModern = shouldUseModernRenderer(properties);
+    if (useModern) {
+        return createModernScatterPlot(x, y, z, colors, is3D, title, properties);
+    }
+    
+    // Use legacy Qt Charts renderer
     auto x_vec = numpyToVector(x);
     auto y_vec = numpyToVector(y);
     
@@ -149,5 +161,114 @@ QWidget* VizEngine::createLossCurve(
     }
     
     return createLossCurveChart(epochs_vec, train_loss_vec, val_loss_vec, title, properties);
+}
+
+QWidget* VizEngine::createModernScatterPlot(
+    const py::array_t<double>& x,
+    const py::array_t<double>& y,
+    const py::array_t<double>& z,
+    const py::array_t<double>& colors,
+    bool is3D,
+    const std::string& title,
+    const std::map<std::string, std::string>& properties) {
+    
+    using namespace ChartProperties;
+    
+    auto x_vec = numpyToVector(x);
+    auto y_vec = numpyToVector(y);
+    
+    if (x_vec.size() != y_vec.size() || x_vec.empty()) {
+        return nullptr;
+    }
+    
+    // CRITICAL: Check if QApplication exists before creating Qt widgets
+    // Qt requires QApplication to exist before creating any QWidget
+    QCoreApplication* app = QCoreApplication::instance();
+    bool hasQApp = (app != nullptr);
+    
+    if (!hasQApp) {
+        // Fallback to legacy renderer if QApplication doesn't exist
+        // This should never happen in normal Python usage, but handle gracefully
+        return createScatterChart(x_vec, y_vec, std::vector<double>(), std::vector<double>(), is3D, title, properties);
+    }
+    
+    // Try to create widget - catch any Qt initialization errors
+    ModernChartWidget* widget = nullptr;
+    try {
+        widget = new ModernChartWidget();
+    } catch (const std::exception& e) {
+        // Fallback to legacy renderer on any error
+        return createScatterChart(x_vec, y_vec, std::vector<double>(), std::vector<double>(), is3D, title, properties);
+    } catch (...) {
+        // Fallback to legacy renderer on any error
+        return createScatterChart(x_vec, y_vec, std::vector<double>(), std::vector<double>(), is3D, title, properties);
+    }
+    
+    if (!widget) {
+        return createScatterChart(x_vec, y_vec, std::vector<double>(), std::vector<double>(), is3D, title, properties);
+    }
+    
+    // Set Qt::WA_DeleteOnClose to ensure cleanup when widget is destroyed
+    widget->setAttribute(Qt::WA_DeleteOnClose, false); // Let parent manage lifetime
+    
+    // Create scatter chart node
+    auto chartNode = std::make_shared<ModernScatterChartNode>();
+    chartNode->setTitle(title);
+    
+    // Parse properties
+    QColor bgColor = parseColor(getProperty(properties, "background_color", "#1e1e1e"));
+    QColor plotColor = parseColor(getProperty(properties, "plot_color", "#4ec9b0"));
+    float pointSize = static_cast<float>(parseDouble(getProperty(properties, "point_size", "8")));
+    
+    chartNode->setBackgroundColor(bgColor);
+    chartNode->setPointColor(plotColor);
+    chartNode->setPointSize(pointSize);
+    
+    // Set data
+    chartNode->setData(x_vec, y_vec);
+    
+    // Set colors if provided
+    if (colors.size() > 0) {
+        auto color_vec = numpyToVector(colors);
+        std::vector<QColor> pointColors;
+        pointColors.reserve(color_vec.size());
+        
+        double minColor = *std::min_element(color_vec.begin(), color_vec.end());
+        double maxColor = *std::max_element(color_vec.begin(), color_vec.end());
+        double colorRange = maxColor - minColor;
+        
+        for (double val : color_vec) {
+            if (colorRange > 0) {
+                double normalized = (val - minColor) / colorRange;
+                int hue = static_cast<int>(normalized * 270); // 0 (blue) to 270 (red)
+                pointColors.push_back(QColor::fromHsv(hue, 255, 255));
+            } else {
+                pointColors.push_back(plotColor);
+            }
+        }
+        chartNode->setColors(pointColors);
+    }
+    
+    // Set root node
+    widget->setRootNode(chartNode);
+    
+    return widget;
+}
+
+bool VizEngine::shouldUseModernRenderer(const std::map<std::string, std::string>& properties) const {
+    using namespace ChartProperties;
+    
+    std::string useModern = getProperty(properties, "use_modern_renderer", "");
+    if (!useModern.empty()) {
+        return parseBool(useModern, false);
+    }
+    
+    // Default: use modern renderer if animation is enabled
+    std::string animationEnabled = getProperty(properties, "animation_enabled", "");
+    if (!animationEnabled.empty()) {
+        return parseBool(animationEnabled, false);
+    }
+    
+    return false; // Default to legacy renderer for backward compatibility
 }
 

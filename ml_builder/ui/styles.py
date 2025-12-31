@@ -37,6 +37,15 @@ class Colors:
     CONNECTION_NORMAL = _default_colors.connection_normal
     CONNECTION_HOVER = _default_colors.connection_hover
     CONNECTION_ACTIVE = _default_colors.connection_active
+    
+    # Status Colors
+    STATUS_SUCCESS = _default_colors.status_success
+    STATUS_ERROR = _default_colors.status_error
+    STATUS_WARNING = _default_colors.status_warning
+    STATUS_RUNNING = _default_colors.status_running
+    
+    # Additional Node Colors
+    NODE_BACKGROUND_SELECTED = _default_colors.node_background_selected
 
 # Note: The old stylesheet code below is kept for reference but is not used.
 # All styling now comes from themes.py

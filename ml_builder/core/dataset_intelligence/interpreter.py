@@ -161,21 +161,28 @@ class SignalInterpreter:
         self._process_distributions(aggregated["distribution_issues"], df)
         self._process_constant_features(aggregated["constant_features"], df)
         
-        # 5. Feature Relationships & Redundancy
+        # 5. Feature Type Issues (ML-specific)
+        self._process_categorical_features(df, target_column)
+        self._process_high_cardinality(aggregated["cardinality_issues"], df, target_column)
+        
+        # 6. Feature Relationships & Redundancy
         self._process_redundancy(aggregated["redundancy_signals"], df, target_column)
         
-        # 6. Target Variable Health
+        # 7. Scale Issues
+        self._process_scale_mismatches(df, target_column)
+        
+        # 8. Target Variable Health
         if target_column:
             self._process_target_health(aggregated, df, target_column)
         
-        # 7. Overfitting Risk
+        # 9. Overfitting Risk
         self._process_overfitting_risk(aggregated, df)
         
-        # 8. Data Leakage
+        # 10. Data Leakage
         if target_column:
             self._process_leakage(aggregated, df, target_column)
         
-        # 9. Compound Risks
+        # 11. Compound Risks
         self._process_compound_risks(compound_risks, df)
     
     def _process_missing_values(self, missing_patterns: Dict, df: pd.DataFrame) -> None:
@@ -246,11 +253,11 @@ class SignalInterpreter:
             title=f"{dup_count} Duplicate Samples Detected",
             description=f"{dup_pct:.2f}% of samples are duplicates or near-duplicates",
             impact="Duplicate samples can inflate model performance metrics and cause data leakage in train/test splits.",
-            recommendations=[
-                "Remove duplicate samples using df.drop_duplicates()",
-                "Investigate why duplicates exist (data collection issue?)",
-                "If duplicates are intentional, document the reason"
-            ],
+                recommendations=[
+                    "Remove duplicate rows before train/test splitting",
+                    "Investigate why duplicates exist in the dataset",
+                    "Ensure proper deduplication is applied during data collection",
+                ],
             metrics={"duplicate_count": dup_count, "duplicate_percentage": dup_pct},
             signal_sources=["label_quality"],
             confidence=0.95
@@ -273,9 +280,9 @@ class SignalInterpreter:
                 description=f"Schema violations detected: {', '.join(affected_cols[:5])}",
                 impact="Integrity violations indicate data corruption or collection errors that will cause model failures.",
                 recommendations=[
-                    "Review and correct invalid values",
-                    "Enforce data type consistency",
-                    "Add data validation rules at collection point"
+                    "Standardize categorical values (consistent case and spacing)",
+                    "Remove or correct invalid values (e.g., negative ages)",
+                    "Ensure data type consistency across the dataset",
                 ],
                 affected_features=affected_cols,
                 metrics={"violations": critical_violations},
@@ -388,10 +395,10 @@ class SignalInterpreter:
                 description=f"Features with |skewness| > 2: {', '.join(affected[:5])}",
                 impact="Skewed distributions violate normality assumptions and can hurt linear models.",
                 recommendations=[
-                    "Apply log transformation for right-skewed data",
-                    "Use Box-Cox transformation for optimal normalization",
-                    "Consider binning for highly skewed features",
-                    "Use tree-based models (less sensitive to skewness)"
+                    "Apply log transformation for right-skewed features (positive values only)",
+                    "Use Box-Cox or Yeo-Johnson transformations for optimal normalization",
+                    "Consider square root transformation for moderate skewness",
+                    "Note: Tree-based models are less sensitive to skewness",
                 ],
                 affected_features=affected,
                 metrics={"skewness": {d["feature"]: d["value"] for d in skewed_features}},
@@ -453,10 +460,146 @@ class SignalInterpreter:
                 recommendations=[
                     "Remove one feature from each highly correlated pair",
                     "Use dimensionality reduction (PCA) to handle redundancy",
-                    "Apply feature selection techniques",
-                    "Consider regularization (L1/L2) to handle multicollinearity"
+                    "Apply feature selection to identify and remove redundant features",
+                    "Consider regularization (L1/L2) which can handle multicollinearity better",
                 ],
                 metrics={"high_correlation_pairs": high_corr[:10]},
+                signal_sources=["profile"],
+                confidence=0.9
+            ))
+    
+    def _process_categorical_features(self, df: pd.DataFrame, target_column: Optional[str]) -> None:
+        """Detect high proportion of categorical features - critical ML issue."""
+        feature_cols = [col for col in df.columns if col != target_column]
+        if not feature_cols:
+            return
+        
+        categorical_cols = []
+        for col in feature_cols:
+            if df[col].dtype == 'object' or df[col].dtype.name == 'category':
+                categorical_cols.append(col)
+        
+        total_features = len(feature_cols)
+        categorical_count = len(categorical_cols)
+        
+        if total_features == 0:
+            return
+        
+        categorical_ratio = (categorical_count / total_features) * 100
+        
+        # Critical if >50% of features are categorical
+        if categorical_ratio > 50:
+            self.issues.append(DataQualityIssue(
+                category="Feature Types",
+                severity="critical",
+                title="High Proportion of Categorical Features",
+                description=f"{categorical_count} out of {total_features} features ({categorical_ratio:.1f}%) are categorical. Most ML algorithms require numerical features.",
+                impact="Most machine learning algorithms cannot directly process categorical features. They must be encoded to numerical values, which can significantly increase dimensionality and complexity.",
+                recommendations=[
+                    "Encode categorical features to numerical representations (one-hot, ordinal, or target encoding)",
+                    "Consider the trade-offs: one-hot encoding increases dimensionality, ordinal encoding may introduce false ordering",
+                    "For high-cardinality features, consider target encoding or feature hashing instead of one-hot",
+                ],
+                affected_features=categorical_cols,
+                metrics={
+                    "categorical_count": categorical_count,
+                    "total_features": total_features,
+                    "categorical_ratio": categorical_ratio,
+                },
+                signal_sources=["profile"],
+                confidence=1.0
+            ))
+        elif categorical_ratio > 30:
+            self.issues.append(DataQualityIssue(
+                category="Feature Types",
+                severity="moderate",
+                title="Moderate Proportion of Categorical Features",
+                description=f"{categorical_count} out of {total_features} features ({categorical_ratio:.1f}%) are categorical.",
+                impact="Categorical features need encoding before use in most ML algorithms, which requires preprocessing steps.",
+                recommendations=[
+                    "Apply appropriate encoding methods to convert categorical to numerical features",
+                    "Choose encoding strategy based on cardinality and relationship with target",
+                ],
+                affected_features=categorical_cols,
+                metrics={
+                    "categorical_count": categorical_count,
+                    "total_features": total_features,
+                    "categorical_ratio": categorical_ratio,
+                },
+                signal_sources=["profile"],
+                confidence=0.9
+            ))
+    
+    def _process_high_cardinality(self, cardinality_issues: List, df: pd.DataFrame, target_column: Optional[str]) -> None:
+        """Process high-cardinality categorical features."""
+        if not cardinality_issues:
+            return
+        
+        high_card_cols = [c["feature"] for c in cardinality_issues]
+        # Format description with feature names and counts
+        desc_parts = []
+        for c in cardinality_issues[:3]:
+            feat_name = c["feature"]
+            count = c["unique_count"]
+            desc_parts.append(f"{feat_name} ({count} unique)")
+        description = f"{len(high_card_cols)} features with very high cardinality: {', '.join(desc_parts)}"
+        
+        self.issues.append(DataQualityIssue(
+            category="Feature Types",
+            severity="moderate",
+            title="High-Cardinality Categorical Features",
+            description=description,
+            impact="High-cardinality categorical features create many features when one-hot encoded, leading to overfitting, increased memory usage, and poor model generalization.",
+            recommendations=[
+                "Group rare categories into an 'other' category to reduce cardinality",
+                "Use target encoding or frequency encoding instead of one-hot encoding",
+                "Consider feature hashing for extremely high cardinality features",
+                "Evaluate if high-cardinality features are actually useful (may be identifiers or noise)",
+            ],
+            affected_features=high_card_cols,
+            metrics={"cardinality": {c["feature"]: c["unique_count"] for c in cardinality_issues}},
+            signal_sources=["profile"],
+            confidence=0.9
+        ))
+    
+    def _process_scale_mismatches(self, df: pd.DataFrame, target_column: Optional[str]) -> None:
+        """Check for scale mismatches - affects distance-based and gradient-based algorithms."""
+        numeric_cols = df.select_dtypes(include=[np.number]).columns
+        if target_column and target_column in numeric_cols:
+            numeric_cols = numeric_cols.drop([target_column])
+        
+        if len(numeric_cols) < 2:
+            return
+        
+        # Check if features have vastly different scales
+        scales = {}
+        for col in numeric_cols:
+            values = df[col].dropna()
+            if len(values) > 0 and values.std() > 0:
+                scales[col] = values.std()
+        
+        if len(scales) < 2:
+            return
+        
+        scale_values = list(scales.values())
+        max_scale = max(scale_values)
+        min_scale = min(scale_values)
+        
+        # If max scale is >100x larger than min scale, flag as mismatch
+        if max_scale > 0 and min_scale > 0 and (max_scale / min_scale) > 100:
+            self.issues.append(DataQualityIssue(
+                category="Feature Distributions",
+                severity="moderate",
+                title="Significant Feature Scale Mismatches",
+                description=f"Features have vastly different scales (largest scale is {max_scale/min_scale:.0f}x larger than smallest)",
+                impact="Scale mismatches bias models toward larger-scale features, especially in distance-based (KNN, SVM) and gradient-based (neural networks, regression) algorithms.",
+                recommendations=[
+                    "Apply feature scaling to normalize all features to similar scales",
+                    "Use standardization (zero mean, unit variance) or normalization (0-1 range)",
+                    "Note: Tree-based models (Random Forest, XGBoost) are less sensitive to scale",
+                ],
+                affected_features=list(numeric_cols),
+                metrics={"scale_ratio": max_scale / min_scale},
                 signal_sources=["profile"],
                 confidence=0.9
             ))
@@ -489,12 +632,12 @@ class SignalInterpreter:
                     title="Severe Class Imbalance",
                     description=f"Smallest class: {min_class_pct:.2f}%, Largest class: {max_class_pct:.2f}%",
                     impact="Severe imbalance causes models to ignore minority classes and achieve misleadingly high accuracy.",
-                    recommendations=[
-                        "Use class weights (class_weight='balanced')",
-                        "Apply resampling (SMOTE, undersampling, or combination)",
-                        "Use appropriate metrics (F1, precision, recall, ROC-AUC) instead of accuracy",
-                        "Consider ensemble methods designed for imbalanced data"
-                    ],
+                recommendations=[
+                    "Use class weights to balance importance of classes",
+                    "Apply resampling techniques (oversampling minority, undersampling majority, or combination)",
+                    "Use appropriate evaluation metrics (F1, precision, recall, ROC-AUC) instead of accuracy",
+                    "Consider ensemble methods designed for imbalanced data",
+                ],
                     metrics={
                         "class_distribution": value_counts.to_dict(),
                         "imbalance_ratio": max_class_pct / min_class_pct if min_class_pct > 0 else float('inf')
@@ -519,10 +662,10 @@ class SignalInterpreter:
                     description=f"{n_features} features for {n_samples} samples (ratio: {feature_ratio:.2f})",
                     impact="More features than samples guarantees overfitting without strong regularization.",
                     recommendations=[
-                        "Apply aggressive feature selection",
-                        "Use strong regularization (L1/L2, dropout)",
-                        "Consider dimensionality reduction (PCA)",
-                        "Collect more data if possible"
+                        "Apply aggressive feature selection to reduce dimensionality",
+                        "Use strong regularization (L1/L2, dropout for neural networks)",
+                        "Consider dimensionality reduction (PCA) to compress features",
+                        "Collect more data if possible",
                     ],
                     metrics={"feature_ratio": feature_ratio, "n_features": n_features, "n_samples": n_samples},
                     signal_sources=["profile"],
@@ -540,10 +683,10 @@ class SignalInterpreter:
                     description=f"{len(high_card_cols)} features with very high cardinality: {', '.join(high_card_cols[:3])}",
                     impact="High-cardinality features can cause overfitting, especially with one-hot encoding.",
                     recommendations=[
-                        "Apply target encoding or frequency encoding instead of one-hot",
-                        "Group rare categories into 'other'",
-                        "Consider feature hashing for very high cardinality",
-                        "Use embedding layers (for neural networks)"
+                        "Group rare categories into an 'other' category to reduce cardinality",
+                        "Use target encoding or frequency encoding instead of one-hot encoding",
+                        "Consider feature hashing for extremely high cardinality features",
+                        "Evaluate if high-cardinality features are actually useful (may be identifiers or noise)",
                     ],
                     affected_features=high_card_cols,
                     metrics={"cardinality": {c["feature"]: c["unique_count"] for c in cardinality_issues}},
@@ -627,50 +770,68 @@ class SignalInterpreter:
         issues: List[DataQualityIssue]
     ) -> float:
         """
-        Calculate comprehensive quality score from signals and issues.
+        Calculate ML suitability score from signals and issues.
         
-        Weights:
-        - Label quality (Cleanlab): 30%
-        - Anomaly concentration (PyOD): 20%
-        - Missingness & distribution (ydata-profiling): 25%
-        - Integrity violations (Great Expectations): 15%
-        - Compound risks: 10%
+        ML-focused scoring weights issues based on their impact on machine learning:
+        - Critical ML blockers (categorical features, overfitting, leakage): 40%
+        - Data quality issues (missing values, duplicates): 25%
+        - Distribution & feature issues (skewness, outliers, scale): 20%
+        - Target quality (class imbalance): 10%
+        - Feature relationships (multicollinearity, constants): 5%
         """
-        label_signals = signals.get("label_quality", {})
-        anomaly_signals = signals.get("anomaly", {})
-        profile_signals = signals.get("profile", {})
-        integrity_signals = signals.get("integrity", {})
+        # Start with base score
+        base_score = 100.0
         
-        # Label quality score (30%)
-        label_score = label_signals.get("label_quality_score", 1.0) * 0.30
+        # ML impact weights for different issue types
+        ml_impact_weights = {
+            # Critical ML blockers
+            "High Proportion of Categorical Features": 25.0,
+            "High Feature-to-Sample Ratio": 20.0,
+            "Potential Target Leakage Detected": 20.0,
+            "High Missing Values": 15.0,
+            "Perfect/Near-Perfect Feature Correlation": 15.0,
+            
+            # Moderate ML issues
+            "Moderate Proportion of Categorical Features": 10.0,
+            "High-Cardinality Categorical Features": 8.0,
+            "Severe Class Imbalance": 12.0,
+            "High Outlier Percentage": 8.0,
+            "Highly Skewed Distributions": 7.0,
+            "High Multicollinearity Detected": 6.0,
+        }
         
-        # Anomaly concentration (20%)
-        concentrations = anomaly_signals.get("feature_anomaly_concentration", {})
-        if concentrations:
-            avg_concentration = sum(concentrations.values()) / len(concentrations)
-            anomaly_score = max(0.0, 1.0 - avg_concentration) * 0.20
-        else:
-            anomaly_score = 0.20
+        # Calculate penalties based on issues
+        critical_penalty = 0.0
+        moderate_penalty = 0.0
+        minor_penalty = 0.0
         
-        # Missingness & distribution (25%)
-        missing_patterns = profile_signals.get("missing_patterns", {})
-        if missing_patterns:
-            avg_missing = sum(info.get("percentage", 0) for info in missing_patterns.values()) / len(missing_patterns) / 100
-            profile_score = max(0.0, 1.0 - avg_missing) * 0.25
-        else:
-            profile_score = 0.25
+        for issue in issues:
+            # Base penalty from severity
+            if issue.severity == "critical":
+                base_penalty = 15.0
+            elif issue.severity == "moderate":
+                base_penalty = 7.0
+            else:
+                base_penalty = 3.0
+            
+            # Apply ML-specific weight
+            ml_weight = ml_impact_weights.get(issue.title, 1.0)
+            penalty = base_penalty * ml_weight / 10.0
+            
+            if issue.severity == "critical":
+                critical_penalty += penalty
+            elif issue.severity == "moderate":
+                moderate_penalty += penalty
+            else:
+                minor_penalty += penalty
         
-        # Integrity violations (15%)
-        integrity_score = integrity_signals.get("integrity_score", 1.0) * 0.15
+        # Apply penalties (moderate and minor are weighted less)
+        total_penalty = critical_penalty + (moderate_penalty * 0.6) + (minor_penalty * 0.3)
+        total_penalty = min(total_penalty, 95.0)  # Cap at 95
         
-        # Compound risks penalty (10%)
-        compound_count = sum(1 for issue in issues if issue.compound_risk)
-        compound_penalty = min(0.10, compound_count * 0.02)
-        compound_score = (0.10 - compound_penalty)
+        score = max(0.0, base_score - total_penalty)
         
-        total_score = (label_score + anomaly_score + profile_score + integrity_score + compound_score) * 100
-        
-        return max(0.0, min(100.0, total_score))
+        return max(0.0, min(100.0, score))
     
     def _categorize_issues(self) -> Dict[str, List[DataQualityIssue]]:
         """Group issues by category."""
@@ -689,9 +850,19 @@ class SignalInterpreter:
         minor_count = sum(1 for issue in self.issues if issue.severity == "minor")
         
         if total_issues == 0:
-            return "No data quality issues detected. Dataset appears clean."
+            return "No ML readiness issues detected. Dataset appears suitable for machine learning."
         
-        summary = f"Quality Score: {quality_score:.1f}/100\n"
+        # Determine suitability level
+        if quality_score >= 80:
+            suitability = "Good"
+        elif quality_score >= 60:
+            suitability = "Moderate"
+        elif quality_score >= 40:
+            suitability = "Poor"
+        else:
+            suitability = "Very Poor"
+        
+        summary = f"ML Suitability Score: {quality_score:.1f}/100 ({suitability})\n"
         summary += f"Total Issues: {total_issues} ({critical_count} critical, {moderate_count} moderate, {minor_count} minor)\n"
         summary += f"Issues across {len(issues_by_category)} categories."
         

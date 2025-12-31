@@ -98,9 +98,17 @@ You can modify and use this code independently.
         if "logistic_regression" in node_types:
             imports.add("from sklearn.linear_model import LogisticRegression")
         
-        if "linear_regression" in node_types or "polynomial_regression" in node_types:
-            imports.add("from sklearn.linear_model import LinearRegression")
-            if "polynomial_regression" in node_types:
+        if "linear_regression" in node_types:
+            imports.add("from sklearn.linear_model import LinearRegression, SGDRegressor, Ridge, Lasso, ElasticNet")
+            # Check if any linear regression node has degree > 1, indicating polynomial features needed
+            needs_poly = False
+            for node_id, node_instance in self.graph.nodes.items():
+                if node_instance.definition.type_name == "linear_regression":
+                    degree = int(node_instance.properties.get("degree", "1") or "1")
+                    if degree > 1:
+                        needs_poly = True
+                        break
+            if needs_poly:
                 imports.add("from sklearn.preprocessing import PolynomialFeatures")
         
         if "knn" in node_types:
@@ -119,7 +127,9 @@ You can modify and use this code independently.
             imports.add("from sklearn.preprocessing import StandardScaler")
         
         if "data_balancer" in node_types:
-            imports.add("from imblearn.over_sampling import SMOTE")
+            imports.add("from imblearn.over_sampling import SMOTE, RandomOverSampler, ADASYN, BorderlineSMOTE")
+            imports.add("from imblearn.under_sampling import RandomUnderSampler, EditedNearestNeighbours, TomekLinks")
+            imports.add("from imblearn.combine import SMOTETomek, SMOTEENN")
         
         if "metrics" in node_types:
             imports.add("from sklearn.metrics import accuracy_score, classification_report, confusion_matrix")
@@ -279,20 +289,43 @@ You can modify and use this code independently.
         
         elif node_type == "data_balancer":
             method = props.get("method", "none").lower()
-            if method == "smote":
-                train_var = inputs.get("train", "train_data")
-                random_state = props.get("random_state", "42")
-                return f'''# Data Balancer (SMOTE)
-{var_name}_smote = SMOTE(random_state={random_state})
-{var_name}_X_train, {var_name}_y_train = {var_name}_smote.fit_resample({train_var}["X"], {train_var}["y"])
-{var_name}_X_test = {inputs.get("test", "test_data")}["X"]
-{var_name}_y_test = {inputs.get("test", "test_data")}["y"]'''
-            else:
+            train_var = inputs.get("train", "train_data")
+            test_var = inputs.get("test", "test_data")
+            random_state = props.get("random_state", "42")
+            
+            if method in ("none", "", "off", "select"):
                 return f'''# Data Balancer: {method} (no balancing applied)
-{var_name}_X_train = {inputs.get("train", "train_data")}["X"]
-{var_name}_y_train = {inputs.get("train", "train_data")}["y"]
-{var_name}_X_test = {inputs.get("test", "test_data")}["X"]
-{var_name}_y_test = {inputs.get("test", "test_data")}["y"]'''
+{var_name}_X_train = {train_var}["X"]
+{var_name}_y_train = {train_var}["y"]
+{var_name}_X_test = {test_var}["X"]
+{var_name}_y_test = {test_var}["y"]'''
+            else:
+                # Map method names to class names
+                method_map = {
+                    "smote": "SMOTE",
+                    "random_oversampling": "RandomOverSampler",
+                    "random_undersampling": "RandomUnderSampler",
+                    "adasyn": "ADASYN",
+                    "borderline_smote": "BorderlineSMOTE",
+                    "tomek_links": "TomekLinks",
+                    "edited_nearest_neighbours": "EditedNearestNeighbours",
+                    "smote_tomek": "SMOTETomek",
+                    "smote_enn": "SMOTEENN",
+                }
+                
+                class_name = method_map.get(method, "SMOTE")
+                # TomekLinks and EditedNearestNeighbours don't use random_state
+                if method in ("tomek_links", "edited_nearest_neighbours"):
+                    resampler_init = f"{class_name}()"
+                else:
+                    resampler_init = f"{class_name}(random_state={random_state})"
+                
+                resampler_var = f"{var_name}_resampler"
+                return f'''# Data Balancer ({method.replace('_', ' ').title()})
+{resampler_var} = {resampler_init}
+{var_name}_X_train, {var_name}_y_train = {resampler_var}.fit_resample({train_var}["X"], {train_var}["y"])
+{var_name}_X_test = {test_var}["X"]
+{var_name}_y_test = {test_var}["y"]'''
         
         elif node_type == "random_forest":
             train_var = inputs.get("train", "train_data")
@@ -334,21 +367,72 @@ You can modify and use this code independently.
         
         elif node_type == "linear_regression":
             train_var = inputs.get("train", "train_data")
-            return f'''# Linear Regression
-{var_name}_model = LinearRegression()
-{var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
-        
-        elif node_type == "polynomial_regression":
-            train_var = inputs.get("train", "train_data")
             test_var = inputs.get("test", "test_data")
-            degree = props.get("degree", "2")
+            
+            # Get parameters
+            degree = int(props.get("degree", "1") or "1")
+            solver = props.get("solver", "normal").lower()
+            loss = props.get("loss", "squared_error").lower()
+            regularization = props.get("regularization", "none").lower()
+            alpha = float(props.get("alpha", "1.0") or "1.0")
+            l1_ratio = float(props.get("l1_ratio", "0.5") or "0.5")
+            fit_intercept = props.get("fit_intercept", "true").lower() == "true"
+            max_iter = int(props.get("max_iter", "1000") or "1000")
+            learning_rate = props.get("learning_rate", "constant").lower()
+            learning_rate_init = float(props.get("learning_rate_init", "0.01") or "0.01")
+            random_state = int(props.get("random_state", "42") or "42")
+            tol = float(props.get("tolerance", "0.001") or "0.001")
             include_bias = props.get("include_bias", "true").lower() == "true"
-            return f'''# Polynomial Regression
-{var_name}_poly = PolynomialFeatures(degree={degree}, include_bias={include_bias})
+            interaction_only = props.get("interaction_only", "false").lower() == "true"
+            
+            code_lines = []
+            
+            # Apply polynomial features if degree > 1
+            if degree > 1:
+                code_lines.append(f'''# Polynomial Features
+{var_name}_poly = PolynomialFeatures(degree={degree}, include_bias={include_bias}, interaction_only={interaction_only})
 {var_name}_X_train_poly = {var_name}_poly.fit_transform({train_var}["X"])
-{var_name}_X_test_poly = {var_name}_poly.transform({test_var}["X"])
-{var_name}_model = LinearRegression()
-{var_name}_model.fit({var_name}_X_train_poly, {train_var}["y"])'''
+{var_name}_X_test_poly = {var_name}_poly.transform({test_var}["X"])''')
+                X_train_var = f"{var_name}_X_train_poly"
+                X_test_var = f"{var_name}_X_test_poly"
+            else:
+                X_train_var = f'{train_var}["X"]'
+                X_test_var = f'{test_var}["X"]'
+            
+            # Build model
+            if solver == "sgd":
+                penalty_map = {"none": None, "l1": "l1", "l2": "l2", "elasticnet": "elasticnet"}
+                penalty = penalty_map.get(regularization, None)
+                penalty_str = f', penalty="{penalty}"' if penalty else ', penalty=None'
+                alpha_str = f', alpha={alpha}' if penalty else ''
+                l1_ratio_str = f', l1_ratio={l1_ratio}' if penalty == "elasticnet" else ''
+                code_lines.append(f'''# SGD Regression
+{var_name}_model = SGDRegressor(
+    loss="{loss}",
+    fit_intercept={fit_intercept},
+    max_iter={max_iter},
+    learning_rate="{learning_rate}",
+    eta0={learning_rate_init},
+    random_state={random_state},
+    tol={tol}{penalty_str}{alpha_str}{l1_ratio_str}
+)''')
+            else:
+                if regularization == "ridge" or regularization == "l2":
+                    code_lines.append(f'''# Ridge Regression
+{var_name}_model = Ridge(alpha={alpha}, fit_intercept={fit_intercept}, max_iter={max_iter}, tol={tol}, random_state={random_state})''')
+                elif regularization == "lasso" or regularization == "l1":
+                    code_lines.append(f'''# Lasso Regression
+{var_name}_model = Lasso(alpha={alpha}, fit_intercept={fit_intercept}, max_iter={max_iter}, tol={tol}, random_state={random_state})''')
+                elif regularization == "elasticnet":
+                    code_lines.append(f'''# ElasticNet Regression
+{var_name}_model = ElasticNet(alpha={alpha}, l1_ratio={l1_ratio}, fit_intercept={fit_intercept}, max_iter={max_iter}, tol={tol}, random_state={random_state})''')
+                else:
+                    code_lines.append(f'''# Linear Regression (Normal Equation)
+{var_name}_model = LinearRegression(fit_intercept={fit_intercept})''')
+            
+            code_lines.append(f'''{var_name}_model.fit({X_train_var}, {train_var}["y"])''')
+            
+            return "\n".join(code_lines)
         
         elif node_type == "knn":
             train_var = inputs.get("train", "train_data")

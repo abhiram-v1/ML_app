@@ -76,6 +76,31 @@ class SettingsPanel(QWidget):
         
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         theme_layout.addRow(theme_label, self.theme_combo)
+
+        # Font size adjustment
+        font_size_label = QLabel("Font Size:")
+        self.font_size_spinbox = QSpinBox()
+        self.font_size_spinbox.setRange(8, 24)
+        self.font_size_spinbox.setSingleStep(1)
+        self.font_size_spinbox.setSuffix(" px")
+        self.font_size_spinbox.setValue(self.config_manager.get_font_size())
+        self.font_size_spinbox.valueChanged.connect(self._on_font_size_changed)
+        self.font_size_spinbox.valueChanged.connect(self._on_font_size_changed)
+        theme_layout.addRow(font_size_label, self.font_size_spinbox)
+        
+        # Node Style selector
+        node_style_label = QLabel("Node Design:")
+        self.node_style_combo = QComboBox()
+        self.node_style_combo.addItem("Modern Flat", "modern")
+        self.node_style_combo.addItem("Classic Gradient", "classic")
+        
+        current_node_style = self.config_manager.get_node_style()
+        index = self.node_style_combo.findData(current_node_style)
+        if index >= 0:
+            self.node_style_combo.setCurrentIndex(index)
+            
+        self.node_style_combo.currentIndexChanged.connect(self._on_node_style_changed)
+        theme_layout.addRow(node_style_label, self.node_style_combo)
         
         theme_group.setLayout(theme_layout)
         settings_layout.addWidget(theme_group)
@@ -190,6 +215,18 @@ class SettingsPanel(QWidget):
         theme_name = self.theme_combo.itemData(index)
         if theme_name:
             self.config_manager.set_theme(theme_name)
+            self.settings_changed.emit()
+    
+    def _on_font_size_changed(self, value: int) -> None:
+        """Handle font size change."""
+        self.config_manager.set_font_size(value)
+        self.settings_changed.emit()
+
+    def _on_node_style_changed(self, index: int) -> None:
+        """Handle node style selection change."""
+        style = self.node_style_combo.itemData(index)
+        if style:
+            self.config_manager.set_node_style(style)
             self.settings_changed.emit()
     
     def _on_autosave_toggled(self, checked: bool) -> None:

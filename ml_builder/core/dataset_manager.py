@@ -4,7 +4,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
@@ -17,8 +17,9 @@ class DatasetRef:
     dataframe: pd.DataFrame
     target_column: Optional[str] = None
     problem_type: Optional[str] = None
-    problem_source: str = "auto"
+    problem_source: str = "manual"
     analysis_warning: Optional[str] = None
+    archived: bool = False
 
     @property
     def shape_text(self) -> str:
@@ -71,8 +72,9 @@ class DatasetManager:
                         dataframe=df,
                         target_column=dataset_info.get("target_column"),
                         problem_type=dataset_info.get("problem_type"),
-                        problem_source=dataset_info.get("problem_source", "auto"),
+                        problem_source=dataset_info.get("problem_source", "manual"),
                         analysis_warning=dataset_info.get("analysis_warning"),
+                        archived=dataset_info.get("archived", False),
                     )
                     self._datasets[ref.dataset_id] = ref
                 except Exception:  # noqa: BLE001
@@ -100,6 +102,7 @@ class DatasetManager:
                 "problem_type": ref.problem_type,
                 "problem_source": ref.problem_source,
                 "analysis_warning": ref.analysis_warning,
+                "archived": getattr(ref, "archived", False),
             })
         
         try:
@@ -120,22 +123,46 @@ class DatasetManager:
         else:
             raise ValueError(f"Unsupported dataset type: {suffix}")
 
-        default_target = df.columns[-1] if len(df.columns) else None
+        # No auto-detection of target or problem type
+        target_column = None
+        problem_type = None
+        analysis_warning = None
+        
         ref = DatasetRef(
             dataset_id=dataset_id,
             name=file_path.stem,
             source_path=file_path,
             dataframe=df,
-            target_column=default_target,
-            problem_type=None,
-            analysis_warning=None,
+            target_column=target_column,
+            problem_type=problem_type,
+            problem_source="manual",
+            analysis_warning=analysis_warning,
         )
         self._datasets[dataset_id] = ref
         self._save_datasets_metadata()
         return ref
 
-    def list_datasets(self) -> List[DatasetRef]:
-        return list(self._datasets.values())
+    def list_datasets(self, include_archived: bool = False) -> List[DatasetRef]:
+        """List active datasets."""
+        if include_archived:
+            return list(self._datasets.values())
+        return [d for d in self._datasets.values() if not getattr(d, 'archived', False)]
+
+    def list_archived_datasets(self) -> List[DatasetRef]:
+        """List archived datasets."""
+        return [d for d in self._datasets.values() if getattr(d, 'archived', False)]
+    
+    def archive_dataset(self, dataset_id: str) -> None:
+        """Archive a dataset."""
+        if dataset_id in self._datasets:
+            self._datasets[dataset_id].archived = True
+            self._save_datasets_metadata()
+
+    def restore_dataset(self, dataset_id: str) -> None:
+        """Restore an archived dataset."""
+        if dataset_id in self._datasets:
+            self._datasets[dataset_id].archived = False
+            self._save_datasets_metadata()
 
     def get_dataset(self, dataset_id: str) -> Optional[DatasetRef]:
         return self._datasets.get(dataset_id)
@@ -164,25 +191,31 @@ class DatasetManager:
         self._save_datasets_metadata()
 
     def analyze_problem_type(self, dataset_id: str) -> tuple[Optional[str], Optional[str]]:
+        """
+        Analyze and detect the problem type (classification vs regression) for a dataset.
+        This is now purely manual/helper and not called automatically.
+        """
         ref = self._datasets.get(dataset_id)
         if ref is None or not ref.target_column:
             warning = "Please select a target column."
-            if ref:
-                ref.analysis_warning = warning
             return None, warning
+        
+        if ref.target_column not in ref.dataframe.columns:
+            warning = f"Target column '{ref.target_column}' not found in dataset."
+            return None, warning
+        
         series = ref.dataframe[ref.target_column]
         unique_values = series.dropna().nunique()
+        
         if unique_values <= 1:
             warning = "Target column contains a single unique value."
-            ref.problem_type = None
-            ref.problem_source = "auto"
-            ref.analysis_warning = warning
             return None, warning
 
+        # Simple heuristics only
         warning: Optional[str] = None
         inferred: Optional[str]
         if pd.api.types.is_numeric_dtype(series):
-            unique_ratio = unique_values / max(len(series), 1)
+            unique_ratio = unique_values / max(len(series.dropna()), 1)
             if unique_values <= 12 or unique_ratio < 0.08:
                 inferred = "classification"
                 if 0.05 <= unique_ratio < 0.08:
@@ -195,10 +228,45 @@ class DatasetManager:
             inferred = "classification"
 
         ref.problem_type = inferred
-        ref.problem_source = "auto"
+        ref.problem_source = "auto"  # Still marked as auto since it was inferred
         ref.analysis_warning = warning
         self._save_datasets_metadata()
         return inferred, warning
+    
+    def get_target_candidates(self, dataset_id: str, top_n: int = 5) -> List[Dict[str, Any]]:
+        """
+        Get a list of potential target candidates for a dataset.
+        Now returns simple candidates based on column names/types.
+        """
+        ref = self._datasets.get(dataset_id)
+        if not ref:
+            return []
+        
+        # Simple heuristic: columns with 'target', 'label', 'class', 'y' in name
+        candidates = []
+        df = ref.dataframe
+        
+        for col in df.columns:
+            score = 0.0
+            col_lower = str(col).lower()
+            if col_lower in ('target', 'label', 'class', 'y', 'outcome'):
+                score = 0.9
+            elif any(x in col_lower for x in ('target', 'label', 'class', 'outcome')):
+                score = 0.7
+            
+            # Last column is often target
+            if col == df.columns[-1]:
+                score = max(score, 0.5)
+                
+            if score > 0:
+                candidates.append({
+                    "column_name": col,
+                    "confidence": score,
+                    "problem_type": "unknown",
+                    "reasons": ["Name match" if score > 0.6 else "Position"],
+                })
+                
+        return sorted(candidates, key=lambda x: x["confidence"], reverse=True)[:top_n]
 
     def save_dataframe(self, dataframe: pd.DataFrame, name: str, target_column: Optional[str] = None) -> DatasetRef:
         """Save a dataframe directly to the dataset manager (creates a temporary CSV file)."""
@@ -225,13 +293,12 @@ class DatasetManager:
             raise ValueError(f"Cannot save dataset: {e}")
         
         # Create DatasetRef
-        default_target = target_column or (dataframe.columns[-1] if len(dataframe.columns) else None)
         ref = DatasetRef(
             dataset_id=dataset_id,
             name=name,
             source_path=file_path,
             dataframe=dataframe.copy(),
-            target_column=default_target,
+            target_column=target_column,
             problem_type=None,
             analysis_warning=None,
         )
@@ -239,4 +306,5 @@ class DatasetManager:
         self._datasets[dataset_id] = ref
         self._save_datasets_metadata()
         return ref
+
 

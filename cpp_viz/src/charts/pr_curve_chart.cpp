@@ -11,6 +11,9 @@
 #include <QFont>
 #include <Qt>
 #include <QtCharts>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 QWidget* createPRCurveChart(
     const std::vector<double>& precision,
@@ -124,7 +127,10 @@ QWidget* createPRCurveChart(
     prSeries->setPen(QPen(lineColor, lineWidth));
     
     for (size_t i = 0; i < precision.size(); ++i) {
-        prSeries->append(recall[i], precision[i]);
+        // Skip NaN and Inf values to prevent Qt Charts warnings
+        if (std::isfinite(recall[i]) && std::isfinite(precision[i])) {
+            prSeries->append(recall[i], precision[i]);
+        }
     }
     
     chart->addSeries(prSeries);

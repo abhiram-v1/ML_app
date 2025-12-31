@@ -69,15 +69,14 @@ class ThemeColors:
 class Theme:
     """A complete theme definition."""
     
-    def __init__(self, name: str, display_name: str, colors: ThemeColors, stylesheet: str):
+    def __init__(self, name: str, display_name: str, colors: ThemeColors):
         self.name = name
         self.display_name = display_name
         self.colors = colors
-        self.stylesheet = stylesheet
     
-    def get_stylesheet(self) -> str:
+    def get_stylesheet(self, font_size: int = 12) -> str:
         """Get the complete stylesheet for this theme."""
-        return self.stylesheet
+        return _generate_stylesheet(self.colors, font_size)
 
 
 # Dark Theme (Enhanced)
@@ -204,10 +203,14 @@ HIGH_CONTRAST_THEME_COLORS = ThemeColors(
 )
 
 
-def _generate_stylesheet(colors: ThemeColors) -> str:
-    """Generate a complete stylesheet from theme colors."""
+def _generate_stylesheet(colors: ThemeColors, font_size: int) -> str:
+    """Generate a complete stylesheet from theme colors and font size."""
+    # Scale other fonts relative to base size
+    title_size = font_size + 1
+    small_size = max(10, font_size - 1)
+    
     return f"""
-/* Modern Professional Theme */
+/* Modern Professional Theme - Flattened & Clean */
 QMainWindow {{
     background-color: {colors.background_primary};
     color: {colors.text_primary};
@@ -217,15 +220,15 @@ QMainWindow {{
 QMenuBar {{
     background-color: {colors.background_secondary};
     color: {colors.text_primary};
-    border-bottom: 2px solid {colors.border_light};
+    border-bottom: 1px solid {colors.border_light};
     padding: 6px;
-    font-size: 13px;
+    font-size: {font_size}px;
     font-weight: 500;
 }}
 
 QMenuBar::item {{
     background-color: transparent;
-    padding: 8px 14px;
+    padding: 6px 12px;
     border-radius: 4px;
     margin: 0 2px;
 }}
@@ -238,14 +241,14 @@ QMenuBar::item:selected {{
 QMenu {{
     background-color: {colors.background_secondary};
     color: {colors.text_primary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
-    padding: 6px;
-    font-size: 13px;
+    border: 1px solid {colors.border_light};
+    border-radius: 4px;
+    padding: 4px;
+    font-size: {font_size}px;
 }}
 
 QMenu::item {{
-    padding: 8px 28px 8px 28px;
+    padding: 6px 24px 6px 24px;
     border-radius: 4px;
     margin: 2px;
 }}
@@ -267,16 +270,16 @@ QDockWidget {{
     color: {colors.text_primary};
     titlebar-close-icon: none;
     titlebar-normal-icon: none;
-    font-size: 13px;
+    font-size: {font_size}px;
     border: none;
 }}
 
 QDockWidget::title {{
     background-color: {colors.background_tertiary};
-    padding: 10px 12px;
-    border-bottom: 2px solid {colors.border_light};
+    padding: 8px 12px;
+    border-bottom: 1px solid {colors.border_light};
     font-weight: 600;
-    font-size: 13px;
+    font-size: {font_size}px;
     color: {colors.text_primary};
     border-top-left-radius: 4px;
     border-top-right-radius: 4px;
@@ -285,34 +288,30 @@ QDockWidget::title {{
 QDockWidget::close-button, QDockWidget::float-button {{
     background-color: transparent;
     border: 1px solid transparent;
-    padding: 4px 8px;
+    padding: 2px;
     border-radius: 4px;
-    margin: 2px;
 }}
 
 QDockWidget::close-button:hover, QDockWidget::float-button:hover {{
     background-color: {colors.background_hover};
-    border-color: {colors.border_medium};
 }}
 
 /* Tab Widget */
 QTabWidget::pane {{
-    border: 2px solid {colors.border_light};
+    border: 1px solid {colors.border_light};
     background-color: {colors.background_primary};
-    border-radius: 6px;
     top: -1px;
 }}
 
 QTabBar::tab {{
     background-color: {colors.background_tertiary};
     color: {colors.text_secondary};
-    padding: 10px 24px;
-    margin-right: 3px;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
+    padding: 8px 20px;
+    margin-right: 2px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
     border: 1px solid transparent;
-    border-bottom: none;
-    font-size: 13px;
+    font-size: {font_size}px;
     font-weight: 500;
     min-width: 80px;
 }}
@@ -320,14 +319,12 @@ QTabBar::tab {{
 QTabBar::tab:hover {{
     background-color: {colors.background_hover};
     color: {colors.text_primary};
-    border-color: {colors.border_light};
 }}
 
 QTabBar::tab:selected {{
     background-color: {colors.background_primary};
     color: {colors.accent_primary};
-    border-color: {colors.border_light};
-    border-bottom: 2px solid {colors.accent_primary};
+    border-top: 2px solid {colors.accent_primary};
     font-weight: 600;
 }}
 
@@ -336,11 +333,11 @@ QPushButton {{
     background-color: {colors.button_background};
     color: {colors.text_inverse};
     border: none;
-    padding: 10px 20px;
-    border-radius: 6px;
-    font-size: 13px;
+    padding: 6px 16px;
+    border-radius: 4px;
+    font-size: {font_size}px;
     font-weight: 500;
-    min-height: 32px;
+    min-height: 24px;
 }}
 
 QPushButton:hover {{
@@ -349,8 +346,6 @@ QPushButton:hover {{
 
 QPushButton:pressed {{
     background-color: {colors.button_pressed};
-    padding-top: 11px;
-    padding-bottom: 9px;
 }}
 
 QPushButton:disabled {{
@@ -358,57 +353,58 @@ QPushButton:disabled {{
     color: {colors.text_disabled};
 }}
 
+QPushButton:focus {{
+    outline: none;
+    border: none;
+}}
+
 /* Input Fields */
 QLineEdit, QSpinBox, QDoubleSpinBox {{
     background-color: {colors.input_background};
     color: {colors.text_primary};
-    border: 2px solid {colors.input_border};
-    padding: 8px 12px;
-    border-radius: 6px;
-    font-size: 13px;
+    border: 1px solid {colors.input_border};
+    padding: 6px 10px;
+    border-radius: 4px;
+    font-size: {font_size}px;
     selection-background-color: {colors.accent_active};
     selection-color: {colors.text_inverse};
-    min-height: 28px;
+    min-height: 24px;
 }}
 
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
-    border: 2px solid {colors.input_focus};
-    background-color: {colors.input_background};
+    border: 1px solid {colors.input_focus};
     outline: none;
 }}
 
 QComboBox {{
     background-color: {colors.input_background};
     color: {colors.text_primary};
-    border: 2px solid {colors.input_border};
-    padding: 8px 12px;
-    border-radius: 6px;
-    font-size: 13px;
-    min-height: 32px;
+    border: 1px solid {colors.input_border};
+    padding: 6px 10px;
+    border-radius: 4px;
+    font-size: {font_size}px;
+    min-height: 24px;
 }}
 
 QComboBox:hover {{
-    border: 2px solid {colors.border_medium};
-    background-color: {colors.input_background};
+    border: 1px solid {colors.border_medium};
 }}
 
 QComboBox:focus {{
-    border: 2px solid {colors.input_focus};
+    border: 1px solid {colors.input_focus};
 }}
 
 QComboBox::drop-down {{
     border: none;
-    width: 28px;
+    width: 24px;
     border-left: 1px solid {colors.border_light};
-    border-top-right-radius: 6px;
-    border-bottom-right-radius: 6px;
 }}
 
 QComboBox::down-arrow {{
     image: none;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid {colors.text_primary};
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid {colors.text_primary};
     width: 0;
     height: 0;
     margin-right: 8px;
@@ -417,47 +413,44 @@ QComboBox::down-arrow {{
 QComboBox QAbstractItemView {{
     background-color: {colors.background_secondary};
     color: {colors.text_primary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
+    border: 1px solid {colors.border_light};
     selection-background-color: {colors.accent_active};
     selection-color: {colors.text_inverse};
-    padding: 4px;
+    padding: 2px;
 }}
 
 /* Text Edit */
 QTextEdit {{
     background-color: {colors.input_background};
     color: {colors.text_primary};
-    border: 2px solid {colors.input_border};
-    border-radius: 6px;
-    padding: 8px;
-    font-size: 13px;
+    border: 1px solid {colors.input_border};
+    border-radius: 4px;
+    padding: 6px;
+    font-size: {font_size}px;
     selection-background-color: {colors.accent_active};
     selection-color: {colors.text_inverse};
 }}
 
 QTextEdit:focus {{
-    border: 2px solid {colors.input_focus};
-    background-color: {colors.input_background};
-    outline: none;
+    border: 1px solid {colors.input_focus};
 }}
 
 /* List Widget */
 QListWidget {{
     background-color: {colors.background_primary};
     color: {colors.text_primary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
-    font-size: 13px;
-    outline: none;
-    padding: 4px;
+    border: 1px solid {colors.border_light};
+    border-radius: 4px;
+    font-size: {font_size}px;
+    padding: 2px;
 }}
 
 QListWidget::item {{
-    padding: 10px;
-    border-radius: 4px;
+    padding: 6px 8px;
+    border-radius: 2px;
     border: none;
-    margin: 2px;
+    margin: 1px;
+    outline: none;
 }}
 
 QListWidget::item:hover {{
@@ -467,25 +460,31 @@ QListWidget::item:hover {{
 QListWidget::item:selected {{
     background-color: {colors.accent_active};
     color: {colors.text_inverse};
-    font-weight: 500;
+    outline: none;
+}}
+
+QListWidget::item:focus {{
+    outline: none;
+    border: none;
+}}
+
+QListWidget:focus {{
+    outline: none;
 }}
 
 /* Tree Widget */
 QTreeWidget {{
     background-color: {colors.background_primary};
     color: {colors.text_primary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
-    font-size: 13px;
-    outline: none;
-    alternate-background-color: {colors.background_secondary};
-    padding: 4px;
+    border: 1px solid {colors.border_light};
+    border-radius: 4px;
+    font-size: {font_size}px;
+    padding: 2px;
 }}
 
 QTreeWidget::item {{
-    padding: 6px;
-    border-radius: 4px;
-    margin: 1px;
+    padding: 4px;
+    border-radius: 2px;
 }}
 
 QTreeWidget::item:hover {{
@@ -495,134 +494,76 @@ QTreeWidget::item:hover {{
 QTreeWidget::item:selected {{
     background-color: {colors.accent_active};
     color: {colors.text_inverse};
-    font-weight: 500;
-}}
-
-QTreeWidget::branch:has-siblings:!adjoins-item {{
-    border-image: none;
-    border: none;
-}}
-
-QTreeWidget::branch:has-siblings:adjoins-item {{
-    border-image: none;
-    border: none;
-}}
-
-QTreeWidget::branch:!has-children:!has-siblings:adjoins-item {{
-    border-image: none;
-    border: none;
 }}
 
 QHeaderView::section {{
     background-color: {colors.background_tertiary};
     color: {colors.text_primary};
-    padding: 8px;
+    padding: 6px;
     border: none;
     border-right: 1px solid {colors.border_light};
-    border-bottom: 2px solid {colors.border_light};
+    border-bottom: 1px solid {colors.border_light};
     font-weight: 600;
-    font-size: 12px;
-}}
-
-QHeaderView::section:hover {{
-    background-color: {colors.background_hover};
+    font-size: {small_size}px;
 }}
 
 /* Table Widget */
-QTableWidget {{
+QTableWidget, QTableView {{
     background-color: {colors.background_primary};
     color: {colors.text_primary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
-    font-size: 13px;
+    border: 1px solid {colors.border_light};
+    border-radius: 4px;
+    font-size: {font_size}px;
     gridline-color: {colors.border_light};
-    alternate-background-color: {colors.background_secondary};
-    padding: 2px;
-}}
-
-QTableWidget::item {{
-    padding: 6px;
-    border: none;
-}}
-
-QTableWidget::item:selected {{
-    background-color: {colors.accent_active};
-    color: {colors.text_inverse};
-}}
-
-QTableView {{
-    background-color: {colors.background_primary};
-    color: {colors.text_primary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
-    font-size: 13px;
-    gridline-color: {colors.border_light};
-    alternate-background-color: {colors.background_secondary};
     selection-background-color: {colors.accent_active};
     selection-color: {colors.text_inverse};
 }}
 
-/* Scrollbars - Slim and subtle like modern browsers */
+/* Scrollbars */
 QScrollBar:vertical {{
     background-color: transparent;
-    width: 8px;
-    border: none;
+    width: 10px;
     margin: 0;
 }}
 
 QScrollBar::handle:vertical {{
-    background-color: rgba(128, 128, 128, 0.4);
-    min-height: 30px;
-    border-radius: 4px;
-    margin: 2px 1px;
+    background-color: rgba(128, 128, 128, 0.3);
+    min-height: 20px;
+    border-radius: 5px;
+    margin: 2px;
 }}
 
 QScrollBar::handle:vertical:hover {{
-    background-color: rgba(128, 128, 128, 0.7);
-}}
-
-QScrollBar::handle:vertical:pressed {{
-    background-color: rgba(128, 128, 128, 0.9);
-}}
-
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-    height: 0px;
-    background: transparent;
-}}
-
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
-    background: transparent;
+    background-color: rgba(128, 128, 128, 0.5);
 }}
 
 QScrollBar:horizontal {{
     background-color: transparent;
-    height: 8px;
-    border: none;
+    height: 10px;
     margin: 0;
 }}
 
 QScrollBar::handle:horizontal {{
-    background-color: rgba(128, 128, 128, 0.4);
-    min-width: 30px;
-    border-radius: 4px;
-    margin: 1px 2px;
+    background-color: rgba(128, 128, 128, 0.3);
+    min-width: 20px;
+    border-radius: 5px;
+    margin: 2px;
 }}
 
 QScrollBar::handle:horizontal:hover {{
-    background-color: rgba(128, 128, 128, 0.7);
+    background-color: rgba(128, 128, 128, 0.5);
 }}
 
-QScrollBar::handle:horizontal:pressed {{
-    background-color: rgba(128, 128, 128, 0.9);
-}}
-
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
     width: 0px;
-    background: transparent;
+    height: 0px;
+    background: none;
 }}
 
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical,
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
-    background: transparent;
+    background: none;
 }}
 
 /* Splitter */
@@ -631,119 +572,143 @@ QSplitter::handle {{
 }}
 
 QSplitter::handle:horizontal {{
-    width: 4px;
+    width: 1px;
 }}
 
 QSplitter::handle:vertical {{
-    height: 4px;
+    height: 1px;
 }}
 
-QSplitter::handle:hover {{
-    background-color: {colors.accent_primary};
-}}
-
-/* Group Box */
+/* Group Box - Clean & Minimal */
 QGroupBox {{
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
-    margin-top: 14px;
-    padding-top: 14px;
-    font-size: 13px;
+    border: 1px solid {colors.border_light};
+    border-radius: 4px;
+    margin-top: 8px; /* Reduced margin */
+    padding-top: 10px;
+    font-size: {font_size}px;
     font-weight: 600;
-    color: {colors.text_primary};
 }}
 
 QGroupBox::title {{
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    padding: 0 10px;
-    background-color: {colors.background_primary};
+    left: 8px;
+    padding: 0 4px; /* Minimal padding */
+    background-color: {colors.background_primary}; /* Mask border behind title */
     color: {colors.accent_primary};
-    font-weight: 600;
 }}
 
-/* Labels */
-QLabel {{
-    color: {colors.text_primary};
-    font-size: 13px;
-}}
-
-/* Frame */
+/* Frame - No bevels */
 QFrame {{
-    background-color: {colors.background_secondary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
+    border: 1px solid {colors.border_light};
+    border-radius: 4px;
 }}
 
-/* Widgets */
-QWidget {{
-    background-color: {colors.background_primary};
-    color: {colors.text_primary};
+/* Remove border from specific frames if needed, but default to 1px solid */
+QFrame[frameShape="0"] {{ /* NoFrame */
+    border: none;
 }}
 
 /* Tooltip */
 QToolTip {{
     background-color: {colors.background_tertiary};
     color: {colors.text_primary};
-    border: 2px solid {colors.border_light};
-    padding: 8px;
-    border-radius: 6px;
-    font-size: 12px;
+    border: 1px solid {colors.border_light};
+    padding: 4px;
+    border-radius: 4px;
+    font-size: {small_size}px;
+}}
+
+/* Labels */
+QLabel {{
+    color: {colors.text_primary};
+    font-size: {font_size}px;
+}}
+
+QLabel#subtextLabel {{
+    color: {colors.text_secondary};
+    font-size: {small_size}px;
+}}
+
+QLabel#headerLabel {{
+    font-size: {title_size}px;
+    font-weight: bold;
+    color: {colors.text_primary};
+}}
+
+QLabel#scoreLabel {{
+    font-size: {font_size + 10}px;
+    font-weight: bold;
+    /* Color set dynamically */
+}}
+
+QLabel#sectionHeader {{
+    font-size: {title_size + 2}px;
+    font-weight: bold;
+    color: {colors.text_primary};
+    margin-top: 12px;
+    margin-bottom: 8px;
+}}
+
+QLabel#successLabel {{
+    color: {colors.status_success};
+    font-size: {font_size}px;
+}}
+
+QLabel#issueDescription {{
+    color: {colors.text_secondary};
+    font-size: {font_size}px;
+    line-height: 1.4;
+}}
+
+QLabel#issueImpact {{
+    color: {colors.text_disabled};
+    font-size: {small_size}px;
+    font-style: italic;
 }}
 
 /* Checkbox */
 QCheckBox {{
     color: {colors.text_primary};
-    font-size: 13px;
-    spacing: 8px;
+    font-size: {font_size}px;
+    spacing: 6px;
 }}
 
 QCheckBox::indicator {{
-    width: 20px;
-    height: 20px;
-    border: 2px solid {colors.border_medium};
-    border-radius: 4px;
+    width: 16px;
+    height: 16px;
+    border: 1px solid {colors.border_medium};
+    border-radius: 3px;
     background-color: {colors.input_background};
-}}
-
-QCheckBox::indicator:hover {{
-    border-color: {colors.border_focus};
 }}
 
 QCheckBox::indicator:checked {{
     background-color: {colors.accent_primary};
     border-color: {colors.accent_primary};
-    image: none;
-}}
-
-QCheckBox::indicator:checked::after {{
-    content: "✓";
-    color: {colors.text_inverse};
-    font-weight: bold;
 }}
 
 /* Progress Bar */
 QProgressBar {{
     background-color: {colors.background_tertiary};
-    border: 2px solid {colors.border_light};
-    border-radius: 6px;
+    border: 1px solid {colors.border_light};
+    border-radius: 4px;
     text-align: center;
     color: {colors.text_primary};
-    font-size: 12px;
-    height: 24px;
+    font-size: {small_size}px;
+    height: 20px;
 }}
 
 QProgressBar::chunk {{
     background-color: {colors.accent_primary};
-    border-radius: 4px;
+    border-radius: 3px;
 }}
 """
 
 
 # Create theme instances
-DARK_THEME = Theme("dark", "Dark", DARK_THEME_COLORS, _generate_stylesheet(DARK_THEME_COLORS))
-LIGHT_THEME = Theme("light", "Light", LIGHT_THEME_COLORS, _generate_stylesheet(LIGHT_THEME_COLORS))
-HIGH_CONTRAST_THEME = Theme("high_contrast", "High Contrast", HIGH_CONTRAST_THEME_COLORS, _generate_stylesheet(HIGH_CONTRAST_THEME_COLORS))
+DARK_THEME = Theme("dark", "Dark", DARK_THEME_COLORS)
+LIGHT_THEME = Theme("light", "Light", LIGHT_THEME_COLORS)
+HIGH_CONTRAST_THEME = Theme("high_contrast", "High Contrast", HIGH_CONTRAST_THEME_COLORS)
 
 # Theme registry
 THEMES: Dict[str, Theme] = {
@@ -751,6 +716,21 @@ THEMES: Dict[str, Theme] = {
     "light": LIGHT_THEME,
     "high_contrast": HIGH_CONTRAST_THEME,
 }
+
+
+def get_theme(name: str) -> Optional[Theme]:
+    """Get a theme by name."""
+    return THEMES.get(name)
+
+
+def get_default_theme() -> Theme:
+    """Get the default theme."""
+    return DARK_THEME
+
+
+def list_themes() -> list[str]:
+    """List all available theme names."""
+    return list(THEMES.keys())
 
 
 def get_theme(name: str) -> Optional[Theme]:

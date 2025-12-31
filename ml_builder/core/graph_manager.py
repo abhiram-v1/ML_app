@@ -304,6 +304,19 @@ class GraphManager:
             if not isinstance(props, dict):
                 props = {}
             
+            # Enable modern renderer by default for scatter plots (can be overridden)
+            # Default to False (Legacy) because Modern renderer is experimental and lacks 3D support
+            if "use_modern_renderer" not in props:
+                 # Check if 3D - Modern renderer does not support 3D yet
+                 is_3d = data.get("is_3d", False)
+                 
+                 # Only enable modern renderer if explicitly requested via animation
+                 # and not 3D. Otherwise default to legacy for stability.
+                 if "animation_enabled" in props and not is_3d:
+                     props["use_modern_renderer"] = True
+                 else:
+                     props["use_modern_renderer"] = False
+            
             if widget_type == "scatter_plot":
                 cpp_widget = engine.create_scatter_plot(
                     data["x"], data["y"],

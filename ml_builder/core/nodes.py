@@ -83,6 +83,19 @@ class NodeInstance:
     def get_effective_outputs(self) -> List[PortSpec]:
         """Get all output ports (static + dynamic)."""
         return self.get_dynamic_outputs()
+    
+    def get_display_name(self) -> str:
+        """Get the effective display name, which may be dynamic based on properties."""
+        # For linear regression, check degree to determine if it should be called polynomial
+        if self.definition.type_name == "linear_regression":
+            try:
+                degree = int(self.properties.get("degree", "1") or "1")
+                if degree > 1:
+                    return "Polynomial Regression"
+            except (ValueError, TypeError):
+                pass
+            return "Linear Regression"
+        return self.definition.display_name
 
 
 @dataclass
@@ -149,6 +162,31 @@ def build_default_registry() -> NodeRegistry:
             outputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
             ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="data_profiler",
+            display_name="Data Profiler",
+            category="Data",
+            inputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[
+                PortSpec("findings", "profiler_findings", PortDirection.OUTPUT),
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="console",
+            display_name="Console",
+            category="Debugging",
+            inputs=[
+                PortSpec("text", "any", PortDirection.INPUT),
+            ],
+            outputs=[],
         )
     )
     registry.register(
@@ -311,20 +349,6 @@ def build_default_registry() -> NodeRegistry:
         NodeDefinition(
             type_name="random_forest",
             display_name="Random Forest",
-            category="Models",
-            inputs=[
-                PortSpec("train", "dataframe", PortDirection.INPUT),
-                PortSpec("test", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("model", "model", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
-            type_name="polynomial_regression",
-            display_name="Polynomial Regression",
             category="Models",
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
@@ -1010,37 +1034,10 @@ def build_default_registry() -> NodeRegistry:
     
     # Phase 1: Professional ML Nodes
     
-    # Feature Encoder
-    registry.register(
-        NodeDefinition(
-            type_name="feature_encoder",
-            display_name="Feature Encoder",
-            category="Processing",
-            inputs=[
-                PortSpec("dataframe", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
-            ],
-        )
-    )
+    # Phase 1: Professional ML Nodes
     
-    # Feature Selector
-    registry.register(
-        NodeDefinition(
-            type_name="feature_selector",
-            display_name="Feature Selector",
-            category="Processing",
-            inputs=[
-                PortSpec("train", "dataframe", PortDirection.INPUT),
-                PortSpec("test", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("train", "dataframe", PortDirection.OUTPUT),
-                PortSpec("test", "dataframe", PortDirection.OUTPUT),
-            ],
-        )
-    )
+    # Feature Encoder and specific Feature Selector removed as they were redundant
+    # with Categorical Encoding and Feature Selection nodes.
     
     # Hyperparameter Tuner
     registry.register(

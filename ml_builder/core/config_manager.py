@@ -77,3 +77,21 @@ class ConfigManager:
         """Set the current theme name."""
         self._config["theme"] = theme_name
         self._save_config()
+
+    def get_font_size(self) -> int:
+        """Get the global font size."""
+        return self._config.get("font_size", 12)  # Default 12px
+
+    def set_font_size(self, size: int) -> None:
+        """Set the global font size."""
+        self._config["font_size"] = max(8, min(24, size))  # Clamp between 8px and 24px
+        self._save_config()
+
+    def get_node_style(self) -> str:
+        """Get the current node style ('modern' or 'classic')."""
+        return self._config.get("node_style", "modern")
+
+    def set_node_style(self, style: str) -> None:
+        """Set the node style."""
+        self._config["node_style"] = style
+        self._save_config()

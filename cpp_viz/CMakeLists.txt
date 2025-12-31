@@ -56,7 +56,7 @@ if(QT6_ROOT)
     message(STATUS "Using Qt6 from: ${QT6_ROOT}")
 endif()
 
-find_package(Qt6 QUIET COMPONENTS Core Widgets Charts)
+find_package(Qt6 QUIET COMPONENTS Core Widgets Charts OpenGL OpenGLWidgets)
 if(NOT Qt6_FOUND)
     message(WARNING "Qt6 not found. The C++ visualization library requires Qt6.")
     message(WARNING "Please install Qt6 or set QT6_ROOT environment variable to your Qt6 installation path.")
@@ -85,6 +85,14 @@ set(VIZ_ENGINE_SOURCES
     src/charts/loss_curve_chart.cpp
     src/charts/interactive_chart_view.cpp
     src/charts/interactive_chart_view.h
+    # Core engine components (new modern renderer)
+    src/core/scene_node.cpp
+    src/core/animation_system.cpp
+    src/core/renderer.cpp
+    src/core/interaction_manager.cpp
+    # Modern chart components
+    src/charts/modern_chart_node.cpp
+    src/charts/modern_chart_widget.cpp
 )
 
 set(BINDING_SOURCES
@@ -99,6 +107,8 @@ target_link_libraries(cpp_viz PRIVATE
     Qt6::Core
     Qt6::Widgets
     Qt6::Charts
+    Qt6::OpenGL
+    Qt6::OpenGLWidgets
     Python3::NumPy
 )
 

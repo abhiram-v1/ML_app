@@ -30,6 +30,7 @@ class SavedModelMeta:
     feature_schema: List[FeatureSpec]
     encoded_columns: List[str]
     path: Path
+    archived: bool = False
 
 
 class ModelStore:
@@ -71,9 +72,18 @@ class ModelStore:
                     ],
                     encoded_columns=data.get("encoded_columns", []),
                     path=item,
+                    archived=data.get("archived", False),
                 )
             )
         return metas
+
+    def list_active_models(self) -> List[SavedModelMeta]:
+        """List only active (non-archived) models."""
+        return [m for m in self.list_models() if not m.archived]
+
+    def list_archived_models(self) -> List[SavedModelMeta]:
+        """List only archived models."""
+        return [m for m in self.list_models() if m.archived]
 
     def save_model(
         self,
@@ -111,6 +121,7 @@ class ModelStore:
             "dataset_name": dataset_name,
             "feature_schema": feature_schema,
             "encoded_columns": encoded_columns,
+            "archived": False,
         }
         with self._meta_path(model_id).open("w", encoding="utf-8") as fh:
             json.dump(meta_data, fh, indent=2)
@@ -134,6 +145,7 @@ class ModelStore:
             ],
             encoded_columns=list(encoded_columns),
             path=model_dir,
+            archived=False,
         )
 
     def load_model_bundle(self, model_id: str) -> Dict[str, Any]:
@@ -165,6 +177,7 @@ class ModelStore:
             ],
             encoded_columns=data.get("encoded_columns", []),
             path=meta_file.parent,
+            archived=data.get("archived", False),
         )
 
     def rename_model(self, model_id: str, new_name: str) -> None:
@@ -189,3 +202,26 @@ class ModelStore:
                 path.rmdir()
         model_dir.rmdir()
 
+        model_dir.rmdir()
+
+    def archive_model(self, model_id: str) -> None:
+        """Archive a model."""
+        meta_file = self._meta_path(model_id)
+        if not meta_file.exists():
+            return
+        with meta_file.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["archived"] = True
+        with meta_file.open("w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+
+    def restore_model(self, model_id: str) -> None:
+        """Restore an archived model."""
+        meta_file = self._meta_path(model_id)
+        if not meta_file.exists():
+            return
+        with meta_file.open("r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["archived"] = False
+        with meta_file.open("w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)

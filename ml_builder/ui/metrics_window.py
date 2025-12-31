@@ -39,7 +39,7 @@ class MetricsPanel(QWidget):
         
         # Device selection
         device_label = QLabel("Device:")
-        device_label.setStyleSheet("font-size: 12px; color: #cccccc;")
+        device_label.setObjectName("subtextLabel")
         toolbar_layout.addWidget(device_label)
         self.device_combo = QComboBox()
         self.device_combo.addItem("CPU", "cpu")
@@ -69,7 +69,7 @@ class MetricsPanel(QWidget):
         
         # Status label (minimal, no border)
         self.status_label = QLabel("No training completed yet")
-        self.status_label.setStyleSheet("font-size: 12px; color: #888; padding: 5px 0px;")
+        self.status_label.setObjectName("subtextLabel")
         main_layout.addWidget(self.status_label)
         
         # Progress bar (only shown during training)
@@ -80,36 +80,14 @@ class MetricsPanel(QWidget):
         self.progress_bar.hide()
         main_layout.addWidget(self.progress_bar)
         
-        # Separator line
         separator = QFrame()
         separator.setFrameShape(QFrame.HLine)
-        separator.setFrameShadow(QFrame.Sunken)
-        separator.setStyleSheet("color: #3e3e42;")
+        separator.setFrameShadow(QFrame.Plain)
         main_layout.addWidget(separator)
         
         # Tab widget for multiple model results - main content area
         self.tabs = QTabWidget()
-        self.tabs.setStyleSheet("""
-            QTabWidget::pane {
-                border: none;
-                background-color: #1e1e1e;
-            }
-            QTabBar::tab {
-                background-color: #2d2d30;
-                color: #cccccc;
-                padding: 8px 20px;
-                margin-right: 2px;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
-            }
-            QTabBar::tab:selected {
-                background-color: #1e1e1e;
-                color: #ffffff;
-            }
-            QTabBar::tab:hover {
-                background-color: #3e3e42;
-            }
-        """)
+        # Use global theme for tabs
         main_layout.addWidget(self.tabs, 1)  # Take remaining space
         
         self._metric_widgets: Dict[str, SingleModelMetricsWidget] = {}
@@ -189,7 +167,7 @@ class MetricsPanel(QWidget):
             empty_layout = QVBoxLayout(empty_widget)
             empty_label = QLabel("No training results yet.\nTrain a pipeline to see metrics here.")
             empty_label.setAlignment(Qt.AlignCenter)
-            empty_label.setStyleSheet("color: #888; font-size: 14px; padding: 40px;")
+            empty_label.setObjectName("subtextLabel")
             empty_layout.addWidget(empty_label)
             self.tabs.addTab(empty_widget, "No Results")
     

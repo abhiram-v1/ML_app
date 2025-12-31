@@ -26,29 +26,17 @@ class CppVizWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         
-        # Create scroll area for large visualizations
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll_area.setFrameShape(scroll_area.Shape.NoFrame)
-        
-        # Set the C++ widget as the scroll area's widget
+        # Set the C++ widget directly in the layout (no scrollbars)
         if cpp_widget:
-            # IMPORTANT: Set parent before adding to scroll area to prevent deletion
-            # The scroll area will reparent it, but we need to ensure it has a parent first
+            # IMPORTANT: Set parent before adding to layout to prevent deletion
             if cpp_widget.parent() is None:
-                cpp_widget.setParent(self)  # Set this widget as parent temporarily
+                cpp_widget.setParent(self)
             
-            # IMPORTANT: Hide the widget initially to prevent it from appearing as a separate window
-            # It will be shown when properly added to a layout by the parent
-            cpp_widget.setVisible(False)
-            cpp_widget.hide()
+            # Add widget directly to layout with stretch factor to fill space
+            layout.addWidget(cpp_widget, 1)
             
-            scroll_area.setWidget(cpp_widget)
             # Store references to prevent garbage collection
             self._cpp_widget = cpp_widget
-            self._scroll_area = scroll_area
             
             # Prevent deletion - use try/except for compatibility
             try:
@@ -57,57 +45,123 @@ class CppVizWidget(QWidget):
             except (AttributeError, ImportError):
                 # Fallback if attribute not available
                 pass
+            
+            # Ensure C++ widget receives focus for key events
+            cpp_widget.setFocusPolicy(Qt.StrongFocus)
+            
         else:
             print("Warning: CppVizWidget received None cpp_widget")
             self._cpp_widget = None
-            self._scroll_area = scroll_area
-        
-        layout.addWidget(scroll_area)
         
         # Set minimum size
         self.setMinimumSize(400, 300)
         
-        # Zoom state
+        # Zoom state - kept for API compatibility but behaves differently
         self._zoom_level = 1.0
-        self._base_size = None
+        
+        # Check if this is a ModernChartWidget for advanced features
+        self._is_modern_widget = False
+        self._modern_widget = None
         
         # Ensure this widget is visible
         self.setVisible(True)
+    
+    def is_modern_widget(self) -> bool:
+        """Check if the embedded widget is a ModernChartWidget."""
+        return self._is_modern_widget
+    
+    def _get_chart_view(self) -> Any:
+        """
+        Find the underlying QChartView/InteractiveChartView child widget.
+        This allows us to call chart methods directly.
+        """
+        if not self._cpp_widget:
+            return None
+            
+        # If we already found it, return it
+        if hasattr(self, "_cached_chart_view") and self._cached_chart_view:
+            try:
+                # verify it's still valid
+                if self._cached_chart_view.parent():
+                    return self._cached_chart_view
+            except RuntimeError:
+                pass
+                
+        # Try to find QChartView child
+        try:
+            # We look for children that exhibit QChartView behavior
+            # We iterate children of the container widget
+            for child in self._cpp_widget.children():
+                # Check for 'chart' method which QChartView has
+                if hasattr(child, "chart") and callable(child.chart):
+                    self._cached_chart_view = child
+                    return child
+                    
+            # Fallback for deep hierarchy if needed (unlikely for our simple widgets)
+            # from PySide6.QtWidgets import QGraphicsView
+            # children = self._cpp_widget.findChildren(QGraphicsView)
+            # for child in children:
+            #    if hasattr(child, "chart"):
+            #        self._cached_chart_view = child
+            #        return child
+                    
+        except Exception:
+            pass
+            
+        return None
+
+    def reset_view(self) -> None:
+        """Reset the view (only works for ModernChartWidget)."""
+        if self._is_modern_widget:
+            self._modern_widget.resetView()
+        elif self._cpp_widget:
+            view = self._get_chart_view()
+            if view and hasattr(view, "chart"):
+                try:
+                    view.chart().zoomReset()
+                except Exception:
+                    pass
+    
+    def animate_to_view(self, transform, duration: float = 0.5) -> None:
+        """Animate to a target view transform (only works for ModernChartWidget)."""
+        if self._is_modern_widget:
+            self._modern_widget.animateToView(transform, duration)
 
     def zoom_in(self) -> None:
-        """Zoom in by 20%."""
-        self.set_zoom(self._zoom_level * 1.2)
+        """Zoom in."""
+        view = self._get_chart_view()
+        if view and hasattr(view, "chart"):
+            try:
+                view.chart().zoomIn()
+            except Exception:
+                pass
 
     def zoom_out(self) -> None:
-        """Zoom out by 20%."""
-        self.set_zoom(self._zoom_level / 1.2)
+        """Zoom out."""
+        view = self._get_chart_view()
+        if view and hasattr(view, "chart"):
+            try:
+                view.chart().zoomOut()
+            except Exception:
+                pass
 
     def reset_zoom(self) -> None:
         """Reset zoom to fit view."""
-        self.set_zoom(1.0)
+        self._zoom_level = 1.0
+        
+        # Reset chart zoom
+        view = self._get_chart_view()
+        if view and hasattr(view, "chart"):
+            try:
+                view.chart().zoomReset()
+            except Exception:
+                pass
 
     def set_zoom(self, level: float) -> None:
         """
         Set zoom level.
-        1.0 = Fit to view (widget resizable)
-        >1.0 = Magnified (fixed size)
+        Deprecated: With direct embedding, zooming is handled internally by the C++ widget (logical zoom)
+        rather than scaling the widget (physical zoom).
         """
-        # Clamp zoom level
-        level = max(0.1, min(level, 5.0))
         self._zoom_level = level
-        
-        if abs(level - 1.0) < 0.01:
-            # Fit to view
-            self._scroll_area.setWidgetResizable(True)
-        else:
-            # Fixed size scaling
-            self._scroll_area.setWidgetResizable(False)
-            
-            # Calculate new size based on viewport
-            viewport_size = self._scroll_area.viewport().size()
-            new_width = int(viewport_size.width() * level)
-            new_height = int(viewport_size.height() * level)
-            
-            if self._cpp_widget:
-                self._cpp_widget.resize(new_width, new_height)
 
