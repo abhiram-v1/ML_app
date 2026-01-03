@@ -34,6 +34,7 @@ class NodeDefinition:
     inputs: List[PortSpec] = field(default_factory=list)
     outputs: List[PortSpec] = field(default_factory=list)
     supports_dynamic_outputs: bool = False  # If True, outputs can be generated dynamically
+    supports_dynamic_inputs: bool = False  # If True, inputs can be generated dynamically
 
 
 @dataclass
@@ -60,25 +61,124 @@ class NodeInstance:
             if self.status == NodeStatus.PAUSED:
                 self.status = NodeStatus.IDLE
     
+    def get_dynamic_inputs(self) -> List[PortSpec]:
+        """Get dynamically generated input ports based on node properties."""
+        if not self.definition.supports_dynamic_inputs:
+            return self.definition.inputs
+        
+        if self.definition.type_name == "data_split":
+            merge_mode = self.properties.get("merge_mode", "false") == "true"
+            if merge_mode:
+                # Merge mode: multiple inputs -> one output
+                try:
+                    num_ports = int(self.properties.get("num_ports", "2"))
+                    num_ports = max(2, min(10, num_ports))  # Limit between 2-10
+                except (ValueError, TypeError):
+                    num_ports = 2
+                
+                base_type = self.properties.get("output_type", "any")
+                inputs = []
+                for i in range(num_ports):
+                    inputs.append(PortSpec(f"input_{i+1}", base_type, PortDirection.INPUT))
+                return inputs
+            else:
+                # Split mode: one input -> multiple outputs
+                return [PortSpec("input", "any", PortDirection.INPUT)]
+        
+        if self.definition.type_name == "python_code":
+            # Parse code to get dynamic inputs
+            return self._get_python_code_inputs()
+        
+        return self.definition.inputs
+    
+    def _get_python_code_inputs(self) -> List[PortSpec]:
+        """Get input ports for python_code node based on code analysis."""
+        # Check if we have parsed metadata stored
+        parsed_inputs = self.properties.get("_parsed_inputs", "")
+        
+        if parsed_inputs:
+            # Parse the stored input definitions
+            try:
+                import json
+                inputs_data = json.loads(parsed_inputs)
+                inputs = []
+                for input_def in inputs_data:
+                    inputs.append(PortSpec(
+                        input_def["name"],
+                        input_def.get("type", "any"),
+                        PortDirection.INPUT
+                    ))
+                return inputs
+            except (json.JSONDecodeError, KeyError):
+                pass
+        
+        # Default inputs if no code or parsing failed
+        return [
+            PortSpec("dataframe", "dataframe", PortDirection.INPUT),
+            PortSpec("input", "any", PortDirection.INPUT),
+        ]
+    
+    def _get_python_code_outputs(self) -> List[PortSpec]:
+        """Get output ports for python_code node based on code analysis."""
+        # Check if we have parsed metadata stored
+        parsed_outputs = self.properties.get("_parsed_outputs", "")
+        
+        if parsed_outputs:
+            # Parse the stored output definitions
+            try:
+                import json
+                outputs_data = json.loads(parsed_outputs)
+                outputs = []
+                for output_def in outputs_data:
+                    outputs.append(PortSpec(
+                        output_def["name"],
+                        output_def.get("type", "any"),
+                        PortDirection.OUTPUT
+                    ))
+                return outputs
+            except (json.JSONDecodeError, KeyError):
+                pass
+        
+        # Default outputs if no code or parsing failed
+        return [
+            PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+            PortSpec("result", "any", PortDirection.OUTPUT),
+        ]
+    
     def get_dynamic_outputs(self) -> List[PortSpec]:
         """Get dynamically generated output ports based on node properties."""
         if not self.definition.supports_dynamic_outputs:
             return self.definition.outputs
         
         if self.definition.type_name == "data_split":
-            try:
-                num_outputs = int(self.properties.get("num_outputs", "2"))
-                num_outputs = max(1, min(10, num_outputs))  # Limit between 1-10
-            except (ValueError, TypeError):
-                num_outputs = 2
+            merge_mode = self.properties.get("merge_mode", "false") == "true"
+            if merge_mode:
+                # Merge mode: multiple inputs -> one output
+                base_type = self.properties.get("output_type", "any")
+                return [PortSpec("output", base_type, PortDirection.OUTPUT)]
+            else:
+                # Split mode: one input -> multiple outputs
+                try:
+                    num_ports = int(self.properties.get("num_ports", "2"))
+                    num_ports = max(1, min(10, num_ports))  # Limit between 1-10
+                except (ValueError, TypeError):
+                    num_ports = 2
             
-            base_type = self.properties.get("output_type", "dataframe")
-            outputs = []
-            for i in range(num_outputs):
-                outputs.append(PortSpec(f"output_{i+1}", base_type, PortDirection.OUTPUT))
-            return outputs
+                base_type = self.properties.get("output_type", "any")
+                outputs = []
+                for i in range(num_ports):
+                    outputs.append(PortSpec(f"output_{i+1}", base_type, PortDirection.OUTPUT))
+                return outputs
+        
+        if self.definition.type_name == "python_code":
+            # Parse code to get dynamic outputs
+            return self._get_python_code_outputs()
         
         return self.definition.outputs
+    
+    def get_effective_inputs(self) -> List[PortSpec]:
+        """Get all input ports (static + dynamic)."""
+        return self.get_dynamic_inputs()
     
     def get_effective_outputs(self) -> List[PortSpec]:
         """Get all output ports (static + dynamic)."""
@@ -86,6 +186,11 @@ class NodeInstance:
     
     def get_display_name(self) -> str:
         """Get the effective display name, which may be dynamic based on properties."""
+        # For data split, show "Data Merge" when in merge mode
+        if self.definition.type_name == "data_split":
+            merge_mode = self.properties.get("merge_mode", "false") == "true"
+            return "Data Merge" if merge_mode else "Data Split"
+        
         # For linear regression, check degree to determine if it should be called polynomial
         if self.definition.type_name == "linear_regression":
             try:
@@ -95,6 +200,13 @@ class NodeInstance:
             except (ValueError, TypeError):
                 pass
             return "Linear Regression"
+        
+        # For python_code nodes, use custom name from code analysis if available
+        if self.definition.type_name == "python_code":
+            custom_name = self.properties.get("_node_name")
+            if custom_name:
+                return custom_name
+        
         return self.definition.display_name
 
 
@@ -149,6 +261,8 @@ def build_default_registry() -> NodeRegistry:
                 PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
                 PortSpec("result", "any", PortDirection.OUTPUT),
             ],
+            supports_dynamic_outputs=True,  # Enable dynamic ports based on code
+            supports_dynamic_inputs=True,
         )
     )
     registry.register(
@@ -184,9 +298,11 @@ def build_default_registry() -> NodeRegistry:
             display_name="Console",
             category="Debugging",
             inputs=[
-                PortSpec("text", "any", PortDirection.INPUT),
+                PortSpec("input", "any", PortDirection.INPUT),
             ],
-            outputs=[],
+            outputs=[
+                PortSpec("passthrough", "any", PortDirection.OUTPUT),
+            ],
         )
     )
     registry.register(
@@ -217,11 +333,12 @@ def build_default_registry() -> NodeRegistry:
     registry.register(
         NodeDefinition(
             type_name="data_split",
-            display_name="Data Split",
+            display_name="Data Split/Merge",
             category="Processing",
-            inputs=[PortSpec("input", "dataframe", PortDirection.INPUT)],
-            outputs=[],  # Dynamic outputs
+            inputs=[],  # Dynamic inputs in merge mode
+            outputs=[],  # Dynamic outputs in split mode
             supports_dynamic_outputs=True,
+            supports_dynamic_inputs=True,
         )
     )
     registry.register(
@@ -556,6 +673,28 @@ def build_default_registry() -> NodeRegistry:
         NodeDefinition(
             type_name="loss_curve",
             display_name="Loss Curve",
+            category="Visualization",
+            inputs=[
+                PortSpec("model", "model", PortDirection.INPUT),
+            ],
+            outputs=[PortSpec("graph_output", "graph", PortDirection.OUTPUT)],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="pred_vs_actual",
+            display_name="Predicted vs Actual",
+            category="Visualization",
+            inputs=[
+                PortSpec("model", "model", PortDirection.INPUT),
+            ],
+            outputs=[PortSpec("graph_output", "graph", PortDirection.OUTPUT)],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="residuals_plot",
+            display_name="Residuals Plot",
             category="Visualization",
             inputs=[
                 PortSpec("model", "model", PortDirection.INPUT),

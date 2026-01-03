@@ -1530,12 +1530,6 @@ class NodePalette(QWidget):
         proto_cat.setExpanded(True)
         self.tree.addTopLevelItem(proto_cat)
         self._all_items["__prototype__"] = proto_cat
-        
-        # Add Blender-style dummy Random Forest node
-        dummy_node = QTreeWidgetItem(["⭐ Blender-Style Random Forest (NEW!)"])
-        dummy_node.setData(0, Qt.UserRole, "__dummy_random_forest__")
-        proto_cat.addChild(dummy_node)
-        self._all_items["__dummy_random_forest__"] = dummy_node
     
     def refresh(self) -> None:
         """Refresh the palette to show newly registered nodes."""
@@ -1586,7 +1580,10 @@ class PropertyField:
 
 PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     "dataset": {
-        "target_column": PropertyField("Target Column", "", None, True),
+        # Select a dataset reference; target is no longer chosen here
+        "dataset_id": PropertyField("Dataset", "", None, True),
+        # Optional limits for quick sampling; defaults to full dataset
+        "row_limit": PropertyField("Row Limit", "0"),
     },
     "save_dataset": {
         "dataset_name": PropertyField("Dataset Name", "Preprocessed Dataset", None, True),
@@ -1658,13 +1655,20 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
         "exclude_binary": PropertyField("Exclude Binary Columns", "true", ["true", "false"]),
     },
+    "drop_columns": {
+        "columns": PropertyField("Columns to Drop (comma-separated)", ""),
+    },
+    "select_columns": {
+        "columns": PropertyField("Columns to Keep (comma-separated)", ""),
+    },
     "train_test_split": {
         "test_size": PropertyField("Test Size", "0.2"),
         "random_state": PropertyField("Random State", "42"),
     },
     "data_split": {
-        "num_outputs": PropertyField("Number of Outputs", "2"),
-        "output_type": PropertyField("Output Type", "dataframe", ["dataframe", "train", "test"]),
+        "merge_mode": PropertyField("Merge Mode", "false", ["true", "false"]),
+        "num_ports": PropertyField("Number of Ports", "2"),
+        "output_type": PropertyField("Output Type", "dataframe", ["dataframe", "train", "test", "any"]),
     },
     "combine_models": {
         "num_inputs": PropertyField("Number of Models", "2"),
@@ -1695,6 +1699,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
         "n_estimators": PropertyField("Trees", "200"),
         "max_depth": PropertyField("Max Depth", "", None, True),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "svm": {
         "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
@@ -1703,12 +1708,14 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "c": PropertyField("C (Regularization)", "1.0"),
         "gamma": PropertyField("Gamma", "scale", ["scale", "auto"]),
         "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "logistic_regression": {
         "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
         "c": PropertyField("C (Regularization)", "1.0"),
         "max_iter": PropertyField("Max Iterations", "1000"),
         "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "linear_regression": {
         "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
@@ -1746,6 +1753,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "tolerance": PropertyField("Tolerance", "0.001", None, False),
         "include_bias": PropertyField("Include Bias (for polynomial)", "true", ["true", "false"], False),
         "interaction_only": PropertyField("Interaction Only (for polynomial)", "false", ["true", "false"], False),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "gradient_boosting": {
         "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
@@ -1754,23 +1762,28 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "learning_rate": PropertyField("Learning Rate", "0.1"),
         "max_depth": PropertyField("Max Depth", "3"),
         "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "adaboost": {
         "n_estimators": PropertyField("Estimators", "50"),
         "learning_rate": PropertyField("Learning Rate", "1.0"),
         "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "knn": {
         "n_neighbors": PropertyField("Number of Neighbors", "5"),
         "weights": PropertyField("Weights", "uniform", ["uniform", "distance"]),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "naive_bayes": {
         "alpha": PropertyField("Alpha (Smoothing)", "1.0"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "kmeans": {
         "n_clusters": PropertyField("Number of Clusters", "3"),
         "random_state": PropertyField("Random State", "42"),
         "max_iter": PropertyField("Max Iterations", "300"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     # Phase 1: Professional ML Nodes
     "feature_encoder": {
@@ -1800,6 +1813,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "max_depth": PropertyField("Max Depth", "6"),
         "learning_rate": PropertyField("Learning Rate", "0.1"),
         "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     # Testing category nodes
     "test_dataset": {
@@ -1816,12 +1830,14 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "max_depth": PropertyField("Max Depth", "-1"),
         "learning_rate": PropertyField("Learning Rate", "0.1"),
         "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "catboost": {
         "n_estimators": PropertyField("Number of Estimators", "100"),
         "max_depth": PropertyField("Max Depth", "6"),
         "learning_rate": PropertyField("Learning Rate", "0.1"),
         "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "shap_explainer": {
         "explainer_type": PropertyField("Explainer Type", "tree", ["tree", "kernel", "linear"]),
@@ -2014,12 +2030,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "loop_variable": PropertyField("Loop Variable Name", "item"),
     },
     # Phase 2: Data Transformation nodes
-    "select_columns": {
-        "columns": PropertyField("Columns (JSON array)", "[]", None, True),
-    },
-    "drop_columns": {
-        "columns": PropertyField("Columns to Drop (JSON array)", "[]", None, True),
-    },
+    # Note: select_columns and drop_columns are defined earlier in this file with comma-separated format
     "group_by": {
         "group_by_columns": PropertyField("Group By Columns (JSON array)", "[]", None, True),
         "aggregations": PropertyField("Aggregations (JSON object, e.g., {\"column\": \"mean\"})", "{}"),
@@ -2092,8 +2103,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "k": PropertyField("Number of Features (K)", "10"),
     },
     "python_code": {
-        "editor_preference": PropertyField("Editor Preference", "Built-in", ["VS Code", "Cursor", "PyCharm", "Sublime Text", "Built-in"]),
-        "code": PropertyField("Python Code (set `df` and optionally `result`)", "# df is the incoming dataframe\\n# inputs is a dict of all inputs\\n# set `df` and `result` to return", None, True),
+        "code": PropertyField("Code", "", None, False),
     },
     # Phase 5: Production Features - Error Handling
     "try_catch": {
@@ -2492,6 +2502,39 @@ class PropertiesPanel(QWidget):
         
         return None
 
+    def _update_dataset_limits_and_shape(self, node: NodeInstance, row_limit_spin: QSpinBox, shape_label: QLabel, dataset_id: str) -> None:
+        """Update row limit spinner and size label based on selected dataset."""
+        if not self.dataset_manager or not dataset_id:
+            row_limit_spin.setRange(0, 1_000_000_000)
+            row_limit_spin.setValue(0)
+            shape_label.setText("Rows: — , Cols: —")
+            return
+        
+        ref = self.dataset_manager.get_dataset(dataset_id)
+        if not ref or ref.dataframe is None:
+            row_limit_spin.setRange(0, 1_000_000_000)
+            row_limit_spin.setValue(0)
+            shape_label.setText("Rows: — , Cols: —")
+            return
+        
+        rows, cols = ref.dataframe.shape
+        shape_label.setText(f"Rows: {rows} , Cols: {cols}")
+        
+        # Set spinner max to dataset row count and default value to full dataset
+        row_limit_spin.blockSignals(True)
+        row_limit_spin.setRange(1, max(1, rows))
+        try:
+            current_limit = int(node.properties.get("row_limit", "0") or 0)
+        except (ValueError, TypeError):
+            current_limit = 0
+        if current_limit <= 0 or current_limit > rows:
+            current_limit = rows
+        row_limit_spin.setValue(current_limit)
+        row_limit_spin.blockSignals(False)
+        
+        # Persist the adjusted value
+        node.properties["row_limit"] = str(current_limit)
+
     def bind_node(self, node: Optional[NodeInstance]) -> None:
         self._active_node = node
         self._clear_content()
@@ -2522,12 +2565,32 @@ class PropertiesPanel(QWidget):
                 dataset_id = dataset_combo.itemData(index)
                 if dataset_id:
                     node.properties["dataset_id"] = dataset_id
+                    # Update row limit max/value and shape when dataset changes
+                    self._update_dataset_limits_and_shape(node, row_limit_spin, shape_label, dataset_id)
                     self.properties_changed.emit(node.node_id, dict(node.properties))
             
             dataset_combo.currentIndexChanged.connect(handle_dataset_change)
             dataset_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             self._add_form_row(form_layout, "Dataset:", dataset_combo)
             self._editors["dataset_id"] = dataset_combo
+            
+            # Dataset info (rows x cols)
+            shape_label = QLabel("Rows: — , Cols: —")
+            shape_label.setStyleSheet("color: #bbbbbb; font-size: 11px; padding: 2px 4px;")
+            # Filled later by helper
+            self._add_form_row(form_layout, "Size:", shape_label)
+            self._editors["_dataset_shape"] = shape_label
+            
+            # Row limit
+            row_limit_spin = QSpinBox()
+            row_limit_spin.setRange(0, 1_000_000_000)
+            # Initialize using helper to respect dataset size
+            self._update_dataset_limits_and_shape(node, row_limit_spin, shape_label, node.properties.get("dataset_id", ""))
+            row_limit_spin.valueChanged.connect(
+                lambda val: self._update_property_and_emit(node, "row_limit", str(val))
+            )
+            self._add_form_row(form_layout, "Row Limit (0 = all):", row_limit_spin)
+            self._editors["row_limit"] = row_limit_spin
             return
         
         # Special handling for filter_rows node

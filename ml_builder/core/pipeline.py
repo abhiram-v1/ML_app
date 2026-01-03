@@ -65,6 +65,8 @@ from .nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, NodeS
 from .variable_store import VariableStore
 from .expression_evaluator import ExpressionEvaluator
 from .data_profiler import DataProfiler, ProfilerFindings
+from .model_store import ModelStore
+from .node_sdk import is_sdk_node, execute_sdk_node, get_sdk_metadata
 
 # Try to import C++ visualization bindings
 try:
@@ -145,6 +147,82 @@ class GraphModel:
         if comment_id in self.comment_boxes:
             self.comment_boxes[comment_id].update(kwargs)
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize graph to dictionary."""
+        data = {
+            "nodes": [],
+            "connections": [],
+            "comment_boxes": []
+        }
+        
+        for node in self.nodes.values():
+            data["nodes"].append({
+                "node_id": node.node_id,
+                "type_name": node.definition.type_name,
+                "properties": node.properties,
+                "position": node.position
+            })
+            
+        for conn in self.connections:
+            data["connections"].append({
+                "source_node": conn.source_node,
+                "source_port": conn.source_port,
+                "target_node": conn.target_node,
+                "target_port": conn.target_port
+            })
+        
+        # Save comment boxes
+        for comment_id, comment_data in self.comment_boxes.items():
+            data["comment_boxes"].append({
+                "comment_id": comment_id,
+                "name": comment_data.get("name", "Comment"),
+                "color": comment_data.get("color", "#6496FF"),
+                "position": comment_data.get("position", (0.0, 0.0)),
+                "node_ids": comment_data.get("node_ids", [])
+            })
+            
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any], registry) -> GraphModel:
+        """Create graph from dictionary."""
+        model = cls()
+        
+        # Load nodes
+        for node_data in data.get("nodes", []):
+            type_name = node_data["type_name"]
+            definition = registry.get(type_name)
+            if definition:
+                instance = NodeInstance(
+                    node_id=node_data["node_id"],
+                    definition=definition,
+                    properties=node_data.get("properties", {}),
+                    position=tuple(node_data.get("position", (0, 0))),
+                )
+                model.add_node(instance)
+                
+        # Load connections
+        for conn_data in data.get("connections", []):
+            conn = Connection(
+                source_node=conn_data["source_node"],
+                source_port=conn_data["source_port"],
+                target_node=conn_data["target_node"],
+                target_port=conn_data["target_port"]
+            )
+            model.add_connection(conn)
+            
+        # Load comment boxes
+        for comment_data in data.get("comment_boxes", []):
+            model.add_comment_box(
+                comment_id=comment_data["comment_id"],
+                name=comment_data["name"],
+                color=comment_data["color"],
+                position=tuple(comment_data["position"]),
+                node_ids=comment_data.get("node_ids", [])
+            )
+            
+        return model
+
 
 @dataclass
 class ExecutionOutcome:
@@ -158,10 +236,11 @@ class ExecutionOutcome:
 class PipelineExecutor:
     """Simplified executor that understands a handful of node types."""
 
-    def __init__(self, datasets: DatasetManager, registry: NodeRegistry, graph_manager: Optional[GraphManager] = None) -> None:
+    def __init__(self, datasets: DatasetManager, registry: NodeRegistry, graph_manager: Optional[GraphManager] = None, model_store: Optional[ModelStore] = None) -> None:
         self.datasets = datasets
         self.registry = registry
         self.graph_manager = graph_manager
+        self.model_store = model_store
         self.device: str = "cpu"  # "cpu" or "gpu"
         self.variable_store = VariableStore()
         self.expression_evaluator = ExpressionEvaluator(self.variable_store)
@@ -174,6 +253,47 @@ class PipelineExecutor:
         # If GPU requested but not available, fallback to CPU
         if self.device == "gpu" and not (CUML_IMPORTED and is_cuml_available()):
             self.device = "cpu"
+    
+    def _save_model_if_requested(self, instance: NodeInstance, model_payload: Dict[str, Any], default_name: str) -> None:
+        """Save model to ModelStore if save_model property is checked."""
+        if self.model_store is None:
+            return
+        
+        save_model = instance.properties.get("save_model", "false").lower() == "true"
+        if not save_model:
+            return
+        
+        # Extract information from model_payload
+        estimator = model_payload.get("estimator")
+        if estimator is None:
+            return
+        
+        algorithm = model_payload.get("algorithm", default_name)
+        problem_type = model_payload.get("problem_type", "unknown")
+        dataset_id = model_payload.get("dataset_id")
+        dataset_name = model_payload.get("dataset_name", "Unknown Dataset")
+        raw_schema = model_payload.get("raw_schema", [])
+        encoded_columns = model_payload.get("encoded_columns", [])
+        preprocessors = model_payload.get("preprocessors", [])
+        
+        # Generate model name from node display name and algorithm
+        model_name = f"{instance.get_display_name()} - {algorithm}"
+        
+        try:
+            self.model_store.save_model(
+                name=model_name,
+                algorithm=algorithm,
+                problem_type=problem_type,
+                dataset_id=dataset_id,
+                dataset_name=dataset_name,
+                raw_schema=raw_schema,
+                encoded_columns=encoded_columns,
+                estimator=estimator,
+                preprocessors=preprocessors,
+            )
+        except Exception as e:
+            # Silently fail - don't break the pipeline if saving fails
+            pass
     
     def _convert_to_gpu(self, data: pd.DataFrame | pd.Series) -> Any:
         """Convert pandas DataFrame/Series to cuDF if GPU is enabled."""
@@ -273,6 +393,10 @@ class PipelineExecutor:
                 for port_name, value in result.outputs.items():
                     port_values[(node_id, port_name)] = value
                     
+                # Store console output in node properties for UI display
+                if instance.definition.type_name == "console" and "console_output" in result.outputs:
+                    instance.properties["_console_output"] = result.outputs["console_output"]
+                    
                 if node_finish_callback:
                     node_finish_callback(node_id, True)
                     
@@ -286,7 +410,20 @@ class PipelineExecutor:
                 "gradient_boosting", "adaboost", "knn",
                 "naive_bayes", "kmeans", "xgboost"
             }
-            if instance.definition.type_name in model_types and "model" in result.outputs:
+            
+            # Check if this node is a model node (either standard or custom SDK)
+            is_model_node = instance.definition.type_name in model_types
+            
+            if not is_model_node and is_sdk_node(instance.definition):
+                # Check if SDK node outputs a model
+                metadata = get_sdk_metadata(instance.definition)
+                if metadata:
+                    # Check if any output is of type "model"
+                    outputs = metadata.get("outputs", {})
+                    if any(out.type == "model" for out in outputs.values()):
+                        is_model_node = True
+
+            if is_model_node and "model" in result.outputs:
                 model_payload = result.outputs["model"]
                 # Add node_id and algorithm name to model payload for tracking
                 if isinstance(model_payload, dict):
@@ -447,32 +584,64 @@ class PipelineExecutor:
                 return (node.node_id, "results")
         return None
 
+
+
     def _auto_generate_metrics(self, model_payload: Dict[str, Any], graph: GraphModel, model_node_id: str) -> Dict[str, Any] | None:
         """Auto-generate metrics for a model that doesn't have a metrics node."""
         try:
+            # Check for explicitly provided metrics (custom nodes might provide them)
+            if "metrics" in model_payload:
+                return model_payload["metrics"]
+                
             y_true = model_payload.get("y_true")
             y_pred = model_payload.get("y_pred")
-            if y_true is None or y_pred is None:
+            
+            # Allow custom nodes to provide metrics without y_true/y_pred
+            if y_true is None and y_pred is None:
                 return None
             
             problem_type = model_payload.get("problem_type", "classification")
+            model_name = graph.nodes.get(model_node_id).definition.display_name if model_node_id in graph.nodes else "Model"
+            
             if problem_type == "clustering":
-                # For clustering, we can't auto-generate metrics without test data X
-                return {
+                # For clustering, try to calculate silhouette score if X is available
+                metrics = {
                     "problem_type": "clustering",
-                    "silhouette_score": None,
-                    "model_name": graph.nodes.get(model_node_id).definition.display_name if model_node_id in graph.nodes else "Model",
+                    "model_name": model_name,
                 }
+                
+                # Try to get X (features)
+                X_test = model_payload.get("X_test")
+                if X_test is not None and y_pred is not None:
+                    try:
+                        score = silhouette_score(X_test, y_pred)
+                        metrics["silhouette_score"] = float(score)
+                    except Exception:
+                        metrics["silhouette_score"] = None
+                        
+                # Add cluster counts
+                try:
+                    unique, counts = np.unique(y_pred, return_counts=True)
+                    metrics["cluster_distribution"] = dict(zip(map(str, unique), map(int, counts)))
+                except Exception:
+                    pass
+                    
+                return metrics
+                
             elif problem_type == "regression":
+                if y_true is None or y_pred is None:
+                    return None
                 return {
                     "problem_type": "regression",
                     "mae": float(mean_absolute_error(y_true, y_pred)),
                     "mse": float(mean_squared_error(y_true, y_pred)),
                     "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
                     "r2": float(r2_score(y_true, y_pred)),
-                    "model_name": graph.nodes.get(model_node_id).definition.display_name if model_node_id in graph.nodes else "Model",
+                    "model_name": model_name,
                 }
             else:
+                if y_true is None or y_pred is None:
+                    return None
                 cm = confusion_matrix(y_true, y_pred)
                 report_dict = classification_report(y_true, y_pred, zero_division=0, output_dict=True)
                 return {
@@ -482,7 +651,7 @@ class PipelineExecutor:
                     "report_text": classification_report(y_true, y_pred, zero_division=0),
                     "confusion_matrix": cm.tolist(),
                     "labels": list(report_dict.keys()),
-                    "model_name": graph.nodes.get(model_node_id).definition.display_name if model_node_id in graph.nodes else "Model",
+                    "model_name": model_name,
                 }
         except Exception:  # noqa: BLE001
             return None
@@ -546,6 +715,10 @@ class PipelineExecutor:
         return ordered
 
     def _execute_node(self, instance: NodeInstance, inputs: Dict[str, Any], graph: GraphModel) -> NodeExecutionResult | None:
+        # First check if it's an SDK node
+        if is_sdk_node(instance.definition):
+            return self._exec_sdk_node(instance, inputs)
+            
         type_name = instance.definition.type_name
         if type_name == "dataset":
             return self._exec_dataset(instance)
@@ -571,6 +744,10 @@ class PipelineExecutor:
             return self._exec_categorical_encoding(inputs, instance)
         if type_name == "feature_scaling":
             return self._exec_feature_scaling(inputs, instance)
+        if type_name == "drop_columns":
+            return self._exec_drop_columns(instance, inputs)
+        if type_name == "select_columns":
+            return self._exec_select_columns(instance, inputs)
         if type_name == "train_test_split":
             return self._exec_split(instance, inputs)
         if type_name == "data_split":
@@ -671,6 +848,17 @@ class PipelineExecutor:
             return self._exec_stratified_cv(instance, inputs)
         if type_name == "ensemble":
             return self._exec_ensemble(instance, inputs)
+            
+        return None
+
+    def _exec_sdk_node(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult | None:
+        """Execute a custom SDK node."""
+        success, outputs, error = execute_sdk_node(instance, inputs)
+        
+        if not success:
+            raise ValueError(f"SDK Node execution failed: {error}")
+            
+        return NodeExecutionResult(outputs)
         if type_name == "feature_encoder":
             return self._exec_feature_encoder(instance, inputs)
         if type_name == "feature_selector":
@@ -710,9 +898,25 @@ class PipelineExecutor:
             return self._exec_database(instance, inputs)
         if type_name == "api_call":
             return self._exec_api_call(instance, inputs)
+        
+        # Check for SDK nodes (custom nodes defined via Node SDK)
+        if type_name.startswith("sdk_"):
+            return self._exec_sdk_node(instance, inputs)
+        
         return None
 
     # Node executors -----------------------------------------------------
+
+    def _exec_sdk_node(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Execute an SDK node using the Node SDK runtime."""
+        from .node_sdk.runtime import execute_sdk_node
+        
+        success, outputs, error_message = execute_sdk_node(instance, inputs)
+        
+        if not success:
+            raise ValueError(error_message or "SDK node execution failed")
+        
+        return NodeExecutionResult(outputs=outputs or {})
 
     def _exec_dataset(self, instance: NodeInstance) -> NodeExecutionResult:
         dataset_id = instance.properties.get("dataset_id")
@@ -815,30 +1019,253 @@ class PipelineExecutor:
         )
 
     def _exec_console(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute console node - displays text in the console."""
-        text_input = inputs.get("text")
+        """Execute console node - universal output display for any connected node type.
         
-        # Convert input to string representation
-        if text_input is None:
-            text = ""
-        elif isinstance(text_input, dict):
-            # If it's a payload, try to extract meaningful text
-            if "data" in text_input:
-                if isinstance(text_input["data"], pd.DataFrame):
-                    text = f"DataFrame shape: {text_input['data'].shape}\n{text_input['data'].head().to_string()}"
-                else:
-                    text = str(text_input["data"])
-            else:
-                text = str(text_input)
-        else:
-            text = str(text_input)
+        Intelligently formats output based on the type of data connected:
+        - Model outputs: Training metrics, accuracy, predictions
+        - DataFrame payloads: Shape, columns, sample data
+        - Preprocessing results: Transformations applied
+        - Merged data (list): Each item displayed in order
+        - Any other data: String representation
+        """
+        data_input = inputs.get("input")
         
-        # Store console output for UI to pick up
+        if data_input is None:
+            console_text = ">>> No input connected"
+            return NodeExecutionResult(outputs={"console_output": console_text, "passthrough": None})
+        
+        lines = []
+        import datetime
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        
+        # === MERGED DATA (LIST) ===
+        # If data is a list (from merge mode), format each item separately
+        if isinstance(data_input, list):
+            lines.append(f"[{timestamp}] Merged Data: {len(data_input)} items")
+            lines.append("")
+            
+            for idx, item in enumerate(data_input, 1):
+                lines.append(f"{'='*60}")
+                lines.append(f">>> Item {idx}/{len(data_input)}")
+                lines.append(f"{'='*60}")
+                
+                # Format this item using the same logic as single items
+                item_lines = self._format_console_item(item, timestamp)
+                lines.extend(item_lines)
+                lines.append("")
+            
+            console_text = "\n".join(lines)
+            return NodeExecutionResult(
+                outputs={
+                        "console_output": console_text,
+                        "passthrough": data_input
+                }
+            )
+        
+        # Single item - format it
+        lines = self._format_console_item(data_input, timestamp)
+        console_text = "\n".join(lines)
+        
+        # Store console output and pass through the input
         return NodeExecutionResult(
             outputs={
-                "console_output": text
+                "console_output": console_text,
+                "passthrough": data_input
             }
         )
+    
+    def _format_console_item(self, data_input: Any, timestamp: str) -> List[str]:
+        """Format a single console item based on its type."""
+        lines = []
+        
+        # Detect data type and format accordingly
+        if isinstance(data_input, dict):
+            # === MODEL OUTPUT ===
+            # Check for estimator OR algorithm/problem_type which implies a model results dict
+            if "estimator" in data_input or ("algorithm" in data_input and "problem_type" in data_input):
+                algorithm = data_input.get("algorithm", "Unknown Model")
+                problem_type = data_input.get("problem_type", "unknown")
+                dataset_name = data_input.get("dataset_name", "Unknown")
+                
+                lines.append(f"[{timestamp}] Model: {algorithm}")
+                lines.append(f"         Type: {problem_type}")
+                lines.append(f"         Dataset: {dataset_name}")
+                
+                y_true = data_input.get("y_true")
+                y_pred = data_input.get("y_pred")
+                
+                if y_true is not None and y_pred is not None:
+                    lines.append("")
+                    
+                    if problem_type == "classification":
+                        try:
+                            acc = accuracy_score(y_true, y_pred)
+                            lines.append(f">>> accuracy    = {acc:.4f}")
+                            
+                            report = classification_report(y_true, y_pred, output_dict=True, zero_division=0)
+                            if "weighted avg" in report:
+                                lines.append(f">>> precision   = {report['weighted avg']['precision']:.4f}")
+                                lines.append(f">>> recall      = {report['weighted avg']['recall']:.4f}")
+                                lines.append(f">>> f1_score    = {report['weighted avg']['f1-score']:.4f}")
+                            
+                            cm = confusion_matrix(y_true, y_pred)
+                            lines.append("")
+                            lines.append(">>> confusion_matrix:")
+                            for row in cm:
+                                lines.append("    [" + ", ".join(f"{v:4d}" for v in row) + "]")
+                        except Exception as e:
+                            lines.append(f">>> error: {e}")
+                    
+                    elif problem_type == "regression":
+                        try:
+                            mse = mean_squared_error(y_true, y_pred)
+                            rmse = np.sqrt(mse)
+                            mae = mean_absolute_error(y_true, y_pred)
+                            r2 = r2_score(y_true, y_pred)
+                            
+                            lines.append(f">>> r2_score = {r2:.4f}")
+                            lines.append(f">>> mse      = {mse:.4f}")
+                            lines.append(f">>> rmse     = {rmse:.4f}")
+                            lines.append(f">>> mae      = {mae:.4f}")
+                        except Exception as e:
+                            lines.append(f">>> error: {e}")
+                
+                # Clustering Support (doesn't need y_true)
+                if problem_type == "clustering" and y_pred is not None:
+                    lines.append("")
+                    try:
+                        # Display cluster info
+                        unique_clusters = np.unique(y_pred)
+                        n_clusters = len(unique_clusters)
+                        lines.append(f">>> n_clusters = {n_clusters}")
+                        
+                        # Cluster counts
+                        unique, counts = np.unique(y_pred, return_counts=True)
+                        lines.append(">>> cluster_counts:")
+                        for label, count in zip(unique, counts):
+                            lines.append(f"    Cluster {label}: {count} samples")
+                            
+                        # Silhouette score if available
+                        X_test = data_input.get("X_test")
+                        if X_test is not None:
+                            try:
+                                score = silhouette_score(X_test, y_pred)
+                                lines.append(f">>> silhouette_score = {score:.4f}")
+                            except Exception:
+                                pass
+                                
+                    except Exception as e:
+                        lines.append(f">>> error: {e}")
+                
+                # Feature importance
+                estimator = data_input.get("estimator")
+                if estimator and hasattr(estimator, "feature_importances_"):
+                    try:
+                        importances = estimator.feature_importances_
+                        encoded_columns = data_input.get("encoded_columns", [])
+                        if encoded_columns and len(encoded_columns) == len(importances):
+                            lines.append("")
+                            lines.append(">>> feature_importances (top 5):")
+                            sorted_idx = np.argsort(importances)[::-1][:5]
+                            for idx in sorted_idx:
+                                lines.append(f"    {encoded_columns[idx]}: {importances[idx]:.4f}")
+                    except Exception:
+                        pass
+            
+            # === DATAFRAME PAYLOAD ===
+            elif "data" in data_input and isinstance(data_input.get("data"), pd.DataFrame):
+                df = data_input["data"]
+                dataset_name = data_input.get("dataset_name", "DataFrame")
+                target = data_input.get("target")
+                
+                lines.append(f"[{timestamp}] DataFrame: {dataset_name}")
+                lines.append(f">>> df.shape = ({df.shape[0]}, {df.shape[1]})")
+                
+                if target:
+                    lines.append(f">>> target = '{target}'")
+                
+                memory_mb = df.memory_usage(deep=True).sum() / (1024 * 1024)
+                lines.append(f">>> memory = {memory_mb:.2f} MB")
+                
+                # Column types
+                lines.append("")
+                lines.append(">>> df.dtypes.value_counts():")
+                dtype_counts = df.dtypes.value_counts()
+                for dtype, count in dtype_counts.items():
+                    lines.append(f"    {dtype}: {count}")
+                
+                # Missing values
+                missing = df.isnull().sum()
+                total_missing = missing.sum()
+                if total_missing > 0:
+                    lines.append("")
+                    lines.append(f">>> df.isnull().sum(): {total_missing} total")
+                    cols_with_missing = missing[missing > 0].head(3)
+                    for col, count in cols_with_missing.items():
+                        lines.append(f"    {col}: {count}")
+                
+                # Preprocessors
+                preprocessors = data_input.get("preprocessors", [])
+                if preprocessors:
+                    lines.append("")
+                    lines.append(f">>> preprocessors: {len(preprocessors)} applied")
+                    for p in preprocessors[:3]:
+                        if isinstance(p, dict):
+                            lines.append(f"    - {p.get('type', 'unknown')}")
+                        else:
+                            lines.append(f"    - {type(p).__name__}")
+                
+                # Sample
+                lines.append("")
+                lines.append(">>> df.head():")
+                sample_str = df.head(3).to_string(max_cols=5)
+                for line in sample_str.split("\n"):
+                    lines.append(f"    {line}")
+            
+            # === PROFILER FINDINGS ===
+            elif "findings" in data_input or "issue_count" in data_input:
+                findings = data_input.get("findings", [])
+                lines.append(f"[{timestamp}] Profiler: {len(findings)} findings")
+                
+                if findings:
+                    for i, finding in enumerate(findings[:5]):
+                        if isinstance(finding, dict):
+                            lines.append(f">>> [{i+1}] {finding.get('issue_type', 'Issue')}: {finding.get('column', 'dataset')}")
+                        else:
+                            lines.append(f">>> [{i+1}] {finding}")
+                    if len(findings) > 5:
+                        lines.append(f"    ... and {len(findings) - 5} more")
+                else:
+                    lines.append(">>> No issues found")
+            
+            # === GENERIC DICT ===
+            else:
+                lines.append(f"[{timestamp}] Object: dict")
+                for key, value in list(data_input.items())[:10]:
+                    if key.startswith("_"):
+                        continue
+                    val_str = str(value)
+                    if len(val_str) > 60:
+                        val_str = val_str[:57] + "..."
+                    lines.append(f">>> {key} = {val_str}")
+        
+        # === PANDAS DATAFRAME DIRECTLY ===
+        elif isinstance(data_input, pd.DataFrame):
+            df = data_input
+            lines.append(f"[{timestamp}] DataFrame")
+            lines.append(f">>> df.shape = ({df.shape[0]}, {df.shape[1]})")
+            lines.append("")
+            lines.append(">>> df.head():")
+            sample_str = df.head(3).to_string(max_cols=5)
+            for line in sample_str.split("\n"):
+                lines.append(f"    {line}")
+        
+        # === STRING OR OTHER ===
+        else:
+            lines.append(f"[{timestamp}] Output:")
+            lines.append(f">>> {str(data_input)}")
+        
+        return lines
     
     def _exec_data_profiler(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute data profiler node - analyzes dataset without modifying it."""
@@ -1450,54 +1877,75 @@ class PipelineExecutor:
         )
 
     def _exec_data_split(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Data Split node: takes one input and produces N copies as outputs."""
-        # Get input from any input port
-        input_data = inputs.get("input")
-        if input_data is None:
-            # Try to get any input value
-            for value in inputs.values():
-                if value is not None:
-                    input_data = value
-                    break
+        """Data Split/Merge node: splits one input to N outputs or merges N inputs to one output."""
+        merge_mode = instance.properties.get("merge_mode", "false") == "true"
         
-        if input_data is None:
-            raise ValueError("Data Split requires input")
+        if merge_mode:
+            # MERGE MODE: Collect all inputs into a list and output as single "output"
+            effective_inputs = instance.get_effective_inputs()
+            collected_data = []
+            
+            for input_spec in effective_inputs:
+                if input_spec.direction == PortDirection.INPUT:
+                    data = inputs.get(input_spec.name)
+                    if data is not None:
+                        collected_data.append(data)
+            
+            if not collected_data:
+                raise ValueError("Data Merge requires at least one connected input")
+            
+            # If only one input, just pass it through
+            if len(collected_data) == 1:
+                merged_output = collected_data[0]
+            else:
+                # Multiple inputs - pack them into a list
+                merged_output = collected_data
+            
+            return NodeExecutionResult(outputs={"output": merged_output})
         
-        try:
-            num_outputs = int(instance.properties.get("num_outputs", "2"))
-            num_outputs = max(1, min(10, num_outputs))  # Limit between 1-10
-        except (ValueError, TypeError):
-            num_outputs = 2
-        
-        # Get dynamic outputs from instance
-        effective_outputs = instance.get_effective_outputs()
-        outputs = {}
-        
-        # Duplicate the input data to each output
-        for output_spec in effective_outputs:
-            if output_spec.direction == PortDirection.OUTPUT:
-                # Create a copy of the input data
-                if isinstance(input_data, dict):
-                    # For dataframe/train/test payloads, deep copy the dictionary
-                    outputs[output_spec.name] = {}
-                    for k, v in input_data.items():
-                        if isinstance(v, pd.DataFrame):
-                            outputs[output_spec.name][k] = v.copy()
-                        elif isinstance(v, pd.Series):
-                            outputs[output_spec.name][k] = v.copy()
-                        elif isinstance(v, (list, tuple)):
-                            outputs[output_spec.name][k] = list(v)
-                        else:
-                            outputs[output_spec.name][k] = v
-                elif isinstance(input_data, pd.DataFrame):
-                    outputs[output_spec.name] = input_data.copy()
-                elif isinstance(input_data, pd.Series):
-                    outputs[output_spec.name] = input_data.copy()
-                else:
-                    # For other types, just copy the reference
-                    outputs[output_spec.name] = input_data
-        
-        return NodeExecutionResult(outputs=outputs)
+        else:
+            # SPLIT MODE: Duplicate one input to N outputs
+            # Get input from any input port
+            input_data = inputs.get("input")
+            if input_data is None:
+                # Try to get any input value
+                for value in inputs.values():
+                    if value is not None:
+                        input_data = value
+                        break
+            
+            if input_data is None:
+                raise ValueError("Data Split requires input")
+            
+            # Get dynamic outputs from instance
+            effective_outputs = instance.get_effective_outputs()
+            outputs = {}
+            
+            # Duplicate the input data to each output
+            for output_spec in effective_outputs:
+                if output_spec.direction == PortDirection.OUTPUT:
+                    # Create a copy of the input data
+                    if isinstance(input_data, dict):
+                        # For dataframe/train/test payloads, deep copy the dictionary
+                        outputs[output_spec.name] = {}
+                        for k, v in input_data.items():
+                            if isinstance(v, pd.DataFrame):
+                                outputs[output_spec.name][k] = v.copy()
+                            elif isinstance(v, pd.Series):
+                                outputs[output_spec.name][k] = v.copy()
+                            elif isinstance(v, (list, tuple)):
+                                outputs[output_spec.name][k] = list(v)
+                            else:
+                                outputs[output_spec.name][k] = v
+                    elif isinstance(input_data, pd.DataFrame):
+                        outputs[output_spec.name] = input_data.copy()
+                    elif isinstance(input_data, pd.Series):
+                        outputs[output_spec.name] = input_data.copy()
+                    else:
+                        # For other types, just copy the reference
+                        outputs[output_spec.name] = input_data
+            
+            return NodeExecutionResult(outputs=outputs)
 
     def _exec_combine_models(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Combine Models node: takes multiple model inputs and combines them into a list."""
@@ -1696,7 +2144,7 @@ class PipelineExecutor:
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
             from cuml.ensemble import RandomForestClassifier as cuRFClassifier  # type: ignore[import-untyped]
-            from cuml.ensemble import RandomForestRegressor as cuRFRegressor
+            from cuml.ensemble import RandomForestRegressor as cuRFRegressor  # pyright: ignore[reportMissingImports]
             
             X_train_gpu = self._convert_to_gpu(X_train)
             y_train_gpu = self._convert_to_gpu(y_train)
@@ -1747,6 +2195,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "RandomForest" + ("Regressor" if problem_type == "regression" else "Classifier"),
         }
+        self._save_model_if_requested(instance, model_payload, "RandomForest")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_svm(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -1805,6 +2254,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "SVM",
         }
+        self._save_model_if_requested(instance, model_payload, "SVM")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_logistic_regression(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -1850,6 +2300,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "LogisticRegression",
         }
+        self._save_model_if_requested(instance, model_payload, "LogisticRegression")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_linear_regression(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -1969,6 +2420,7 @@ class PipelineExecutor:
                         "algorithm": algorithm_name,
                         "X_test": X_test,
                     }
+                    self._save_model_if_requested(instance, model_payload, algorithm_name)
                     return NodeExecutionResult(outputs={"model": model_payload})
                 
                 model = LinearRegression(fit_intercept=fit_intercept)
@@ -1990,6 +2442,7 @@ class PipelineExecutor:
             "algorithm": algorithm_name,
             "X_test": X_test,
         }
+        self._save_model_if_requested(instance, model_payload, algorithm_name)
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_gradient_boosting(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -2041,6 +2494,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "GradientBoosting",
         }
+        self._save_model_if_requested(instance, model_payload, "GradientBoosting")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_adaboost(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -2070,6 +2524,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "AdaBoost",
         }
+        self._save_model_if_requested(instance, model_payload, "AdaBoost")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_knn(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -2120,6 +2575,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "KNN",
         }
+        self._save_model_if_requested(instance, model_payload, "KNN")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_naive_bayes(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -2147,6 +2603,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "NaiveBayes",
         }
+        self._save_model_if_requested(instance, model_payload, "NaiveBayes")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_kmeans(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -2189,6 +2646,7 @@ class PipelineExecutor:
             "algorithm": "KMeans",
             "test_X": test_payload["X"],  # Store test X for silhouette score calculation
         }
+        self._save_model_if_requested(instance, model_payload, "KMeans")
         return NodeExecutionResult(outputs={"model": model_payload})
 
     def _exec_metrics(self, inputs: Dict[str, Any], instance: NodeInstance, graph: GraphModel) -> NodeExecutionResult:
@@ -2832,88 +3290,190 @@ class PipelineExecutor:
             raise ValueError(f"Error evaluating expression '{expression}': {e}")
 
     def _exec_python_code(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute custom Python code in a restricted context with automatic headers/footers."""
+        """Execute custom Python code in a restricted context with dynamic inputs/outputs/parameters."""
+        import json
+        
         code = instance.properties.get("code", "")
         if not code or not code.strip():
             raise ValueError("Python Code node requires code to execute")
 
-        payload = inputs.get("dataframe")
-        df_data = payload.get("data") if isinstance(payload, dict) else payload
-        input_value = inputs.get("input")
-
-        safe_builtins = {
-            "len": len,
-            "min": min,
-            "max": max,
-            "sum": sum,
-            "abs": abs,
-            "round": round,
-            "sorted": sorted,
-            "range": range,
-            "enumerate": enumerate,
-            "zip": zip,
-            "all": all,
-            "any": any,
-            "map": map,
-            "filter": filter,
-            "list": list,
-            "dict": dict,
-            "set": set,
-            "tuple": tuple,
-        }
-
-        # Wrap code with headers/footers for integration with other nodes
-        header = """# ============================================================================
-# Aurora ML Builder - Custom Code Node
-# ============================================================================
-# This code is automatically wrapped to work with the pipeline.
-# Available variables:
-#   - df: pandas DataFrame from previous node
-#   - inputs: dict of all input values
-#   - np: numpy module
-#   - pd: pandas module
-#   - variables: VariableStore for pipeline variables
-# ============================================================================
-
-"""
-        footer = """
-# ============================================================================
-# End of custom code
-# The modified 'df' will be passed to the next node
-# Set 'result' to return a custom value
-# ============================================================================
-"""
+        # Build safe builtins - preserve original builtins to avoid breaking Qt internals
+        # Copy essential internal functions from original builtins
+        import builtins
         
-        # Combine header + user code + footer
-        wrapped_code = header + code + footer
+        # Start with a copy of the original builtins dict to preserve all internal functions
+        # This ensures Qt's __orig_import__ and other internal functions are available
+        safe_builtins = dict(builtins.__dict__)
+        
+        # Remove dangerous functions that we don't want users to access
+        dangerous_functions = {
+            'open', 'file', 'input', 'raw_input', 'execfile', 'reload',
+            '__import__', 'compile', 'eval', 'exec', 'exit', 'quit',
+            'help', 'license', 'credits', 'copyright',
+        }
+        for func in dangerous_functions:
+            safe_builtins.pop(func, None)
+        
+        # Add a restricted __import__ that only allows safe modules
+        def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+            """Safe import that only allows specific modules."""
+            allowed_modules = {
+                'numpy', 'np', 'pandas', 'pd', 'sklearn', 'scipy',
+                'math', 'random', 'collections', 'itertools', 'functools',
+            }
+            
+            if name in allowed_modules:
+                return builtins.__import__(name, globals, locals, fromlist, level)
+            
+            if '.' in name:
+                base_module = name.split('.')[0]
+                if base_module in allowed_modules:
+                    return builtins.__import__(name, globals, locals, fromlist, level)
+            
+            raise ImportError(f"Import of '{name}' is not allowed for security reasons")
+        
+        safe_builtins['__import__'] = safe_import
 
+        # Build local context with all inputs
         local_ctx: Dict[str, Any] = {
-            "df": df_data.copy() if df_data is not None and hasattr(df_data, 'copy') else df_data,
-            "input": input_value,
-            "inputs": inputs,
             "np": np,
             "pd": pd,
             "variables": self.variable_store,
+            "inputs": inputs,
             "result": None,
         }
+        
+        # Process all dynamic inputs (extract dataframes from payloads)
+        for input_name, input_value in inputs.items():
+            if isinstance(input_value, dict) and "data" in input_value:
+                # It's a dataframe payload - extract the data
+                df = input_value.get("data")
+                if df is not None and hasattr(df, 'copy'):
+                    local_ctx[input_name] = df.copy()
+                else:
+                    local_ctx[input_name] = df
+            else:
+                local_ctx[input_name] = input_value
+        
+        # Legacy support: also set 'df' if 'dataframe' is provided
+        if "dataframe" in inputs:
+            payload = inputs["dataframe"]
+            df_data = payload.get("data") if isinstance(payload, dict) else payload
+            if df_data is not None and hasattr(df_data, 'copy'):
+                local_ctx["df"] = df_data.copy()
+            else:
+                local_ctx["df"] = df_data
+        elif "df" in inputs:
+            payload = inputs["df"]
+            df_data = payload.get("data") if isinstance(payload, dict) else payload
+            if df_data is not None and hasattr(df_data, 'copy'):
+                local_ctx["df"] = df_data.copy()
+            else:
+                local_ctx["df"] = df_data
+        
+        # Load parsed parameters from properties and add to context
+        parsed_params = instance.properties.get("_parsed_parameters", "")
+        if parsed_params:
+            try:
+                parameters = json.loads(parsed_params)
+                for param in parameters:
+                    param_name = param["name"]
+                    param_type = param.get("type", "slider")
+                    
+                    # Get value from properties (set by UI), fallback to default
+                    raw_value = instance.properties.get(param_name)
+                    
+                    if param_type == "slider":
+                        default = param.get("default", 0)
+                        if raw_value is not None:
+                            try:
+                                local_ctx[param_name] = float(raw_value)
+                                # Convert to int if step >= 1
+                                if param.get("step", 1) >= 1 and local_ctx[param_name] == int(local_ctx[param_name]):
+                                    local_ctx[param_name] = int(local_ctx[param_name])
+                            except (ValueError, TypeError):
+                                local_ctx[param_name] = default
+                        else:
+                            local_ctx[param_name] = default
+                    elif param_type == "checkbox":
+                        default = param.get("default", False)
+                        if raw_value is not None:
+                            local_ctx[param_name] = str(raw_value).lower() == "true"
+                        else:
+                            local_ctx[param_name] = default
+                    elif param_type == "dropdown":
+                        default = param.get("default", "")
+                        local_ctx[param_name] = raw_value if raw_value is not None else default
+                    else:
+                        local_ctx[param_name] = raw_value
+            except (json.JSONDecodeError, KeyError):
+                pass
+        
+        # Add common ML libraries to context for direct use
+        try:
+            import sklearn
+            local_ctx["sklearn"] = sklearn
+        except ImportError:
+            pass
+        
+        try:
+            import scipy
+            local_ctx["scipy"] = scipy
+        except ImportError:
+            pass
 
         try:
-            exec(wrapped_code, {"__builtins__": safe_builtins}, local_ctx)
-        except Exception as exc:  # noqa: BLE001
+            # Execute the code with restricted builtins
+            # Use a custom globals dict that doesn't completely break Qt internals
+            exec_globals = {
+                "__builtins__": safe_builtins,
+                "__name__": "__main__",
+                "__doc__": None,
+            }
+            exec(code, exec_globals, local_ctx)
+        except Exception as exc:
             raise ValueError(f"Error executing Python code: {exc}") from exc
 
-        output_df = local_ctx.get("df", df_data)
-        result = local_ctx.get("result")
+        # Build outputs based on parsed output definitions
+        outputs: Dict[str, Any] = {}
+        
+        parsed_outputs = instance.properties.get("_parsed_outputs", "")
+        if parsed_outputs:
+            try:
+                output_defs = json.loads(parsed_outputs)
+                for output_def in output_defs:
+                    output_name = output_def["name"]
+                    output_type = output_def.get("type", "any")
+                    
+                    # Get value from local context
+                    value = local_ctx.get(output_name)
+                    
+                    # Wrap dataframe outputs in payload structure
+                    if output_type == "dataframe" and value is not None:
+                        outputs[output_name] = {"data": value}
+                    else:
+                        outputs[output_name] = value
+            except (json.JSONDecodeError, KeyError):
+                pass
+        
+        # Fallback: use legacy outputs if no parsed outputs
+        if not outputs:
+            # Legacy behavior
+            output_df = local_ctx.get("df")
+            result = local_ctx.get("result")
+            
+            # Check for 'dataframe' in inputs for payload structure
+            payload = inputs.get("dataframe")
+            if isinstance(payload, dict):
+                updated_payload = payload.copy()
+                updated_payload["data"] = output_df
+                outputs["dataframe"] = updated_payload
+            else:
+                outputs["dataframe"] = output_df
+            
+            outputs["result"] = result
 
-        # Preserve dataframe payload structure if provided
-        if isinstance(payload, dict):
-            updated_payload = payload.copy()
-            updated_payload["data"] = output_df
-            dataframe_output = updated_payload
-        else:
-            dataframe_output = output_df
-
-        return NodeExecutionResult(outputs={"dataframe": dataframe_output, "result": result})
+        return NodeExecutionResult(outputs=outputs)
 
     # Filter Rows method --------------------------------------------------
 
@@ -3106,25 +3666,37 @@ class PipelineExecutor:
             raise ValueError("Select Columns requires dataframe input")
         
         df: pd.DataFrame = payload["data"].copy()
-        columns_json = instance.properties.get("columns", "[]")
+        target_col = payload.get("target")
+        columns_str = instance.properties.get("columns", "").strip()
         
-        try:
-            columns = json.loads(columns_json)
-        except json.JSONDecodeError:
-            raise ValueError("Select Columns: 'columns' must be a valid JSON array of column names")
-        
-        if not isinstance(columns, list):
-            raise ValueError("Select Columns: 'columns' must be a list")
+        # Parse columns - support both JSON array and comma-separated formats
+        columns = []
+        if columns_str:
+            # Try JSON first
+            if columns_str.startswith("["):
+                try:
+                    columns = json.loads(columns_str)
+                    if not isinstance(columns, list):
+                        columns = []
+                except json.JSONDecodeError:
+                    columns = []
+            # Fall back to comma-separated
+            if not columns:
+                columns = [col.strip() for col in columns_str.split(",") if col.strip()]
         
         if not columns:
             # If no columns specified, return all columns
             selected_df = df.copy()
         else:
-            # Validate columns exist
-            missing_cols = [col for col in columns if col not in df.columns]
-            if missing_cols:
-                raise ValueError(f"Columns not found: {missing_cols}")
-            selected_df = df[columns].copy()
+            # Only keep columns that exist
+            existing_cols = [col for col in columns if col in df.columns]
+            # Always include target column if it exists
+            if target_col and target_col in df.columns and target_col not in existing_cols:
+                existing_cols.append(target_col)
+            if existing_cols:
+                selected_df = df[existing_cols].copy()
+            else:
+                selected_df = df.copy()
         
         return NodeExecutionResult(
             outputs={
@@ -3147,22 +3719,28 @@ class PipelineExecutor:
             raise ValueError("Drop Columns requires dataframe input")
         
         df: pd.DataFrame = payload["data"].copy()
-        columns_json = instance.properties.get("columns", "[]")
+        columns_str = instance.properties.get("columns", "").strip()
         
-        try:
-            columns = json.loads(columns_json)
-        except json.JSONDecodeError:
-            raise ValueError("Drop Columns: 'columns' must be a valid JSON array of column names")
-        
-        if not isinstance(columns, list):
-            raise ValueError("Drop Columns: 'columns' must be a list")
+        # Parse columns - support both JSON array and comma-separated formats
+        columns = []
+        if columns_str:
+            # Try JSON first
+            if columns_str.startswith("["):
+                try:
+                    columns = json.loads(columns_str)
+                    if not isinstance(columns, list):
+                        columns = []
+                except json.JSONDecodeError:
+                    columns = []
+            # Fall back to comma-separated
+            if not columns:
+                columns = [col.strip() for col in columns_str.split(",") if col.strip()]
         
         if columns:
-            # Validate columns exist
-            missing_cols = [col for col in columns if col not in df.columns]
-            if missing_cols:
-                raise ValueError(f"Columns not found: {missing_cols}")
-            df = df.drop(columns=columns, errors="ignore")
+            # Only drop columns that exist (ignore missing)
+            existing_cols = [col for col in columns if col in df.columns]
+            if existing_cols:
+                df = df.drop(columns=existing_cols, errors="ignore")
         
         return NodeExecutionResult(
             outputs={
@@ -4942,6 +5520,7 @@ class PipelineExecutor:
             "preprocessors": train_input.get("preprocessors", []),
             "algorithm": "XGBoost",
         }
+        self._save_model_if_requested(instance, model_payload, "XGBoost")
         
         return NodeExecutionResult(
             outputs={
@@ -4982,16 +5561,24 @@ class PipelineExecutor:
         model.fit(X_train, y_train)
         predictions = model.predict(X_test)
         
-        return NodeExecutionResult(
-            outputs={
-                "model": {
+        model_payload = {
                     "estimator": model,
                     "X_test": X_test,
                     "y_true": y_test,
-                    "predictions": predictions,
+            "y_pred": predictions,
                     "problem_type": problem_type,
+            "dataset_id": train_input.get("dataset_id") or (test_input.get("dataset_id") if isinstance(test_input, dict) else None),
+            "dataset_name": train_input.get("dataset_name") or (test_input.get("dataset_name") if isinstance(test_input, dict) else None),
+            "raw_schema": train_input.get("raw_schema"),
+            "encoded_columns": train_input.get("encoded_columns") or [],
+            "preprocessors": train_input.get("preprocessors", []),
                     "algorithm": "LightGBM",
-                },
+        }
+        self._save_model_if_requested(instance, model_payload, "LightGBM")
+        
+        return NodeExecutionResult(
+            outputs={
+                "model": model_payload,
                 "predictions": predictions,
             }
         )
@@ -5028,16 +5615,24 @@ class PipelineExecutor:
         model.fit(X_train, y_train)
         predictions = model.predict(X_test)
         
-        return NodeExecutionResult(
-            outputs={
-                "model": {
+        model_payload = {
                     "estimator": model,
                     "X_test": X_test,
                     "y_true": y_test,
-                    "predictions": predictions,
+            "y_pred": predictions,
                     "problem_type": problem_type,
+            "dataset_id": train_input.get("dataset_id") or (test_input.get("dataset_id") if isinstance(test_input, dict) else None),
+            "dataset_name": train_input.get("dataset_name") or (test_input.get("dataset_name") if isinstance(test_input, dict) else None),
+            "raw_schema": train_input.get("raw_schema"),
+            "encoded_columns": train_input.get("encoded_columns") or [],
+            "preprocessors": train_input.get("preprocessors", []),
                     "algorithm": "CatBoost",
-                },
+        }
+        self._save_model_if_requested(instance, model_payload, "CatBoost")
+        
+        return NodeExecutionResult(
+            outputs={
+                "model": model_payload,
                 "predictions": predictions,
             }
         )
