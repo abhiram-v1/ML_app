@@ -85,9 +85,12 @@ class PipelineTab(QWidget):
         toolbar_layout.setContentsMargins(8, 8, 8, 8)
         toolbar_layout.setSpacing(8)
         
-        # Run Button
+        # Run/Pause Button (toggles between play and pause)
         play_icon_path = pathlib.Path(__file__).parents[2] / "ml_builder" / "ui" / "icons" / "play.svg"
         play_icon = QIcon(str(play_icon_path)) if play_icon_path.exists() else QIcon()
+        
+        pause_icon_path = pathlib.Path(__file__).parents[0].parent.parent / "pause-svgrepo-com.svg"
+        pause_icon = QIcon(str(pause_icon_path)) if pause_icon_path.exists() else QIcon()
         
         self.run_button = QPushButton()
         self.run_button.setIcon(play_icon)
@@ -120,7 +123,11 @@ class PipelineTab(QWidget):
             }
         """)
         self.run_button.setFocusPolicy(Qt.NoFocus)
-        self.run_button.clicked.connect(self.train_pipeline)
+        self.run_button.clicked.connect(self._handle_run_pause_click)
+        
+        self._play_icon = play_icon
+        self._pause_icon = pause_icon
+        self._is_paused = False
         
         toolbar_layout.addWidget(self.run_button)
         toolbar_layout.addStretch()
@@ -174,10 +181,11 @@ class PipelineTab(QWidget):
         self.console_toggle_btn.toggled.connect(self._toggle_console)
         
         self.profiler_console = ProfilerConsole()
-        self.profiler_console.setMaximumHeight(300)
+        self.profiler_console.setMinimumHeight(200)
+        self.profiler_console.setMaximumHeight(400)
         
         console_layout.addWidget(self.console_toggle_btn)
-        console_layout.addWidget(self.profiler_console)
+        console_layout.addWidget(self.profiler_console, 1)  # Add stretch factor to expand
         
         # We add the view later in `initialize_scene` to handle dependency injection cleanly
         # But to keep it simple, let's require data_inspector in init.
@@ -217,6 +225,34 @@ class PipelineTab(QWidget):
         else:
             self.console_toggle_btn.setText("▶ Console")
             self.profiler_console.hide()
+    
+    def _handle_run_pause_click(self) -> None:
+        """Handle run/pause button click - toggles between run and resume."""
+        if self._is_paused:
+            # Resume from pause
+            self._resume_pipeline()
+        else:
+            # Start new pipeline run
+            self.train_pipeline()
+    
+    def _resume_pipeline(self) -> None:
+        """Resume pipeline execution from breakpoint."""
+        if not self._is_paused:
+            return
+        
+        # Request resume from executor
+        self.executor.request_resume()
+        self._is_paused = False
+        
+        # Update button to play icon
+        self.run_button.setIcon(self._play_icon)
+        self.run_button.setToolTip("Run Pipeline")
+        
+        # Continue execution (would need to implement resume logic in executor)
+        # For now, we'll just reset the pause state
+        self.status_message.emit("Resuming pipeline...", False)
+        # Note: Full resume implementation would require storing execution state
+        # This is a simplified version
 
     def train_pipeline(self) -> None:
         """Execute the pipeline in this tab."""
@@ -249,6 +285,20 @@ class PipelineTab(QWidget):
         worker.signals.error.connect(self._on_pipeline_error)
         
         self.thread_pool.start(worker)
+        
+        # Check for pause after starting
+        QTimer.singleShot(100, self._check_for_pause)
+    
+    def _check_for_pause(self) -> None:
+        """Check if pipeline execution is paused and update UI."""
+        if self.executor.is_paused():
+            self._is_paused = True
+            self.run_button.setIcon(self._pause_icon)
+            self.run_button.setToolTip("Resume Pipeline")
+            self.run_button.setEnabled(True)
+            pause_node_id = self.executor.get_pause_node_id()
+            if pause_node_id:
+                self.status_message.emit(f"Pipeline paused at breakpoint", False)
 
     def _collect_validation_errors(self) -> List[str]:
         errors: List[str] = []
@@ -293,7 +343,8 @@ class PipelineTab(QWidget):
                         from ..core.data_profiler import ProfilerFindings
                         findings = ProfilerFindings.from_dict(findings_data)
                         self.profiler_console.display_findings(findings)
-                elif node.definition.type_name == "console":
+                elif node.definition.type_name in ("console", "log", "inspect", "statistics"):
+                    # Console, Log, Inspect, and Statistics nodes output to console panel
                     console_key = (node_id, "console_output")
                     console_output = self.executor._current_port_values.get(console_key)
                     if console_output:
@@ -320,10 +371,35 @@ class PipelineTab(QWidget):
         self.training_finished.emit()
         self._pipeline_executed = True
         
+        # Check if paused (breakpoint hit)
+        if self.executor.is_paused():
+            self._is_paused = True
+            self.run_button.setIcon(self._pause_icon)
+            self.run_button.setToolTip("Resume Pipeline")
+            pause_node_id = self.executor.get_pause_node_id()
+            if pause_node_id:
+                self.status_message.emit(f"Pipeline paused at breakpoint", False)
+            return
+        
+        # Auto-update breakpoint nodes: change "Stop" to "Ignore" after first run
+        for node in self.node_scene.graph_model.nodes.values():
+            if node.definition.type_name == "breakpoint":
+                if node.properties.get("ignore", "Stop") == "Stop":
+                    node.properties["ignore"] = "Ignore"
+                    # Emit property change to update UI
+                    self.node_scene.properties_changed.emit(node.node_id, dict(node.properties))
+        
         if outcome.success:
             self.status_message.emit("Training completed successfully", True)
         else:
-            self.status_message.emit(f"Training failed: {outcome.message}", False)
+            # Check if it's a pause, not a real error
+            if "paused at breakpoint" in outcome.message.lower():
+                self._is_paused = True
+                self.run_button.setIcon(self._pause_icon)
+                self.run_button.setToolTip("Resume Pipeline")
+                self.status_message.emit("Pipeline paused at breakpoint", False)
+            else:
+                self.status_message.emit(f"Training failed: {outcome.message}", False)
         
         # If we had metrics/artifacts, they would be in results
         # We can emit them if needed for a shared metrics panel if one existed

@@ -570,6 +570,339 @@ class MultiColumnSelectorButton(QPushButton):
         self._popup = popup
 
 
+class StatisticsMethodsSelectorButton(QPushButton):
+    """A button that opens a multi-select popup with categorized statistical methods."""
+    
+    methodsChanged = Signal(str)  # Emits comma-separated method string
+    
+    # Define the statistics methods organized by category
+    STATISTICS_CATEGORIES = {
+        "Central Tendency": ["mean", "median", "mode"],
+        "Dispersion": ["std_dev", "variance", "min", "max", "range"],
+        "Quartiles": ["q1", "q2", "q3", "iqr"],
+        "Shape": ["skewness", "kurtosis"],
+        "Missing": ["count", "null_count", "null_percentage"],
+    }
+    
+    # Human-readable labels for methods
+    METHOD_LABELS = {
+        "mean": "Mean",
+        "median": "Median",
+        "mode": "Mode",
+        "std_dev": "Standard Deviation",
+        "variance": "Variance",
+        "min": "Minimum",
+        "max": "Maximum",
+        "range": "Range",
+        "q1": "Q1 (25th Percentile)",
+        "q2": "Q2 (Median)",
+        "q3": "Q3 (75th Percentile)",
+        "iqr": "IQR (Interquartile Range)",
+        "skewness": "Skewness",
+        "kurtosis": "Kurtosis",
+        "count": "Count",
+        "null_count": "Null Count",
+        "null_percentage": "Null Percentage",
+    }
+    
+    def __init__(self, node_item, prop_key: str, parent=None):
+        super().__init__(parent)
+        self._node_item = node_item
+        self._prop_key = prop_key
+        self._selected_methods: List[str] = []
+        self._popup = None
+        self.clicked.connect(self._show_popup)
+        self._update_display()
+    
+    def _get_global_bottom_left(self) -> QPoint:
+        """Get the global position of the button's bottom-left corner."""
+        from PySide6.QtWidgets import QGraphicsProxyWidget, QGraphicsView
+        
+        proxy = None
+        widget = self.parentWidget()
+        while widget:
+            if isinstance(widget, QGraphicsProxyWidget):
+                proxy = widget
+                break
+            try:
+                proxy = widget.graphicsProxyWidget()
+                if proxy:
+                    break
+            except:
+                pass
+            widget = widget.parentWidget()
+        
+        if proxy and proxy.scene():
+            button_pos_in_proxy = self.mapTo(proxy.widget(), self.rect().bottomLeft())
+            scene_pos = proxy.mapToScene(QPointF(button_pos_in_proxy))
+            views = proxy.scene().views()
+            if views:
+                view = views[0]
+                view_pos = view.mapFromScene(scene_pos)
+                return view.viewport().mapToGlobal(view_pos)
+        
+        return self.mapToGlobal(self.rect().bottomLeft())
+    
+    def setSelectedMethods(self, methods_str: str) -> None:
+        """Set selected methods from comma-separated string."""
+        if methods_str:
+            self._selected_methods = [m.strip() for m in methods_str.split(",") if m.strip()]
+        else:
+            self._selected_methods = []
+        self._update_display()
+    
+    def getSelectedMethods(self) -> str:
+        """Get selected methods as comma-separated string."""
+        return ", ".join(self._selected_methods)
+    
+    def _update_display(self) -> None:
+        """Update button text to show selected methods."""
+        if not self._selected_methods:
+            self.setText("— All Methods —")
+        elif len(self._selected_methods) == 1:
+            label = self.METHOD_LABELS.get(self._selected_methods[0], self._selected_methods[0])
+            self.setText(label)
+        elif len(self._selected_methods) <= 2:
+            labels = [self.METHOD_LABELS.get(m, m) for m in self._selected_methods]
+            self.setText(", ".join(labels))
+        else:
+            self.setText(f"{len(self._selected_methods)} methods selected")
+    
+    def _show_popup(self) -> None:
+        """Show the multi-method selection popup with categories."""
+        popup = QWidget()
+        popup.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint)
+        popup.setStyleSheet("""
+            QWidget {
+                background-color: #252526;
+                border: 1px solid #4a6fa5;
+                border-radius: 4px;
+            }
+        """)
+        
+        layout = QVBoxLayout(popup)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(4)
+        
+        # Title label
+        title_label = QLabel("Select Statistics Methods:")
+        title_label.setStyleSheet("color: #e0e0e0; font-size: 11px; font-weight: bold; border: none;")
+        layout.addWidget(title_label)
+        
+        # Scrollable area for categorized checkboxes
+        from PySide6.QtWidgets import QScrollArea
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(300)
+        scroll.setStyleSheet("""
+            QScrollArea {
+                border: none;
+                background: transparent;
+            }
+            QScrollArea > QWidget > QWidget {
+                background: transparent;
+            }
+        """)
+        
+        checkbox_container = QWidget()
+        checkbox_container.setStyleSheet("background: transparent; border: none;")
+        checkbox_layout = QVBoxLayout(checkbox_container)
+        checkbox_layout.setContentsMargins(0, 0, 0, 0)
+        checkbox_layout.setSpacing(2)
+        
+        all_checkboxes: Dict[str, QCheckBox] = {}
+        category_checkboxes: Dict[str, QCheckBox] = {}
+        
+        # Create checkboxes organized by category
+        for category, methods in self.STATISTICS_CATEGORIES.items():
+            # Category header checkbox (to select/deselect all in category)
+            cat_checkbox = QCheckBox(category)
+            cat_checkbox.setStyleSheet("""
+                QCheckBox {
+                    color: #a0c0e0;
+                    font-size: 11px;
+                    font-weight: bold;
+                    background: transparent;
+                    padding: 6px 4px 2px 4px;
+                    border: none;
+                }
+                QCheckBox:hover {
+                    background-color: #2a2d2e;
+                }
+                QCheckBox::indicator {
+                    width: 14px;
+                    height: 14px;
+                    border: 1px solid #2a2a2a;
+                    border-radius: 2px;
+                    background-color: #1e1e1e;
+                }
+                QCheckBox::indicator:hover {
+                    border-color: #4a6fa5;
+                }
+                QCheckBox::indicator:checked {
+                    background-color: #4a6fa5;
+                    border-color: #4a6fa5;
+                }
+            """)
+            checkbox_layout.addWidget(cat_checkbox)
+            category_checkboxes[category] = cat_checkbox
+            
+            # Method checkboxes (indented)
+            method_cbs_in_category = []
+            for method in methods:
+                method_label = self.METHOD_LABELS.get(method, method)
+                method_checkbox = QCheckBox(f"  {method_label}")
+                method_checkbox.setProperty("method_key", method)
+                method_checkbox.setChecked(method in self._selected_methods or not self._selected_methods)
+                method_checkbox.setStyleSheet("""
+                    QCheckBox {
+                        color: #c0c0c0;
+                        font-size: 10px;
+                        background: transparent;
+                        padding: 3px 4px 3px 16px;
+                        border: none;
+                    }
+                    QCheckBox:hover {
+                        background-color: #2a2d2e;
+                    }
+                    QCheckBox::indicator {
+                        width: 12px;
+                        height: 12px;
+                        border: 1px solid #2a2a2a;
+                        border-radius: 2px;
+                        background-color: #1e1e1e;
+                    }
+                    QCheckBox::indicator:hover {
+                        border-color: #4a6fa5;
+                    }
+                    QCheckBox::indicator:checked {
+                        background-color: #4a6fa5;
+                        border-color: #4a6fa5;
+                    }
+                """)
+                checkbox_layout.addWidget(method_checkbox)
+                all_checkboxes[method] = method_checkbox
+                method_cbs_in_category.append(method_checkbox)
+            
+            # Update category checkbox state based on children
+            def update_category_state(cat_cb, child_cbs):
+                all_checked = all(cb.isChecked() for cb in child_cbs)
+                some_checked = any(cb.isChecked() for cb in child_cbs)
+                cat_cb.setChecked(all_checked)
+                # Could add tristate here if needed
+            
+            # Connect category checkbox to toggle all children
+            def make_category_toggle(cat_cb, child_cbs):
+                def toggle():
+                    checked = cat_cb.isChecked()
+                    for cb in child_cbs:
+                        cb.setChecked(checked)
+                return toggle
+            
+            cat_checkbox.clicked.connect(make_category_toggle(cat_checkbox, method_cbs_in_category))
+            
+            # Connect child checkboxes to update category state
+            def make_child_update(cat_cb, child_cbs):
+                def update():
+                    all_checked = all(cb.isChecked() for cb in child_cbs)
+                    cat_cb.setChecked(all_checked)
+                return update
+            
+            for method_cb in method_cbs_in_category:
+                method_cb.stateChanged.connect(make_child_update(cat_checkbox, method_cbs_in_category))
+            
+            # Set initial category state
+            update_category_state(cat_checkbox, method_cbs_in_category)
+        
+        checkbox_layout.addStretch()
+        scroll.setWidget(checkbox_container)
+        layout.addWidget(scroll)
+        
+        # Button row
+        button_layout = QHBoxLayout()
+        button_layout.setSpacing(8)
+        
+        # Select All / None buttons
+        select_all_btn = QPushButton("All")
+        select_all_btn.setFixedHeight(24)
+        select_all_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2d2d30;
+                border: 1px solid #3e3e42;
+                border-radius: 3px;
+                color: #c0c0c0;
+                font-size: 10px;
+                padding: 2px 8px;
+            }
+            QPushButton:hover {
+                background-color: #3e3e42;
+            }
+        """)
+        
+        def select_all():
+            for cb in all_checkboxes.values():
+                cb.setChecked(True)
+            for cat_cb in category_checkboxes.values():
+                cat_cb.setChecked(True)
+        select_all_btn.clicked.connect(select_all)
+        button_layout.addWidget(select_all_btn)
+        
+        select_none_btn = QPushButton("None")
+        select_none_btn.setFixedHeight(24)
+        select_none_btn.setStyleSheet(select_all_btn.styleSheet())
+        
+        def select_none():
+            for cb in all_checkboxes.values():
+                cb.setChecked(False)
+            for cat_cb in category_checkboxes.values():
+                cat_cb.setChecked(False)
+        select_none_btn.clicked.connect(select_none)
+        button_layout.addWidget(select_none_btn)
+        
+        button_layout.addStretch()
+        
+        # OK button
+        ok_btn = QPushButton("OK")
+        ok_btn.setFixedHeight(26)
+        ok_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4a6fa5;
+                border: none;
+                border-radius: 3px;
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: bold;
+                padding: 4px 16px;
+            }
+            QPushButton:hover {
+                background-color: #5a7fb5;
+            }
+            QPushButton:pressed {
+                background-color: #3a5f95;
+            }
+        """)
+        
+        def on_ok():
+            self._selected_methods = [method for method, cb in all_checkboxes.items() if cb.isChecked()]
+            self._update_display()
+            self.methodsChanged.emit(self.getSelectedMethods())
+            popup.close()
+        
+        ok_btn.clicked.connect(on_ok)
+        button_layout.addWidget(ok_btn)
+        
+        layout.addLayout(button_layout)
+        
+        # Position popup below button
+        global_pos = self._get_global_bottom_left()
+        popup.move(global_pos)
+        popup.setMinimumWidth(max(250, self.width()))
+        popup.adjustSize()
+        popup.show()
+        
+        self._popup = popup
+
+
 # ============================================================================
 # BLENDER-STYLE SLIDER WIDGET
 # A draggable rectangular slider for numeric values
@@ -1999,8 +2332,12 @@ class NodeItem(QGraphicsItem):
             if prop_key == "code":
                 return None
         
-        if prop_key == "columns" and node_type in ("categorical_encoding", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns", "outlier_treatment", "distribution_transform"):
+        if prop_key == "columns" and node_type in ("categorical_encoding", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns", "outlier_treatment", "distribution_transform", "statistics"):
             return self._create_multi_column_selector(prop_key, prop_field, current_value, width)
+        
+        # Statistics methods multi-selector for statistics node
+        if prop_key == "statistics_methods" and node_type == "statistics":
+            return self._create_statistics_methods_selector(prop_key, prop_field, current_value, width)
         
         # Dataset selector dropdown for dataset nodes
         if prop_key == "dataset_id" and node_type in ("dataset", "test_dataset"):
@@ -2286,6 +2623,68 @@ class NodeItem(QGraphicsItem):
             self._emit_property_changed()
         
         selector.columnsChanged.connect(on_changed)
+        layout.addWidget(selector)
+        
+        return container
+    
+    def _create_statistics_methods_selector(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a statistics methods multi-selector for the statistics node."""
+        container = QWidget()
+        container.setFixedHeight(40)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        
+        # Label on top
+        label = QLabel("Statistics Methods")
+        label.setStyleSheet("""
+            QLabel {
+                color: #a0a0a0;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        layout.addWidget(label)
+        
+        # Statistics methods selector button
+        selector = StatisticsMethodsSelectorButton(self, prop_key)
+        selector.setFixedHeight(22)
+        selector.setStyleSheet("""
+            QPushButton {
+                background-color: #1e1e1e;
+                border: 1px solid #2a2a2a;
+                border-radius: 3px;
+                padding: 2px 8px;
+                color: #e0e0e0;
+                font-size: 10px;
+                text-align: left;
+            }
+            QPushButton:hover {
+                border: 1px solid #4a6fa5;
+                background-color: #252525;
+            }
+            QPushButton:pressed {
+                background-color: #1a1a1a;
+            }
+        """)
+        
+        # Set current value
+        if current_value:
+            selector.setSelectedMethods(current_value)
+        
+        # Handle selection change
+        def on_changed(methods_str: str):
+            self.instance.properties[prop_key] = methods_str
+            self._emit_property_changed()
+        
+        selector.methodsChanged.connect(on_changed)
         layout.addWidget(selector)
         
         return container

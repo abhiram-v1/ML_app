@@ -2133,10 +2133,6 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "validation_rules": PropertyField("Validation Rules", "", None, False),
     },
     # Phase 5: Production Features - Debugging & Monitoring
-    "breakpoint": {
-        "condition": PropertyField("Condition (optional)", "", None, False),
-        "enabled": PropertyField("Enabled", "true", ["true", "false"], False),
-    },
     "log": {
         "message": PropertyField("Message", "Data logged", None, False),
         "log_level": PropertyField("Log Level", "INFO", ["DEBUG", "INFO", "WARNING", "ERROR"], False),
@@ -2145,6 +2141,13 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     },
     "inspect": {
         "show_summary": PropertyField("Show Summary", "true", ["true", "false"], False),
+    },
+    "breakpoint": {
+        "ignore": PropertyField("Ignore", "Stop", ["Stop", "Ignore"], False),
+    },
+    "statistics": {
+        "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
+        "statistics_methods": PropertyField("Statistics Methods", ""),  # Comma-separated list, empty = all
     },
     # Phase 5: Production Features - System Integration
     "file_io": {
@@ -2820,6 +2823,11 @@ class PropertiesPanel(QWidget):
         # Special handling for nodes that accept multiple columns via drag-and-drop
         if node.definition.type_name in ("select_columns", "drop_columns", "group_by", "aggregate"):
             self._build_multi_column_node_ui(node, schema)
+            return
+        
+        # Special handling for statistics node
+        if node.definition.type_name == "statistics":
+            self._build_statistics_node_ui(node, schema)
             return
         
         # Get default form layout for backward compatibility
@@ -4136,6 +4144,38 @@ class PropertiesPanel(QWidget):
                 label_text = f"{field.label}{' *' if field.required else ''}"
                 self._add_form_row(form_layout, label_text, editor)
                 self._editors["method"] = editor
+    
+    def _build_statistics_node_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
+        """Build UI for statistics node with column selection."""
+        form_layout = self._get_form_layout("Column Selection")
+        
+        # Multi-column drop widget for selecting numeric columns for statistics
+        columns_drop = MultiColumnDropWidget("Drop numeric columns here for statistics", allow_multiple=True)
+        current_value = node.properties.get("selected_columns", "[]")
+        try:
+            columns_json = json.loads(current_value) if isinstance(current_value, str) else current_value
+            if isinstance(columns_json, list):
+                columns_drop.set_columns([str(c) for c in columns_json])
+        except (json.JSONDecodeError, TypeError):
+            pass
+        
+        def handle_columns_change(columns: list[str]) -> None:
+            if not self._active_node or self._active_node.node_id != node.node_id:
+                return
+            # Store as JSON array
+            node.properties["selected_columns"] = json.dumps(columns)
+            self.properties_changed.emit(node.node_id, dict(node.properties))
+        
+        columns_drop.columns_changed.connect(handle_columns_change)
+        columns_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._add_form_row(form_layout, "Numeric Columns:", columns_drop)
+        self._editors["selected_columns"] = columns_drop
+        
+        # Add info label
+        info_label = QLabel("Note: Only numeric columns will be used for statistics. If no columns are selected, all numeric columns will be analyzed.")
+        info_label.setWordWrap(True)
+        info_label.setStyleSheet("color: #888888; font-size: 10px; padding: 5px;")
+        form_layout.addRow("", info_label)
     
     def _update_filter_condition(self, node: NodeInstance) -> None:
         """Update condition expression from filter components."""

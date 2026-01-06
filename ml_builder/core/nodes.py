@@ -296,6 +296,20 @@ def build_default_registry() -> NodeRegistry:
     )
     registry.register(
         NodeDefinition(
+            type_name="statistics",
+            display_name="Statistics",
+            category="Analysis",
+            inputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[
+                PortSpec("statistics", "any", PortDirection.OUTPUT),
+                PortSpec("console_output", "string", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
             type_name="console",
             display_name="Console",
             category="Debugging",
@@ -1098,19 +1112,6 @@ def build_default_registry() -> NodeRegistry:
     # 5.2 Debugging & Monitoring
     registry.register(
         NodeDefinition(
-            type_name="breakpoint",
-            display_name="Breakpoint",
-            category="Debugging",
-            inputs=[
-                PortSpec("input", "any", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("output", "any", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
             type_name="log",
             display_name="Log",
             category="Debugging",
@@ -1132,6 +1133,19 @@ def build_default_registry() -> NodeRegistry:
             ],
             outputs=[
                 PortSpec("data", "any", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="breakpoint",
+            display_name="Breakpoint",
+            category="Debugging",
+            inputs=[
+                PortSpec("input", "any", PortDirection.INPUT),
+            ],
+            outputs=[
+                PortSpec("output", "any", PortDirection.OUTPUT),
             ],
         )
     )

@@ -248,6 +248,11 @@ class PipelineExecutor:
         self.device: str = "cpu"  # "cpu" or "gpu"
         self.variable_store = VariableStore()
         self.expression_evaluator = ExpressionEvaluator(self.variable_store)
+        # Pause/resume state
+        self._paused = False
+        self._pause_node_id: Optional[str] = None
+        self._pause_state: Optional[Dict[str, Any]] = None
+        self._resume_requested = False
 
     def set_device(self, device: str) -> None:
         """Set the device for training (cpu or gpu)."""
@@ -394,11 +399,24 @@ class PipelineExecutor:
                         node_finish_callback(node_id, False)
                     return ExecutionOutcome(False, f"Unsupported node: {instance.definition.display_name}")
                 
+                # Check if breakpoint paused execution
+                if instance.definition.type_name == "breakpoint" and self._paused:
+                    # Store pause state
+                    self._pause_state = {
+                        "current_node_index": i,
+                        "port_values": port_values.copy(),
+                        "node_id": node_id
+                    }
+                    if status_callback:
+                        status_callback(f"Pipeline paused at breakpoint: {instance.definition.display_name}")
+                    # Return special outcome indicating pause
+                    return ExecutionOutcome(False, "Pipeline paused at breakpoint")
+                
                 for port_name, value in result.outputs.items():
                     port_values[(node_id, port_name)] = value
                     
                 # Store console output in node properties for UI display
-                if instance.definition.type_name == "console" and "console_output" in result.outputs:
+                if instance.definition.type_name in ("console", "log", "inspect", "statistics") and "console_output" in result.outputs:
                     instance.properties["_console_output"] = result.outputs["console_output"]
                     
                 if node_finish_callback:
@@ -883,12 +901,14 @@ class PipelineExecutor:
             return self._exec_retry(instance, inputs)
         if type_name == "validate":
             return self._exec_validate(instance, inputs)
-        if type_name == "breakpoint":
-            return self._exec_breakpoint(instance, inputs)
         if type_name == "log":
             return self._exec_log(instance, inputs)
         if type_name == "inspect":
             return self._exec_inspect(instance, inputs)
+        if type_name == "statistics":
+            return self._exec_statistics(instance, inputs)
+        if type_name == "breakpoint":
+            return self._exec_breakpoint(instance, inputs)
         if type_name == "file_io":
             return self._exec_file_io(instance, inputs)
         if type_name == "database":
@@ -5125,88 +5145,456 @@ class PipelineExecutor:
     
     # Phase 5: Production Features - Debugging & Monitoring
     
-    def _exec_breakpoint(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute Breakpoint node - pauses execution for debugging."""
-        input_data = inputs.get("input")
-        condition = instance.properties.get("condition", "")
-        
-        # Check condition if provided
-        if condition:
-            try:
-                # Evaluate condition using expression evaluator
-                condition_result = self.expression_evaluator.evaluate(
-                    condition,
-                    {"input": input_data, **self.variable_store.get_all()}
-                )
-                if not condition_result:
-                    # Condition not met, continue
-                    return NodeExecutionResult(outputs={"output": input_data})
-            except Exception:
-                # Condition evaluation failed, continue
-                pass
-        
-        # In a real implementation, this would pause execution and wait for user input
-        # For now, we just log and continue
-        if self.status_callback:
-            self.status_callback(f"Breakpoint hit at node {instance.node_id}")
-        
-        return NodeExecutionResult(outputs={"output": input_data})
-    
-
     def _exec_log(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute Log node - logs messages and data."""
+        """Execute Log node - logs messages and data to console panel."""
         data = inputs.get("data")
         message = instance.properties.get("message", "")
         log_level = instance.properties.get("log_level", "INFO")
         log_to_file = instance.properties.get("log_to_file", "false").lower() == "true"
         log_file_path = instance.properties.get("log_file_path", "pipeline.log")
         
-        # Format log message
-        log_message = f"[{log_level}] {message}" if message else f"[{log_level}] Data logged"
+        import datetime
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
         
-        # Log to console
-        print(log_message)
+        # Build console output
+        lines = []
+        log_prefix = f"[{timestamp}] [{log_level}]"
+        
+        if message:
+            lines.append(f"{log_prefix} {message}")
+        else:
+            lines.append(f"{log_prefix} Data logged")
+        
+        # Add data information
         if data is not None:
+            lines.append("")
+            # Handle DataFrame payload
             if isinstance(data, dict) and "data" in data:
-                df = data["data"]
-                if hasattr(df, "shape"):
-                    print(f"  DataFrame shape: {df.shape}")
+                df = data.get("data")
+                if isinstance(df, pd.DataFrame):
+                    lines.append(f">>> DataFrame shape: {df.shape}")
+                    lines.append(f">>> Memory: {df.memory_usage(deep=True).sum() / (1024 * 1024):.2f} MB")
+                    lines.append(f">>> Columns: {len(df.columns)}")
+                    if df.columns.tolist():
+                        cols_preview = ", ".join(df.columns.tolist()[:10])
+                        if len(df.columns) > 10:
+                            cols_preview += f" ... ({len(df.columns) - 10} more)"
+                        lines.append(f">>> Column names: {cols_preview}")
                 else:
-                    print(f"  Data: {type(data)}")
+                    lines.append(f">>> Data type: {type(df).__name__}")
+            elif isinstance(data, pd.DataFrame):
+                lines.append(f">>> DataFrame shape: {data.shape}")
+                lines.append(f">>> Memory: {data.memory_usage(deep=True).sum() / (1024 * 1024):.2f} MB")
+                lines.append(f">>> Columns: {len(data.columns)}")
             else:
-                print(f"  Data: {type(data)}")
+                data_type = type(data).__name__
+                data_str = str(data)
+                if len(data_str) > 100:
+                    data_str = data_str[:97] + "..."
+                lines.append(f">>> Data type: {data_type}")
+                lines.append(f">>> Value: {data_str}")
+        else:
+            lines.append(">>> No data provided")
+        
+        console_output = "\n".join(lines)
+        
+        # Also print to standard output for backward compatibility
+        print(console_output)
         
         # Log to file if requested
         if log_to_file:
             try:
                 with open(log_file_path, "a", encoding="utf-8") as f:
-                    f.write(f"{log_message}\n")
-                    if data is not None:
-                        f.write(f"  Data type: {type(data)}\n")
+                    f.write(console_output + "\n")
             except Exception as e:
                 print(f"Warning: Failed to write to log file: {e}")
         
-        # Pass through data
-        return NodeExecutionResult(outputs={"data": data})
+        # Pass through data and output to console panel
+        return NodeExecutionResult(outputs={
+            "data": data,
+            "console_output": console_output
+        })
     
     def _exec_inspect(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute Inspect node - allows viewing data mid-pipeline."""
+        """Execute Inspect node - provides quick data summary in console panel."""
         data = inputs.get("data")
+        show_summary = instance.properties.get("show_summary", "true").lower() == "true"
         
-        # In a real implementation, this would open a data inspector window
-        # For now, we just log the data summary
-        if self.status_callback:
-            if isinstance(data, dict) and "data" in data:
-                df = data["data"]
-                if hasattr(df, "shape"):
-                    self.status_callback(f"Inspect: DataFrame shape {df.shape}, columns: {list(df.columns)[:5]}...")
+        import datetime
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        
+        lines = []
+        lines.append(f"[{timestamp}] Inspect: Data Summary")
+        lines.append("=" * 60)
+        
+        if data is None:
+            lines.append(">>> No data provided")
+            console_output = "\n".join(lines)
+            return NodeExecutionResult(outputs={
+                "data": data,
+                "console_output": console_output
+            })
+        
+        # Handle DataFrame payload (from dataset nodes)
+        if isinstance(data, dict) and "data" in data:
+            df = data.get("data")
+            dataset_name = data.get("dataset_name", "DataFrame")
+            
+            if isinstance(df, pd.DataFrame):
+                lines.append(f">>> Dataset: {dataset_name}")
+                lines.append(f">>> Shape: ({df.shape[0]} rows, {df.shape[1]} columns)")
+                
+                # Memory usage
+                memory_mb = df.memory_usage(deep=True).sum() / (1024 * 1024)
+                lines.append(f">>> Memory: {memory_mb:.2f} MB")
+                
+                # Column information
+                lines.append("")
+                lines.append(">>> Column Types:")
+                dtype_counts = df.dtypes.value_counts()
+                for dtype, count in dtype_counts.items():
+                    lines.append(f"    {dtype}: {count}")
+                
+                # Missing values
+                missing = df.isnull().sum()
+                total_missing = missing.sum()
+                if total_missing > 0:
+                    lines.append("")
+                    lines.append(f">>> Missing Values: {total_missing} total")
+                    cols_with_missing = missing[missing > 0].head(5)
+                    for col, count in cols_with_missing.items():
+                        pct = (count / len(df)) * 100
+                        lines.append(f"    {col}: {count} ({pct:.1f}%)")
                 else:
-                    self.status_callback(f"Inspect: Data type {type(data)}")
+                    lines.append("")
+                    lines.append(">>> Missing Values: None")
+                
+                # Column names preview
+                lines.append("")
+                lines.append(f">>> Columns ({len(df.columns)}):")
+                cols_list = df.columns.tolist()
+                for i in range(0, min(10, len(cols_list)), 2):
+                    if i + 1 < len(cols_list):
+                        lines.append(f"    {cols_list[i]}, {cols_list[i+1]}")
+                    else:
+                        lines.append(f"    {cols_list[i]}")
+                if len(cols_list) > 10:
+                    lines.append(f"    ... and {len(cols_list) - 10} more")
+                
+                # Sample data
+                if show_summary:
+                    lines.append("")
+                    lines.append(">>> Sample Data (first 3 rows):")
+                    sample_str = df.head(3).to_string(max_cols=6)
+                    for line in sample_str.split("\n"):
+                        lines.append(f"    {line}")
+                
+                # Target column if available
+                target = data.get("target")
+                if target:
+                    lines.append("")
+                    lines.append(f">>> Target Column: {target}")
             else:
-                self.status_callback(f"Inspect: Data type {type(data)}")
+                lines.append(f">>> Data type: {type(df).__name__}")
+                lines.append(f">>> Value: {str(df)[:100]}")
         
-        # Pass through data unchanged
-        return NodeExecutionResult(outputs={"data": data})
+        # Handle direct DataFrame
+        elif isinstance(data, pd.DataFrame):
+            df = data
+            lines.append(f">>> Shape: ({df.shape[0]} rows, {df.shape[1]} columns)")
+            
+            memory_mb = df.memory_usage(deep=True).sum() / (1024 * 1024)
+            lines.append(f">>> Memory: {memory_mb:.2f} MB")
+            
+            lines.append("")
+            lines.append(">>> Column Types:")
+            dtype_counts = df.dtypes.value_counts()
+            for dtype, count in dtype_counts.items():
+                lines.append(f"    {dtype}: {count}")
+            
+            missing = df.isnull().sum().sum()
+            lines.append("")
+            lines.append(f">>> Missing Values: {missing} total")
+            
+            if show_summary:
+                lines.append("")
+                lines.append(">>> Sample Data (first 3 rows):")
+                sample_str = df.head(3).to_string(max_cols=6)
+                for line in sample_str.split("\n"):
+                    lines.append(f"    {line}")
+        
+        # Handle other data types
+        else:
+            data_type = type(data).__name__
+            lines.append(f">>> Data type: {data_type}")
+            
+            if isinstance(data, (list, tuple)):
+                lines.append(f">>> Length: {len(data)}")
+                if len(data) > 0:
+                    lines.append(f">>> First item type: {type(data[0]).__name__}")
+            elif isinstance(data, dict):
+                lines.append(f">>> Keys: {len(data)}")
+                keys_preview = list(data.keys())[:10]
+                lines.append(f">>> Key names: {', '.join(str(k) for k in keys_preview)}")
+                if len(data) > 10:
+                    lines.append(f"    ... and {len(data) - 10} more")
+            else:
+                data_str = str(data)
+                if len(data_str) > 200:
+                    data_str = data_str[:197] + "..."
+                lines.append(f">>> Value: {data_str}")
+        
+        lines.append("=" * 60)
+        console_output = "\n".join(lines)
+        
+        # Pass through data and output to console panel
+        return NodeExecutionResult(outputs={
+            "data": data,
+            "console_output": console_output
+        })
+    
+    def _exec_statistics(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Execute Statistics node - calculates comprehensive statistical measures for selected columns."""
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Statistics node requires dataframe input")
+        
+        df: pd.DataFrame = payload["data"].copy()
+        
+        # Get selected columns from properties (changed from selected_columns to columns)
+        columns_str = instance.properties.get("columns", "")
+        if not columns_str:
+            # If no columns selected, use all numeric columns
+            numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+            selected_columns = numeric_cols
+        else:
+            # Parse comma-separated column names
+            selected_columns = [col.strip() for col in columns_str.split(",") if col.strip()]
+        
+        # Get selected statistics methods (comma-separated list of individual method names)
+        methods_str = instance.properties.get("statistics_methods", "")
+        if not methods_str:
+            # If no methods selected, use all methods
+            selected_methods = [
+                "mean", "median", "mode",  # Central Tendency
+                "std_dev", "variance", "min", "max", "range",  # Dispersion
+                "q1", "q2", "q3", "iqr",  # Quartiles
+                "skewness", "kurtosis",  # Shape
+                "count", "null_count", "null_percentage",  # Missing
+            ]
+        else:
+            # Parse comma-separated method names
+            selected_methods = [m.strip() for m in methods_str.split(",") if m.strip()]
+        
+        # Filter to only numeric columns that exist in dataframe
+        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+        selected_columns = [col for col in selected_columns if col in numeric_cols and col in df.columns]
+        
+        if not selected_columns:
+            # No valid numeric columns selected
+            import datetime
+            timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+            console_output = f"[{timestamp}] Statistics\n>>> No numeric columns selected or available"
+            return NodeExecutionResult(outputs={
+                "statistics": {},
+                "console_output": console_output
+            })
+        
+        # Calculate statistics for each column
+        stats_dict = {}
+        import datetime
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        lines = []
+        lines.append(f"[{timestamp}] Statistics")
+        lines.append("=" * 60)
+        lines.append(f">>> Dataset: {payload.get('dataset_name', 'DataFrame')}")
+        lines.append(f">>> Shape: ({df.shape[0]} rows, {df.shape[1]} columns)")
+        lines.append(f">>> Selected Columns: {len(selected_columns)}")
+        lines.append(f">>> Selected Methods: {len(selected_methods)}")
+        lines.append("")
+        
+        for col in selected_columns:
+            col_data = df[col].dropna()
+            if len(col_data) == 0:
+                continue
+            
+            col_stats = {}
+            
+            # Central Tendency
+            if "mean" in selected_methods:
+                col_stats["mean"] = float(col_data.mean())
+            if "median" in selected_methods:
+                col_stats["median"] = float(col_data.median())
+            if "mode" in selected_methods:
+                mode_result = col_data.mode()
+                col_stats["mode"] = float(mode_result.iloc[0]) if len(mode_result) > 0 else None
+            
+            # Dispersion
+            if "std_dev" in selected_methods:
+                col_stats["std_dev"] = float(col_data.std())
+            if "variance" in selected_methods:
+                col_stats["variance"] = float(col_data.var())
+            if "min" in selected_methods:
+                col_stats["min"] = float(col_data.min())
+            if "max" in selected_methods:
+                col_stats["max"] = float(col_data.max())
+            if "range" in selected_methods:
+                col_stats["range"] = float(col_data.max() - col_data.min())
+            
+            # Quartiles and IQR
+            if "q1" in selected_methods:
+                col_stats["q1"] = float(col_data.quantile(0.25))
+            if "q2" in selected_methods:
+                col_stats["q2"] = float(col_data.quantile(0.50))
+            if "q3" in selected_methods:
+                col_stats["q3"] = float(col_data.quantile(0.75))
+            if "iqr" in selected_methods:
+                col_stats["iqr"] = float(col_data.quantile(0.75) - col_data.quantile(0.25))
+            
+            # Shape (skewness and kurtosis)
+            if "skewness" in selected_methods:
+                try:
+                    if SCIPY_AVAILABLE:
+                        from scipy import stats as scipy_stats
+                        col_stats["skewness"] = float(scipy_stats.skew(col_data))
+                    else:
+                        col_stats["skewness"] = float(col_data.skew()) if hasattr(col_data, 'skew') else None
+                except Exception:
+                    col_stats["skewness"] = None
+            
+            if "kurtosis" in selected_methods:
+                try:
+                    if SCIPY_AVAILABLE:
+                        from scipy import stats as scipy_stats
+                        col_stats["kurtosis"] = float(scipy_stats.kurtosis(col_data))
+                    else:
+                        col_stats["kurtosis"] = float(col_data.kurtosis()) if hasattr(col_data, 'kurtosis') else None
+                except Exception:
+                    col_stats["kurtosis"] = None
+            
+            # Missing value stats
+            if "count" in selected_methods:
+                col_stats["count"] = int(len(col_data))
+            if "null_count" in selected_methods:
+                col_stats["null_count"] = int(df[col].isnull().sum())
+            if "null_percentage" in selected_methods:
+                null_count = int(df[col].isnull().sum())
+                col_stats["null_percentage"] = float((null_count / len(df)) * 100)
+            
+            stats_dict[col] = col_stats
+            
+            # Format console output for this column
+            lines.append(f">>> Column: {col}")
+            
+            # Missing info first
+            if "count" in col_stats or "null_count" in col_stats:
+                count_str = str(col_stats.get('count', 'N/A'))
+                null_str = str(col_stats.get('null_count', 'N/A'))
+                null_pct = col_stats.get('null_percentage', 0)
+                lines.append(f"    Count: {count_str} | Null: {null_str} ({null_pct:.1f}%)")
+                lines.append("")
+            
+            # Central Tendency
+            central_stats = [k for k in ["mean", "median", "mode"] if k in col_stats]
+            if central_stats:
+                lines.append("    Central Tendency:")
+                if "mean" in col_stats:
+                    lines.append(f"      Mean:   {col_stats['mean']:.4f}")
+                if "median" in col_stats:
+                    lines.append(f"      Median: {col_stats['median']:.4f}")
+                if "mode" in col_stats and col_stats['mode'] is not None:
+                    lines.append(f"      Mode:   {col_stats['mode']:.4f}")
+                lines.append("")
+            
+            # Dispersion
+            disp_stats = [k for k in ["std_dev", "variance", "min", "max", "range"] if k in col_stats]
+            if disp_stats:
+                lines.append("    Dispersion:")
+                if "std_dev" in col_stats:
+                    lines.append(f"      Std Dev:  {col_stats['std_dev']:.4f}")
+                if "variance" in col_stats:
+                    lines.append(f"      Variance: {col_stats['variance']:.4f}")
+                if "min" in col_stats and "max" in col_stats:
+                    if "range" in col_stats:
+                        lines.append(f"      Range:    {col_stats['range']:.4f} [{col_stats['min']:.4f} to {col_stats['max']:.4f}]")
+                    else:
+                        lines.append(f"      Min:      {col_stats['min']:.4f}")
+                        lines.append(f"      Max:      {col_stats['max']:.4f}")
+                elif "min" in col_stats:
+                    lines.append(f"      Min:      {col_stats['min']:.4f}")
+                elif "max" in col_stats:
+                    lines.append(f"      Max:      {col_stats['max']:.4f}")
+                lines.append("")
+            
+            # Quartiles
+            quart_stats = [k for k in ["q1", "q2", "q3", "iqr"] if k in col_stats]
+            if quart_stats:
+                lines.append("    Quartiles:")
+                if "iqr" in col_stats and "q1" in col_stats and "q2" in col_stats and "q3" in col_stats:
+                    lines.append(f"      IQR:      {col_stats['iqr']:.4f} [Q1: {col_stats['q1']:.4f}, Q2: {col_stats['q2']:.4f}, Q3: {col_stats['q3']:.4f}]")
+                else:
+                    if "q1" in col_stats:
+                        lines.append(f"      Q1:       {col_stats['q1']:.4f}")
+                    if "q2" in col_stats:
+                        lines.append(f"      Q2:       {col_stats['q2']:.4f}")
+                    if "q3" in col_stats:
+                        lines.append(f"      Q3:       {col_stats['q3']:.4f}")
+                    if "iqr" in col_stats:
+                        lines.append(f"      IQR:      {col_stats['iqr']:.4f}")
+                lines.append("")
+            
+            # Shape
+            shape_stats = [k for k in ["skewness", "kurtosis"] if k in col_stats and col_stats[k] is not None]
+            if shape_stats:
+                lines.append("    Shape:")
+                if "skewness" in col_stats and col_stats["skewness"] is not None:
+                    lines.append(f"      Skewness: {col_stats['skewness']:.4f}")
+                if "kurtosis" in col_stats and col_stats["kurtosis"] is not None:
+                    lines.append(f"      Kurtosis: {col_stats['kurtosis']:.4f}")
+                lines.append("")
+            
+            lines.append("-" * 60)
+            lines.append("")
+        
+        console_output = "\n".join(lines)
+        
+        return NodeExecutionResult(outputs={
+            "statistics": stats_dict,
+            "console_output": console_output
+        })
+    
+    def _exec_breakpoint(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Execute Breakpoint node - pauses pipeline execution if 'Stop' is selected."""
+        input_data = inputs.get("input")
+        ignore_setting = instance.properties.get("ignore", "Stop")
+        
+        # If "Ignore" is set, just pass through
+        if ignore_setting == "Ignore":
+            return NodeExecutionResult(outputs={"output": input_data})
+        
+        # "Stop" is selected - pause execution
+        self._paused = True
+        self._pause_node_id = instance.node_id
+        
+        # Store execution state for resume
+        # Note: The actual pause will be handled in the run() method
+        # This just signals that we should pause
+        
+        return NodeExecutionResult(outputs={"output": input_data})
+    
+    def is_paused(self) -> bool:
+        """Check if pipeline execution is paused."""
+        return self._paused
+    
+    def request_resume(self) -> None:
+        """Request to resume from pause."""
+        self._resume_requested = True
+        self._paused = False
+        self._pause_node_id = None
+    
+    def get_pause_node_id(self) -> Optional[str]:
+        """Get the node ID where execution is paused."""
+        return self._pause_node_id
     
     # Phase 5: Production Features - System Integration
     
