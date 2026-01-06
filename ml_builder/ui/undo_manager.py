@@ -35,6 +35,7 @@ class GraphState:
                     "source_port": conn.source_port,
                     "target_node": conn.target_node,
                     "target_port": conn.target_port,
+                    "joints": list(conn.joints) if hasattr(conn, 'joints') else [],  # Include joints
                 }
                 for conn in self.connections
             ]

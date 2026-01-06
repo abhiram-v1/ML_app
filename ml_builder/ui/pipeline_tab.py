@@ -298,6 +298,12 @@ class PipelineTab(QWidget):
                     console_output = self.executor._current_port_values.get(console_key)
                     if console_output:
                         self.profiler_console.append_text(console_output)
+                elif node.definition.type_name == "data_profiler":
+                    # Data profiler also outputs to console
+                    console_key = (node_id, "console_output")
+                    console_output = self.executor._current_port_values.get(console_key)
+                    if console_output:
+                        self.profiler_console.append_text(console_output)
             
             # Check for model output to enable saving
             if hasattr(self.executor, '_current_port_values'):
@@ -326,7 +332,12 @@ class PipelineTab(QWidget):
     def _on_pipeline_error(self, error: Exception) -> None:
         self.run_button.setEnabled(True)
         self.training_finished.emit()
-        self.status_message.emit(f"Error: {str(error)}", False)
+        error_message = str(error)
+        self.status_message.emit(f"Error: {error_message}", False)
+        
+        # Show message box for critical errors (like missing target selection)
+        if isinstance(error, ValueError) and ("target" in error_message.lower() or "Target" in error_message):
+            QMessageBox.warning(self, "Missing Target Feature", error_message)
 
     def _clear_execution_outlines(self) -> None:
         if self._pipeline_executed:

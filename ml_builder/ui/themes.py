@@ -316,6 +316,17 @@ QTabBar::tab {{
     min-width: 80px;
 }}
 
+QTabBar::close-button {{
+    background-color: transparent;
+    border: none;
+    image: none;
+}}
+
+QTabBar::close-button:hover {{
+    background-color: {colors.background_hover};
+    border-radius: 4px;
+}}
+
 QTabBar::tab:hover {{
     background-color: {colors.background_hover};
     color: {colors.text_primary};

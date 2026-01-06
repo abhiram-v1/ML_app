@@ -494,6 +494,65 @@ class DataLeakageDetector(BaseDetector):
         if len(target_data) == 0:
             return findings
         
+        # Detect problem type for mutual information calculation
+        is_classification = (
+            not pd.api.types.is_numeric_dtype(target_data) or
+            target_data.nunique() <= 20
+        )
+        
+        # Prepare data for mutual information (need numeric features)
+        numeric_features = []
+        feature_names = []
+        for col in df.columns:
+            if col != target_column and pd.api.types.is_numeric_dtype(df[col]):
+                numeric_features.append(col)
+                feature_names.append(col)
+        
+        # Calculate mutual information if we have numeric features
+        mi_scores = {}
+        if len(numeric_features) > 0:
+            try:
+                from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
+                
+                # Prepare feature matrix (align on common indices)
+                X_data = df[numeric_features].copy()
+                y_data = df[target_column].copy()
+                
+                # Remove rows with NaN in target or features
+                valid_mask = ~(X_data.isna().any(axis=1) | y_data.isna())
+                X_clean = X_data[valid_mask]
+                y_clean = y_data[valid_mask]
+                
+                if len(X_clean) > 10:  # Need minimum samples
+                    if is_classification:
+                        # For classification, encode target if needed
+                        if not pd.api.types.is_numeric_dtype(y_clean):
+                            from sklearn.preprocessing import LabelEncoder
+                            le = LabelEncoder()
+                            y_encoded = le.fit_transform(y_clean)
+                        else:
+                            y_encoded = y_clean.values
+                        
+                        mi_values = mutual_info_classif(
+                            X_clean.values, 
+                            y_encoded,
+                            random_state=42,
+                            n_neighbors=min(3, len(X_clean) // 4)  # Adaptive neighbors
+                        )
+                    else:
+                        mi_values = mutual_info_regression(
+                            X_clean.values,
+                            y_clean.values,
+                            random_state=42,
+                            n_neighbors=min(3, len(X_clean) // 4)
+                        )
+                    
+                    # Store MI scores
+                    for i, feature_name in enumerate(feature_names):
+                        mi_scores[feature_name] = float(mi_values[i])
+            except Exception:
+                pass  # Skip MI if calculation fails
+        
         # Check each feature column for leakage
         for col in df.columns:
             if col == target_column:
@@ -538,6 +597,17 @@ class DataLeakageDetector(BaseDetector):
                                     }
                         except Exception:
                             pass
+                    
+                    # 1b. Check mutual information (for numeric features)
+                    if not leakage_type and col in mi_scores:
+                        mi_score = mi_scores[col]
+                        mi_threshold = rules.get("high_mutual_info_threshold", 0.8)
+                        if mi_score >= mi_threshold:
+                            leakage_type = "HIGH_MUTUAL_INFORMATION"
+                            leakage_details = {
+                                "mutual_information": round(mi_score, 4),
+                                "reason": f"Column has very high mutual information ({mi_score:.4f}) with target"
+                            }
             
             # 2. Check for suspicious column names that suggest leakage
             col_lower = col.lower()
@@ -670,6 +740,9 @@ class DataLeakageDetector(BaseDetector):
             elif leakage_type == "HIGH_CORRELATION":
                 severity = Severity.CRITICAL.value
                 summary = f" DATA LEAKAGE: Column '{col}' has very high correlation with target ({details.get('correlation', 'N/A')})"
+            elif leakage_type == "HIGH_MUTUAL_INFORMATION":
+                severity = Severity.CRITICAL.value
+                summary = f" DATA LEAKAGE: Column '{col}' has very high mutual information with target (MI={details.get('mutual_information', 'N/A')})"
             elif leakage_type == "PERFECT_SEPARATION":
                 severity = Severity.CRITICAL.value
                 summary = f" DATA LEAKAGE: Column '{col}' perfectly separates target classes"
@@ -759,6 +832,7 @@ class DataProfiler:
             "data_leakage_detection": {
                 "enabled": True,
                 "high_correlation_threshold": 0.95,
+                "high_mutual_info_threshold": 0.8,
                 "perfect_separation_threshold": 0.95,
             },
         }

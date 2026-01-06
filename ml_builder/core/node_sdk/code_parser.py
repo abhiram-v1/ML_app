@@ -3,6 +3,10 @@ Code Parser for Python Code Nodes
 
 Parses user code to extract inputs, outputs, and parameters for in-place transformation.
 This is a lightweight parser that runs on every code change to update the node's ports and controls.
+
+Supports two syntaxes:
+1. Function/Class-based (new, recommended): Uses proper Python functions/classes
+2. Comment-based (legacy): Uses # @input, # @output, # @param comments
 """
 
 from __future__ import annotations
@@ -12,19 +16,36 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+# Import the new function-based parser
+from .function_parser import parse_function_based_code
+
 
 def parse_code_annotations(code: str) -> Dict[str, Any]:
     """
     Parse code to extract node metadata from annotations.
     
-    Supported annotations:
+    First tries to parse as function/class-based syntax (new, recommended).
+    Falls back to comment-based syntax (legacy) if no function/class found.
+    
+    Function-based syntax:
+        from ml_builder.core.node_sdk import Node, Input, Output, Slider
+        
+        class MyNode(Node):
+            __node_name__ = "My Custom Node"
+            train = Input(type="dataframe")
+            n_clusters = Slider(min=2, max=20, default=3)
+            output = Output(type="model")
+            
+            def run(self, train, n_clusters=3):
+                # code here
+                return model
+    
+    Comment-based syntax (legacy):
         # @node_name: My Custom Node
         # @category: Machine Learning
         # @input: name type [required]
         # @output: name type
         # @param: name slider|min|max|step|default|label
-        # @param: name checkbox|default|label
-        # @param: name dropdown|opt1,opt2,opt3|default|label
     
     Args:
         code: Python source code
@@ -36,17 +57,35 @@ def parse_code_annotations(code: str) -> Dict[str, Any]:
             - inputs: List of {name, type, required}
             - outputs: List of {name, type}
             - parameters: List of {name, type, ...}
+            - code_body: The actual execution code (if function-based)
+            - is_function_based: Whether function-based syntax was used
     """
+    if not code:
+        return {
+            "node_name": None,
+            "category": None,
+            "inputs": [],
+            "outputs": [],
+            "parameters": [],
+            "code_body": None,
+            "is_function_based": False,
+        }
+    
+    # Try function-based parsing first (new syntax)
+    func_result = parse_function_based_code(code)
+    if func_result.get("is_function_based"):
+        return func_result
+    
+    # Fall back to comment-based parsing (legacy)
     result = {
         "node_name": None,
         "category": None,
         "inputs": [],
         "outputs": [],
         "parameters": [],
+        "code_body": None,
+        "is_function_based": False,
     }
-    
-    if not code:
-        return result
     
     # Parse line by line for annotations
     for line in code.split('\n'):

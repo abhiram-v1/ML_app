@@ -149,6 +149,10 @@ def execute_sdk_node(
     # Combine input values and control values
     run_kwargs: Dict[str, Any] = {}
     
+    # Track original payloads for metadata passthrough
+    # This allows SDK nodes to inherit metadata from inputs for seamless integration
+    original_payloads: Dict[str, Dict[str, Any]] = {}
+    
     # Add input values
     # Handle dataframe inputs specially - extract data from payload dict if needed
     for input_name, input_def in context.metadata.get("inputs", {}).items():
@@ -167,6 +171,8 @@ def execute_sdk_node(
                 
                 if input_def.type == "dataframe" or is_data_object:
                     run_kwargs[input_name] = data_obj
+                    # Store original payload for metadata passthrough
+                    original_payloads[input_name] = value
                 else:
                     run_kwargs[input_name] = value
             else:
@@ -189,10 +195,26 @@ def execute_sdk_node(
         # Process the result
         outputs = context.metadata.get("outputs", {})
         
+        # Determine inherited metadata from the first dataframe input payload
+        inherited_metadata = {}
+        for payload in original_payloads.values():
+            if isinstance(payload, dict):
+                inherited_metadata = {
+                    "target": payload.get("target"),
+                    "problem_type": payload.get("problem_type"),
+                    "dataset_id": payload.get("dataset_id"),
+                    "dataset_name": payload.get("dataset_name"),
+                    "raw_schema": payload.get("raw_schema"),
+                    "preprocessors": payload.get("preprocessors", []),
+                }
+                break
+        
         if len(outputs) == 1:
             # Single output: result is the value directly
             output_name = list(outputs.keys())[0]
-            return True, {output_name: result}, None
+            output_def = list(outputs.values())[0]
+            wrapped_result = _wrap_output_value(result, output_def, inherited_metadata)
+            return True, {output_name: wrapped_result}, None
         
         elif len(outputs) > 1:
             # Multiple outputs: result must be a dict
@@ -202,12 +224,12 @@ def execute_sdk_node(
                     f"{type(result).__name__} instead of dict"
                 )
             
-            # Validate all outputs are present
+            # Validate all outputs are present and wrap them appropriately
             output_dict: Dict[str, Any] = {}
-            for output_name in outputs.keys():
+            for output_name, output_def in outputs.items():
                 if output_name not in result:
                     return False, None, f"Missing output '{output_name}' in return value"
-                output_dict[output_name] = result[output_name]
+                output_dict[output_name] = _wrap_output_value(result[output_name], output_def, inherited_metadata)
             
             return True, output_dict, None
         
@@ -218,6 +240,104 @@ def execute_sdk_node(
     except Exception as e:
         # Capture any execution error
         return False, None, f"Execution error: {str(e)}"
+
+
+def _wrap_output_value(value: Any, output_def: Any, inherited_metadata: Dict[str, Any]) -> Any:
+    """
+    Wrap an output value in the appropriate payload format for seamless integration
+    with built-in nodes.
+    
+    Built-in nodes expect:
+    - DataFrame outputs: {"data": df, "target": ..., "problem_type": ..., ...}
+    - Model outputs: {"estimator": model, "y_pred": ..., ...}
+    - Other types: passed through as-is
+    
+    Args:
+        value: The raw output value from the SDK node
+        output_def: The Output definition (has .type attribute)
+        inherited_metadata: Metadata inherited from input payloads
+        
+    Returns:
+        The wrapped value in the appropriate format
+    """
+    output_type = getattr(output_def, "type", "any")
+    
+    # Check if value is a DataFrame or Series
+    is_dataframe = hasattr(value, "iloc") and hasattr(value, "columns")  # DataFrame
+    is_series = hasattr(value, "iloc") and not hasattr(value, "columns")  # Series
+    is_ndarray = hasattr(value, "shape") and hasattr(value, "dtype") and not (is_dataframe or is_series)
+    
+    # DataFrame output: wrap in payload format
+    if output_type == "dataframe" or (output_type == "any" and is_dataframe):
+        if is_dataframe:
+            # Already a DataFrame - wrap it
+            return {
+                "data": value,
+                "target": inherited_metadata.get("target"),
+                "problem_type": inherited_metadata.get("problem_type"),
+                "dataset_id": inherited_metadata.get("dataset_id"),
+                "dataset_name": inherited_metadata.get("dataset_name"),
+                "raw_schema": inherited_metadata.get("raw_schema"),
+                "preprocessors": inherited_metadata.get("preprocessors", []),
+            }
+        elif isinstance(value, dict) and "data" in value:
+            # Already wrapped - pass through but merge metadata
+            merged = {**inherited_metadata, **value}
+            return merged
+        else:
+            # Not a DataFrame but typed as one - pass through
+            return value
+    
+    # Model output: ensure it has proper structure
+    elif output_type == "model":
+        if isinstance(value, dict):
+            # Already a dict - ensure required fields are present
+            if "estimator" not in value and hasattr(value.get("model"), "fit"):
+                # User returned {"model": sklearn_model, ...} - normalize
+                value["estimator"] = value.pop("model", None)
+            
+            # Merge inherited metadata if not present
+            if "problem_type" not in value:
+                value["problem_type"] = inherited_metadata.get("problem_type")
+            if "dataset_id" not in value:
+                value["dataset_id"] = inherited_metadata.get("dataset_id")
+            if "dataset_name" not in value:
+                value["dataset_name"] = inherited_metadata.get("dataset_name")
+            if "raw_schema" not in value:
+                value["raw_schema"] = inherited_metadata.get("raw_schema")
+                
+            return value
+        elif hasattr(value, "fit"):  # Looks like a sklearn-like model
+            # Wrap bare model in payload format
+            return {
+                "estimator": value,
+                "problem_type": inherited_metadata.get("problem_type"),
+                "dataset_id": inherited_metadata.get("dataset_id"),
+                "dataset_name": inherited_metadata.get("dataset_name"),
+                "raw_schema": inherited_metadata.get("raw_schema"),
+            }
+        else:
+            return value
+    
+    # Any type: check if it looks like a DataFrame and wrap it
+    elif output_type == "any":
+        if is_dataframe:
+            return {
+                "data": value,
+                "target": inherited_metadata.get("target"),
+                "problem_type": inherited_metadata.get("problem_type"),
+                "dataset_id": inherited_metadata.get("dataset_id"),
+                "dataset_name": inherited_metadata.get("dataset_name"),
+                "raw_schema": inherited_metadata.get("raw_schema"),
+                "preprocessors": inherited_metadata.get("preprocessors", []),
+            }
+        else:
+            # Pass through as-is
+            return value
+    
+    # Other types: pass through
+    else:
+        return value
 
 
 def validate_sdk_inputs(

@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTabWidget,
     QSpinBox,
+    QSlider,
     QSplitter,
     QTableView,
     QTextEdit,
@@ -1576,14 +1577,20 @@ class PropertyField:
     default: str
     options: Optional[list[str]] = None
     required: bool = False
+    property_type: str = "text"  # "text", "column", "number", "boolean", "json", "slider"
+    # Slider configuration (only used when property_type="slider")
+    slider_min: float = 0
+    slider_max: float = 100
+    slider_step: float = 1
+    slider_decimals: int = 0
 
 
 PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     "dataset": {
         # Select a dataset reference; target is no longer chosen here
         "dataset_id": PropertyField("Dataset", "", None, True),
-        # Optional limits for quick sampling; defaults to full dataset
-        "row_limit": PropertyField("Row Limit", "0"),
+        # Row limit - 0 means all rows, otherwise limit to N rows
+        "row_limit": PropertyField("Row Limit", "0", None, False, "slider", 0, 100000, 100, 0),
     },
     "save_dataset": {
         "dataset_name": PropertyField("Dataset Name", "Preprocessed Dataset", None, True),
@@ -1696,14 +1703,14 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     },
     "random_forest": {
         "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
-        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "n_estimators": PropertyField("Trees", "200"),
         "max_depth": PropertyField("Max Depth", "", None, True),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "svm": {
         "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
-        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "kernel": PropertyField("Kernel", "rbf", ["rbf", "linear", "poly", "sigmoid"]),
         "c": PropertyField("C (Regularization)", "1.0"),
         "gamma": PropertyField("Gamma", "scale", ["scale", "auto"]),
@@ -1711,14 +1718,14 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "logistic_regression": {
-        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "c": PropertyField("C (Regularization)", "1.0"),
         "max_iter": PropertyField("Max Iterations", "1000"),
         "random_state": PropertyField("Random State", "42"),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "linear_regression": {
-        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "degree": PropertyField("Degree", "1", None, False),
         "solver": PropertyField(
             "Solver",
@@ -1757,7 +1764,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     },
     "gradient_boosting": {
         "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
-        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False),
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "n_estimators": PropertyField("Estimators", "100"),
         "learning_rate": PropertyField("Learning Rate", "0.1"),
         "max_depth": PropertyField("Max Depth", "3"),
@@ -1765,17 +1772,20 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "adaboost": {
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "n_estimators": PropertyField("Estimators", "50"),
         "learning_rate": PropertyField("Learning Rate", "1.0"),
         "random_state": PropertyField("Random State", "42"),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "knn": {
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "n_neighbors": PropertyField("Number of Neighbors", "5"),
         "weights": PropertyField("Weights", "uniform", ["uniform", "distance"]),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "naive_bayes": {
+        "target_column": PropertyField("Target Column (optional, auto from dataset)", "", None, False, "column"),
         "alpha": PropertyField("Alpha (Smoothing)", "1.0"),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
@@ -1809,9 +1819,11 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "precision", "recall", "f1", "r2", "mse"]),
     },
     "xgboost": {
-        "n_estimators": PropertyField("Number of Estimators", "100"),
-        "max_depth": PropertyField("Max Depth", "6"),
-        "learning_rate": PropertyField("Learning Rate", "0.1"),
+        "regression": PropertyField("Regression (uncheck for Classification)", "false", ["true", "false"], False),
+        "target_column": PropertyField("Target Column", "", None, False, "column"),
+        "n_estimators": PropertyField("Number of Estimators", "100", None, False, "slider", 10, 1000, 10, 0),
+        "max_depth": PropertyField("Max Depth", "6", None, False, "slider", 1, 20, 1, 0),
+        "learning_rate": PropertyField("Learning Rate", "0.1", None, False, "slider", 0.01, 1.0, 0.01, 2),
         "random_state": PropertyField("Random State", "42"),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
@@ -1826,16 +1838,20 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         # No properties needed - uses inputs
     },
     "lightgbm": {
-        "n_estimators": PropertyField("Number of Estimators", "100"),
-        "max_depth": PropertyField("Max Depth", "-1"),
-        "learning_rate": PropertyField("Learning Rate", "0.1"),
+        "regression": PropertyField("Regression (uncheck for Classification)", "false", ["true", "false"], False),
+        "target_column": PropertyField("Target Column", "", None, False, "column"),
+        "n_estimators": PropertyField("Number of Estimators", "100", None, False, "slider", 10, 1000, 10, 0),
+        "max_depth": PropertyField("Max Depth", "-1", None, False, "slider", -1, 20, 1, 0),
+        "learning_rate": PropertyField("Learning Rate", "0.1", None, False, "slider", 0.01, 1.0, 0.01, 2),
         "random_state": PropertyField("Random State", "42"),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
     "catboost": {
-        "n_estimators": PropertyField("Number of Estimators", "100"),
-        "max_depth": PropertyField("Max Depth", "6"),
-        "learning_rate": PropertyField("Learning Rate", "0.1"),
+        "regression": PropertyField("Regression (uncheck for Classification)", "false", ["true", "false"], False),
+        "target_column": PropertyField("Target Column", "", None, False, "column"),
+        "n_estimators": PropertyField("Number of Estimators", "100", None, False, "slider", 10, 1000, 10, 0),
+        "max_depth": PropertyField("Max Depth", "6", None, False, "slider", 1, 16, 1, 0),
+        "learning_rate": PropertyField("Learning Rate", "0.1", None, False, "slider", 0.01, 1.0, 0.01, 2),
         "random_state": PropertyField("Random State", "42"),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
     },
@@ -2196,6 +2212,163 @@ class ResponsiveLineEdit(QLineEdit):
         self._update_tooltip()
 
 
+class SliderWithEdit(QWidget):
+    """A slider widget that supports double-click to manually enter a number.
+    
+    Shows only the slider by default. Double-click on the value label to 
+    enter a custom number directly.
+    """
+    valueChanged = Signal(float)
+    
+    def __init__(self, min_val: float = 0, max_val: float = 100, default_val: float = 50, 
+                 step: float = 1, decimals: int = 0, parent=None) -> None:
+        super().__init__(parent)
+        self._decimals = decimals
+        self._step = step
+        self._min = min_val
+        self._max = max_val
+        self._value = default_val
+        
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        
+        # Create slider
+        self._slider = QSlider(Qt.Horizontal)
+        scale = 10 ** decimals
+        self._slider.setRange(int(min_val * scale), int(max_val * scale))
+        self._slider.setSingleStep(int(step * scale))
+        self._slider.setValue(int(default_val * scale))
+        self._slider.setMinimumWidth(80)
+        
+        # Value label (clickable to edit) - shows current value
+        self._value_label = QPushButton()
+        self._value_label.setFixedWidth(55)
+        self._update_label()
+        self._value_label.setCursor(Qt.IBeamCursor)
+        self._value_label.setToolTip("Double-click to enter value manually")
+        
+        # Hidden line edit for manual entry
+        self._edit = QLineEdit()
+        self._edit.setFixedWidth(55)
+        self._edit.setVisible(False)
+        self._edit.setAlignment(Qt.AlignCenter)
+        
+        # Style
+        self._slider.setStyleSheet("""
+            QSlider::groove:horizontal {
+                border: 1px solid #3e3e42;
+                height: 4px;
+                background: #2d2d30;
+                border-radius: 2px;
+            }
+            QSlider::handle:horizontal {
+                background: #007acc;
+                border: 1px solid #005a9e;
+                width: 12px;
+                margin: -4px 0;
+                border-radius: 6px;
+            }
+            QSlider::handle:horizontal:hover {
+                background: #1e90ff;
+            }
+        """)
+        self._value_label.setStyleSheet("""
+            QPushButton {
+                background: #2d2d30;
+                color: #cccccc;
+                border: 1px solid #3e3e42;
+                border-radius: 3px;
+                padding: 2px 4px;
+                font-size: 11px;
+            }
+            QPushButton:hover {
+                background: #3e3e42;
+                border-color: #007acc;
+            }
+        """)
+        self._edit.setStyleSheet("""
+            QLineEdit {
+                background: #1e1e1e;
+                color: #ffffff;
+                border: 1px solid #007acc;
+                border-radius: 3px;
+                padding: 2px 4px;
+                font-size: 11px;
+            }
+        """)
+        
+        layout.addWidget(self._slider, 1)
+        layout.addWidget(self._value_label, 0)
+        layout.addWidget(self._edit, 0)
+        
+        # Connect signals
+        self._slider.valueChanged.connect(self._on_slider_change)
+        self._value_label.clicked.connect(self._show_edit)
+        self._edit.editingFinished.connect(self._on_edit_finished)
+        self._edit.returnPressed.connect(self._on_edit_finished)
+        self._updating = False
+    
+    def _update_label(self) -> None:
+        """Update the value label text."""
+        if self._decimals > 0:
+            self._value_label.setText(f"{self._value:.{self._decimals}f}")
+        else:
+            self._value_label.setText(str(int(self._value)))
+    
+    def _on_slider_change(self, value: int) -> None:
+        if self._updating:
+            return
+        self._updating = True
+        scale = 10 ** self._decimals
+        self._value = value / scale
+        self._update_label()
+        self.valueChanged.emit(self._value)
+        self._updating = False
+    
+    def _show_edit(self) -> None:
+        """Show the edit field for manual entry."""
+        self._value_label.setVisible(False)
+        self._edit.setVisible(True)
+        if self._decimals > 0:
+            self._edit.setText(f"{self._value:.{self._decimals}f}")
+        else:
+            self._edit.setText(str(int(self._value)))
+        self._edit.selectAll()
+        self._edit.setFocus()
+    
+    def _on_edit_finished(self) -> None:
+        """Handle manual entry completion."""
+        try:
+            new_value = float(self._edit.text())
+            new_value = max(self._min, min(self._max, new_value))  # Clamp to range
+            self._value = new_value
+            scale = 10 ** self._decimals
+            self._updating = True
+            self._slider.setValue(int(new_value * scale))
+            self._updating = False
+            self._update_label()
+            self.valueChanged.emit(self._value)
+        except ValueError:
+            pass  # Invalid input, keep old value
+        
+        self._edit.setVisible(False)
+        self._value_label.setVisible(True)
+    
+    def value(self) -> float:
+        """Get current value."""
+        return self._value
+    
+    def setValue(self, value: float) -> None:
+        """Set current value."""
+        self._updating = True
+        self._value = value
+        scale = 10 ** self._decimals
+        self._slider.setValue(int(value * scale))
+        self._update_label()
+        self._updating = False
+
+
 class CollapsibleGroupBox(QGroupBox):
     """Group box that can be collapsed/expanded like Unity Inspector sections."""
     def __init__(self, title: str = "", parent=None) -> None:
@@ -2520,19 +2693,40 @@ class PropertiesPanel(QWidget):
         rows, cols = ref.dataframe.shape
         shape_label.setText(f"Rows: {rows} , Cols: {cols}")
         
-        # Set spinner max to dataset row count and default value to full dataset
+        # Set spinner max to dataset row count (allow 0 for "all rows")
         row_limit_spin.blockSignals(True)
-        row_limit_spin.setRange(1, max(1, rows))
+        
+        # Get current value - prefer the spinbox's current value if user is editing, otherwise use saved property
+        current_spinbox_value = row_limit_spin.value()
         try:
-            current_limit = int(node.properties.get("row_limit", "0") or 0)
+            saved_limit = int(node.properties.get("row_limit", "0") or 0)
         except (ValueError, TypeError):
-            current_limit = 0
-        if current_limit <= 0 or current_limit > rows:
-            current_limit = rows
-        row_limit_spin.setValue(current_limit)
+            saved_limit = 0
+        
+        # Use the spinbox value if it's valid, otherwise use saved value
+        # This preserves user's input while they're editing
+        if 0 <= current_spinbox_value <= rows:
+            current_limit = current_spinbox_value
+        elif 0 <= saved_limit <= rows:
+            current_limit = saved_limit
+        else:
+            # Only auto-set if both values are invalid
+            if saved_limit < 0 or saved_limit > rows:
+                current_limit = 0  # Default to 0 (all rows) if invalid
+            else:
+                current_limit = saved_limit
+        
+        # Update the range to match dataset size
+        row_limit_spin.setRange(0, max(1, rows))
+        
+        # Only update the spinbox value if it's different and invalid, to avoid disrupting user input
+        if current_spinbox_value < 0 or current_spinbox_value > rows:
+            row_limit_spin.setValue(current_limit)
+        # If current spinbox value is valid, keep it (don't change it)
+        
         row_limit_spin.blockSignals(False)
         
-        # Persist the adjusted value
+        # Persist the current valid value
         node.properties["row_limit"] = str(current_limit)
 
     def bind_node(self, node: Optional[NodeInstance]) -> None:
@@ -2586,9 +2780,14 @@ class PropertiesPanel(QWidget):
             row_limit_spin.setRange(0, 1_000_000_000)
             # Initialize using helper to respect dataset size
             self._update_dataset_limits_and_shape(node, row_limit_spin, shape_label, node.properties.get("dataset_id", ""))
-            row_limit_spin.valueChanged.connect(
-                lambda val: self._update_property_and_emit(node, "row_limit", str(val))
-            )
+            def handle_row_limit_change(val: int) -> None:
+                """Handle row limit change - update property without triggering automatic reset."""
+                if not self._active_node or self._active_node.node_id != node.node_id:
+                    return
+                node.properties["row_limit"] = str(val)
+                self.properties_changed.emit(node.node_id, dict(node.properties))
+            
+            row_limit_spin.valueChanged.connect(handle_row_limit_change)
             self._add_form_row(form_layout, "Row Limit (0 = all):", row_limit_spin)
             self._editors["row_limit"] = row_limit_spin
             return
@@ -2607,6 +2806,15 @@ class PropertiesPanel(QWidget):
         # Special handling for linear regression node (dynamic display name and conditional properties)
         if node.definition.type_name == "linear_regression":
             self._build_linear_regression_ui(node, schema)
+            return
+        
+        # Special handling for algorithm nodes (use _build_algorithm_node_ui for proper checkbox handling)
+        algorithm_nodes = [
+            "random_forest", "svm", "logistic_regression", "gradient_boosting", 
+            "adaboost", "knn", "naive_bayes", "kmeans", "xgboost", "lightgbm", "catboost"
+        ]
+        if node.definition.type_name in algorithm_nodes:
+            self._build_algorithm_node_ui(node, schema)
             return
         
         # Special handling for nodes that accept multiple columns via drag-and-drop
@@ -2947,6 +3155,62 @@ class PropertiesPanel(QWidget):
                 continue
             
             current_value = node.properties.get(key, field.default)
+            
+            # Handle Column Selection Header
+            if field.property_type == "column" or key == "target_column":
+                editor = QComboBox()
+                editor.addItem("-- Select Column --", "")
+                available_columns = self._get_available_columns(node)
+                
+                # Add columns
+                for col in available_columns:
+                    editor.addItem(col, col)
+                
+                # Set current value
+                index = editor.findData(current_value)
+                if index >= 0:
+                    editor.setCurrentIndex(index)
+                else:
+                    # If value exists but not in columns (e.g. dynamic content changed), add it momentarily or keep at 0
+                    if current_value:
+                        editor.addItem(f"{current_value} (Missing)", current_value)
+                        editor.setCurrentIndex(editor.count() - 1)
+                        
+                editor.currentTextChanged.connect(lambda value, key=key, w=editor: self._handle_choice_change(key, w.currentData()))
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors[key] = editor
+                continue
+            
+            # Handle slider property type
+            if field.property_type == "slider":
+                try:
+                    current_float = float(current_value) if current_value else float(field.default)
+                except (ValueError, TypeError):
+                    current_float = float(field.default)
+                
+                editor = SliderWithEdit(
+                    min_val=field.slider_min,
+                    max_val=field.slider_max,
+                    default_val=current_float,
+                    step=field.slider_step,
+                    decimals=field.slider_decimals
+                )
+                
+                def on_slider_change(value, key=key, decimals=field.slider_decimals):
+                    if decimals > 0:
+                        self._handle_choice_change(key, str(value))
+                    else:
+                        self._handle_choice_change(key, str(int(value)))
+                
+                editor.valueChanged.connect(on_slider_change)
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors[key] = editor
+                continue
+
             if field.options:
                 editor = QComboBox()
                 editor.addItems(field.options)

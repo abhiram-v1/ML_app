@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 class PortDirection(Enum):
@@ -211,11 +211,13 @@ class NodeInstance:
 
 
 @dataclass
+@dataclass
 class Connection:
     source_node: str
     source_port: str
     target_node: str
     target_port: str
+    joints: List[Tuple[float, float]] = field(default_factory=list)  # Joint positions as (x, y) tuples in scene coordinates
 
 
 class NodeRegistry:
@@ -708,7 +710,7 @@ def build_default_registry() -> NodeRegistry:
             display_name="Saved Model",
             category="Models",
             inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
-            outputs=[PortSpec("predictions", "predictions", PortDirection.OUTPUT)],
+            outputs=[PortSpec("dataframe", "dataframe", PortDirection.OUTPUT)],
         )
     )
 
@@ -1393,7 +1395,7 @@ def build_sandbox_registry() -> NodeRegistry:
             display_name="Saved Model",
             category="Models",
             inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
-            outputs=[PortSpec("predictions", "predictions", PortDirection.OUTPUT)],
+            outputs=[PortSpec("dataframe", "dataframe", PortDirection.OUTPUT)],
         )
     )
     registry.register(

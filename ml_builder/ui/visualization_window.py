@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QFormLayout, QSlider, QApplication
 )
 from PySide6.QtCore import Qt, QTimer, QPoint, Signal, QSize, QEvent
-from PySide6.QtGui import QMouseEvent, QKeyEvent, QColor
+from PySide6.QtGui import QMouseEvent, QKeyEvent, QColor, QIcon
 
 from ..core.graph_manager import GraphManager
 from ..core.cpp_viz_bindings import CPP_VIZ_AVAILABLE
@@ -326,23 +326,26 @@ class DraggableGraphContainer(QFrame):
         title_label.setWordWrap(True)
         header.addWidget(title_label, 1)
         
-        close_btn = QPushButton("×")
+        # Load close icon
+        from pathlib import Path
+        close_icon_path = Path(__file__).parent / "icons" / "close.svg"
+        close_icon = QIcon(str(close_icon_path)) if close_icon_path.exists() else QIcon()
+        
+        close_btn = QPushButton()
+        close_btn.setIcon(close_icon)
+        close_btn.setIconSize(QSize(16, 16))
         close_btn.setFixedSize(24, 24)
         close_btn.setStyleSheet("""
             QPushButton {
-                background-color: #3e3e42;
-                color: #cccccc;
+                background-color: transparent;
                 border: none;
                 border-radius: 4px;
-                font-size: 16px;
-                font-weight: bold;
             }
             QPushButton:hover {
-                background-color: #d32f2f;
-                color: #ffffff;
+                background-color: #3e3e42;
             }
             QPushButton:pressed {
-                background-color: #b71c1c;
+                background-color: #2d2d30;
             }
         """)
         close_btn.setToolTip("Close graph")

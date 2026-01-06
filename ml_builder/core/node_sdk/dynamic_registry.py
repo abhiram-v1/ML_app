@@ -26,7 +26,153 @@ class DynamicNodeRegistry:
         self.registry = registry
         self._generated_nodes: Dict[str, Type[Node]] = {}
         self._node_code_map: Dict[str, str] = {}  # node_id -> code hash
+        self._custom_nodes_file = Path.home() / ".aurora_ml" / "custom_nodes.json"
+        
+        # Load persisted nodes on startup
+        self.load_custom_nodes()
     
+    def save_custom_node(self, name: str, code: str) -> Optional[NodeDefinition]:
+        """
+        Save a custom node permanently to disk and register it.
+        
+        Args:
+            name: User-friendly name for the node
+            code: The Python code
+            
+        Returns:
+            The new NodeDefinition if successful
+        """
+        import json
+        import re
+        
+        # Generate a safe type name
+        safe_name = re.sub(r'[^a-zA-Z0-9_]', '_', name.lower())
+        type_name = f"custom_{safe_name}"
+        
+        # 1. Register in current session
+        try:
+            # Analyze code and generate node class
+            class_code, metadata = analyze_code_to_node(code)
+            
+            # Override metadata
+            metadata["node_name"] = name
+            metadata["category"] = "Custom Nodes"  # Force category
+            
+            # Compile and execute
+            node_class = self._compile_node_class(class_code, type_name)
+            
+            if node_class:
+                # Register the node
+                definition = sdk_node_to_definition(node_class)
+                definition.type_name = type_name
+                definition.display_name = name
+                definition.category = "Custom Nodes"
+                self.registry.register(definition)
+                
+                # Store class mapping (using type_name as key for custom nodes)
+                self._generated_nodes[type_name] = node_class
+                
+                # Generate and merge property schema for UI
+                try:
+                    from .ui_generator import generate_property_schema
+                    from ...ui.widgets import PROPERTY_SCHEMAS
+                    schema = generate_property_schema(definition)
+                    if schema:
+                        PROPERTY_SCHEMAS[type_name] = schema
+                except (ImportError, Exception):
+                    # Silently fail if UI widgets aren't available
+                    pass
+                
+                # 2. Save to disk
+                self._persist_node_to_disk(type_name, name, code)
+                
+                return definition
+                
+        except Exception as e:
+            print(f"Error saving custom node: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+            
+        return None
+
+    def _persist_node_to_disk(self, type_name: str, name: str, code: str) -> None:
+        """Save node definition to JSON file."""
+        import json
+        
+        data = {}
+        if self._custom_nodes_file.exists():
+            try:
+                with open(self._custom_nodes_file, 'r') as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        
+        data[type_name] = {
+            "name": name,
+            "code": code,
+            "updated_at": str(importlib.util.sys.modules['datetime'].datetime.now()) if 'datetime' in importlib.util.sys.modules else ""
+        }
+        
+        # Ensure dir exists
+        self._custom_nodes_file.parent.mkdir(parents=True, exist_ok=True)
+        
+        with open(self._custom_nodes_file, 'w') as f:
+            json.dump(data, f, indent=2)
+            
+    def load_custom_nodes(self) -> None:
+        """Load and register all custom nodes from disk."""
+        import json
+        
+        if not self._custom_nodes_file.exists():
+            return
+            
+        try:
+            with open(self._custom_nodes_file, 'r') as f:
+                data = json.load(f)
+                
+            for type_name, node_data in data.items():
+                try:
+                    name = node_data.get("name", "Unknown Node")
+                    code = node_data.get("code", "")
+                    
+                    if not code:
+                        continue
+                        
+                    # Analyze and compile
+                    class_code, metadata = analyze_code_to_node(code)
+                    
+                    # Force metadata
+                    metadata["node_name"] = name
+                    
+                    node_class = self._compile_node_class(class_code, type_name)
+                    
+                    if node_class:
+                        definition = sdk_node_to_definition(node_class)
+                        definition.type_name = type_name
+                        definition.display_name = name
+                        definition.category = "Custom Nodes"
+                        
+                        self.registry.register(definition)
+                        self._generated_nodes[type_name] = node_class
+                        
+                        # Generate and merge property schema for UI
+                        try:
+                            from .ui_generator import generate_property_schema
+                            from ...ui.widgets import PROPERTY_SCHEMAS
+                            schema = generate_property_schema(definition)
+                            if schema:
+                                PROPERTY_SCHEMAS[type_name] = schema
+                        except (ImportError, Exception):
+                            # Silently fail if UI widgets aren't available
+                            pass
+                        
+                except Exception as e:
+                    print(f"Error loading custom node {type_name}: {e}")
+                    
+        except Exception as e:
+            print(f"Error reading custom nodes file: {e}")
+
     def generate_and_register_node(
         self,
         node_id: str,
@@ -67,6 +213,17 @@ class DynamicNodeRegistry:
                 
                 # Store mapping
                 self._generated_nodes[node_id] = node_class
+                
+                # Generate and merge property schema for UI
+                try:
+                    from .ui_generator import generate_property_schema
+                    from ...ui.widgets import PROPERTY_SCHEMAS
+                    schema = generate_property_schema(definition)
+                    if schema:
+                        PROPERTY_SCHEMAS[type_name] = schema
+                except (ImportError, Exception):
+                    # Silently fail if UI widgets aren't available
+                    pass
                 
                 return definition
             

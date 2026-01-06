@@ -191,14 +191,21 @@ class ExternalCodeEditor:
                 # File might be being written, ignore and retry
                 time.sleep(0.5)
     
-    def open(self) -> Tuple[bool, str]:
+    def open(self, editor_info: Optional[EditorInfo] = None) -> Tuple[bool, str]:
         """
         Open the code in an external editor.
         
+        Args:
+            editor_info: Specific editor to use, or None to auto-detect
+            
         Returns:
             Tuple of (success, message)
         """
-        editor = get_preferred_editor()
+        if editor_info:
+            editor = editor_info
+        else:
+            editor = get_preferred_editor()
+            
         if not editor:
             print("[DEBUG] No editor found")
             return False, "No code editor found. Please install VS Code or Cursor."
@@ -311,6 +318,7 @@ def open_external_editor(
     node_id: str,
     initial_code: str,
     on_code_changed: Optional[Callable[[str], None]] = None,
+    editor_name: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Open code in an external editor.
@@ -321,19 +329,31 @@ def open_external_editor(
         node_id: The node ID
         initial_code: Initial code content
         on_code_changed: Callback when code is modified
+        editor_name: Optional name of editor to use (e.g. "VS Code", "Cursor")
         
     Returns:
         Tuple of (success, message)
     """
+    # Find specific editor if requested
+    target_editor = None
+    if editor_name:
+        editors = detect_editors()
+        for ed in editors:
+            if ed.name == editor_name:
+                target_editor = ed
+                break
+    
     # Check if already open
     if node_id in _active_editors:
         editor = _active_editors[node_id]
         if editor.temp_file_path and editor.temp_file_path.exists():
             # Try to re-open/focus
-            preferred = get_preferred_editor()
-            if preferred:
+            # Use requested editor or fallback to preferred
+            reopen_editor = target_editor if target_editor else get_preferred_editor()
+            
+            if reopen_editor:
                 subprocess.Popen(
-                    [preferred.command, str(editor.temp_file_path)],
+                    [reopen_editor.command, str(editor.temp_file_path)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -341,7 +361,7 @@ def open_external_editor(
     
     # Create new editor
     editor = ExternalCodeEditor(node_id, initial_code, on_code_changed)
-    success, message = editor.open()
+    success, message = editor.open(target_editor)
     
     if success:
         _active_editors[node_id] = editor

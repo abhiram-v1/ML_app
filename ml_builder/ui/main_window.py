@@ -128,16 +128,10 @@ class MainWindow(QMainWindow):
         # Connect tab change signal to hide/show panels
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
         
-        # Hide all close buttons by default
-        # We'll show them on hover for Settings tab only
-        QTimer.singleShot(0, self._hide_all_tab_close_buttons)
+        # Update close button visibility (show on closable tabs only)
+        QTimer.singleShot(0, self._update_tab_close_buttons)
         
-        # Install event filter on tab bar to detect hover
-        tab_bar = self.tab_widget.tabBar()
-        tab_bar.installEventFilter(self)
-        tab_bar.setMouseTracking(True)  # Enable mouse tracking for hover detection
-        
-        # Settings tab will be added when opened (closable on hover)
+        # Settings tab will be added when opened (closable)
         
         self.setCentralWidget(self.tab_widget)
         self._selected_node_id: Optional[str] = None
@@ -523,6 +517,7 @@ class MainWindow(QMainWindow):
         tab.status_message.connect(self._update_training_status)
         tab.node_view.right_clicked.connect(self._show_popup_palette)
         tab.node_view.node_drop_requested.connect(self._on_node_drop)
+        tab.training_finished.connect(self._refresh_dataset_views)  # Refresh datasets after pipeline runs
         
         self._pipeline_tabs.append(tab)
         
@@ -540,6 +535,10 @@ class MainWindow(QMainWindow):
             index = self.tab_widget.addTab(tab, name)
         
         self.tab_widget.setCurrentIndex(index)
+        
+        # Update close buttons (may need to show if now >1 pipeline)
+        QTimer.singleShot(0, self._update_tab_close_buttons)
+        
         return tab
     
     def _add_new_pipeline_tab(self) -> None:
@@ -678,13 +677,19 @@ class MainWindow(QMainWindow):
             
     def _handle_undo(self) -> None:
         tab = self.current_pipeline_tab()
-        if tab:
-            tab.undo_manager.undo()
+        if tab and tab.node_scene:
+            if tab.undo_manager.undo(tab.node_scene.graph_model, tab.registry):
+                # Reload scene from graph model to restore joints and other state
+                tab.node_scene.set_graph_model(tab.node_scene.graph_model)
+                self._update_undo_redo_actions()
             
     def _handle_redo(self) -> None:
         tab = self.current_pipeline_tab()
-        if tab:
-            tab.undo_manager.redo()
+        if tab and tab.node_scene:
+            if tab.undo_manager.redo(tab.node_scene.graph_model, tab.registry):
+                # Reload scene from graph model to restore joints and other state
+                tab.node_scene.set_graph_model(tab.node_scene.graph_model)
+                self._update_undo_redo_actions()
             
     def _update_undo_redo_actions(self) -> None:
         tab = self.current_pipeline_tab()
@@ -1434,7 +1439,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Model saved", f"Saved model: {name}")
 
     def _update_save_model_action(self) -> None:
-        tab = self.pipeline_manager.current_tab()
+        tab = self.current_pipeline_tab() # Use existing helper method
         payload = None
         if tab and hasattr(tab, 'last_model_artifacts') and tab.last_model_artifacts:
             payload = tab.last_model_artifacts.get("model_payload")
@@ -1578,65 +1583,92 @@ class MainWindow(QMainWindow):
         else:
             # Add settings tab
             self._settings_tab_index = self.tab_widget.addTab(self.settings_panel, "⚙️ Settings")
-            # Customize close button for new tab
-            QTimer.singleShot(0, self._customize_tab_close_buttons)
             self.tab_widget.setCurrentIndex(self._settings_tab_index)
-            # Hide close button by default (will show on hover)
-            QTimer.singleShot(0, lambda: self._show_settings_tab_close_button(False))
+            # Update all close buttons (settings tab is closable)
+            QTimer.singleShot(0, self._update_tab_close_buttons)
     
     def _customize_tab_close_buttons(self) -> None:
-        """Customize tab close buttons with custom icon."""
+        """Customize tab close buttons with custom X icon."""
         tab_bar = self.tab_widget.tabBar()
         for i in range(tab_bar.count()):
             close_button = tab_bar.tabButton(i, QTabBar.RightSide)
             if close_button:
                 close_button.setIcon(self.close_icon)
-                close_button.setIconSize(QSize(16, 16))
+                close_button.setIconSize(QSize(12, 12))
+                close_button.setFixedSize(QSize(18, 18))
+                close_button.setText("")
+                close_button.setStyleSheet("""
+                    QPushButton {
+                        background-color: transparent;
+                        border: none;
+                        padding: 3px;
+                        margin: 0px;
+                    }
+                    QPushButton:hover {
+                        background-color: #505050;
+                        border-radius: 3px;
+                    }
+                """)
     
-    def _hide_all_tab_close_buttons(self) -> None:
-        """Hide all close buttons by default."""
-        tab_bar = self.tab_widget.tabBar()
-        for i in range(tab_bar.count()):
-            close_button = tab_bar.tabButton(i, QTabBar.RightSide)
-            if close_button:
-                close_button.hide()
-                # Ensure icon is set when button is shown again
-                close_button.setIcon(self.close_icon)
-                close_button.setIconSize(QSize(16, 16))
-    
-    def _show_settings_tab_close_button(self, show: bool) -> None:
-        """Show or hide close button on Settings tab."""
-        if self._settings_tab_index < 0:
-            return
-        tab_bar = self.tab_widget.tabBar()
-        close_button = tab_bar.tabButton(self._settings_tab_index, QTabBar.RightSide)
-        if close_button:
-            close_button.setVisible(show)
-    
-    def eventFilter(self, obj, event) -> bool:
-        """Event filter to detect hover on tabs."""
-        if obj == self.tab_widget.tabBar():
-            from PySide6.QtCore import QEvent
-            from PySide6.QtGui import QMouseEvent
-            
-            if event.type() == QEvent.MouseMove:
-                # Check which tab is under the mouse
-                tab_bar = self.tab_widget.tabBar()
-                mouse_event = event  # type: QMouseEvent
-                pos = mouse_event.position().toPoint() if hasattr(mouse_event, 'position') else mouse_event.pos()
-                tab_index = tab_bar.tabAt(pos)
-                
-                # Show close button only if hovering over Settings tab (and it exists)
-                if tab_index == self._settings_tab_index and self._settings_tab_index >= 0:
-                    self._show_settings_tab_close_button(True)
-                else:
-                    # Hide close button when not hovering over Settings tab
-                    self._show_settings_tab_close_button(False)
-            elif event.type() == QEvent.Leave:
-                # Hide close button when mouse leaves tab bar
-                self._show_settings_tab_close_button(False)
+    def _update_tab_close_buttons(self) -> None:
+        """Update close button visibility for all tabs.
         
-        return super().eventFilter(obj, event)
+        Shows close buttons on:
+        - Pipeline tabs (if more than one exists)
+        - Settings tab
+        - Archives tab
+        
+        Hides close buttons on:
+        - Data Inspector (never closable)
+        - The only remaining Pipeline tab (can't close last one)
+        """
+        tab_bar = self.tab_widget.tabBar()
+        
+        for i in range(tab_bar.count()):
+            widget = self.tab_widget.widget(i)
+            close_button = tab_bar.tabButton(i, QTabBar.RightSide)
+            
+            if not close_button:
+                continue
+            
+            # Style the button
+            close_button.setIcon(self.close_icon)
+            close_button.setIconSize(QSize(12, 12))
+            close_button.setFixedSize(QSize(18, 18))
+            close_button.setText("")
+            close_button.setStyleSheet("""
+                QPushButton {
+                    background-color: transparent;
+                    border: none;
+                    padding: 3px;
+                    margin: 0px;
+                }
+                QPushButton:hover {
+                    background-color: #505050;
+                    border-radius: 3px;
+                }
+            """)
+            
+            # Determine if this tab should show close button
+            should_show = False
+            
+            # Data Inspector - never closable
+            if widget == self.data_inspector:
+                should_show = False
+            
+            # Pipeline tabs - closable if more than one exists
+            elif widget in self._pipeline_tabs:
+                should_show = len(self._pipeline_tabs) > 1
+            
+            # Settings tab - always closable
+            elif i == self._settings_tab_index:
+                should_show = True
+            
+            # Archives panel - always closable  
+            elif widget == self.archives_panel:
+                should_show = True
+            
+            close_button.setVisible(should_show)
     
     def _on_tab_changed(self, index: int) -> None:
         """Handle tab change - hide Datasets and Saved Models panels when Data Inspector is active."""
@@ -1676,19 +1708,21 @@ class MainWindow(QMainWindow):
             self._pipeline_tabs.remove(widget)
             self.tab_widget.removeTab(index)
             widget.deleteLater()
+            # Update close buttons (may need to hide if only 1 pipeline left)
+            QTimer.singleShot(0, self._update_tab_close_buttons)
             return
         
         # Close settings tab
         if index == self._settings_tab_index:
             self.tab_widget.removeTab(index)
             self._settings_tab_index = -1
-            # Re-hide all close buttons after removal
-            QTimer.singleShot(0, self._hide_all_tab_close_buttons)
+            QTimer.singleShot(0, self._update_tab_close_buttons)
             return
         
         # Archives tab can be closed too
         if widget == self.archives_panel:
             self.tab_widget.removeTab(index)
+            QTimer.singleShot(0, self._update_tab_close_buttons)
             return
     
     def _on_settings_changed(self) -> None:

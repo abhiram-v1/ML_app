@@ -140,6 +140,17 @@ QTabBar::tab {
     font-weight: 500;
 }
 
+QTabBar::close-button {
+    background-color: transparent;
+    border: none;
+    image: none;
+}
+
+QTabBar::close-button:hover {
+    background-color: #3e3e42;
+    border-radius: 4px;
+}
+
 QTabBar::tab:hover {
     background-color: #3e3e42;
     color: #ffffff;

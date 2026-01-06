@@ -44,6 +44,8 @@ from sklearn.feature_selection import (
     SelectKBest,
     f_classif,
     f_regression,
+    mutual_info_classif,
+    mutual_info_regression,
     RFE,
     SelectFromModel,
     VarianceThreshold,
@@ -168,7 +170,8 @@ class GraphModel:
                 "source_node": conn.source_node,
                 "source_port": conn.source_port,
                 "target_node": conn.target_node,
-                "target_port": conn.target_port
+                "target_port": conn.target_port,
+                "joints": conn.joints  # Save joints for persistence
             })
         
         # Save comment boxes
@@ -207,7 +210,8 @@ class GraphModel:
                 source_node=conn_data["source_node"],
                 source_port=conn_data["source_port"],
                 target_node=conn_data["target_node"],
-                target_port=conn_data["target_port"]
+                target_port=conn_data["target_port"],
+                joints=conn_data.get("joints", [])  # Load joints if present
             )
             model.add_connection(conn)
             
@@ -724,6 +728,8 @@ class PipelineExecutor:
             return self._exec_dataset(instance)
         if type_name == "test_dataset":
             return self._exec_test_dataset(instance)
+        if type_name == "saved_model_ref":
+            return self._exec_saved_model_ref(instance, inputs)
         if type_name == "predict":
             return self._exec_predict(inputs, instance)
         if type_name == "prediction_results":
@@ -849,16 +855,7 @@ class PipelineExecutor:
         if type_name == "ensemble":
             return self._exec_ensemble(instance, inputs)
             
-        return None
 
-    def _exec_sdk_node(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult | None:
-        """Execute a custom SDK node."""
-        success, outputs, error = execute_sdk_node(instance, inputs)
-        
-        if not success:
-            raise ValueError(f"SDK Node execution failed: {error}")
-            
-        return NodeExecutionResult(outputs)
         if type_name == "feature_encoder":
             return self._exec_feature_encoder(instance, inputs)
         if type_name == "feature_selector":
@@ -1289,48 +1286,83 @@ class PipelineExecutor:
         # Run profiling
         findings = profiler.profile(df)
         
-        # Check for data leakage findings and create console notification message
-        leakage_findings = [f for f in findings.findings if f.issue_type == "DATA_LEAKAGE"]
-        console_message = None
+        # Create comprehensive console output using default console format
+        import datetime
+        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
+        console_lines = []
+        console_lines.append(f"[{timestamp}] Data Profiler")
+        console_lines.append(f">>> df.shape = ({df.shape[0]}, {df.shape[1]})")
+        console_lines.append(f">>> total_findings = {len(findings.findings)}")
+        console_lines.append("")
         
+        # Group findings by type
+        leakage_findings = [f for f in findings.findings if f.issue_type == "DATA_LEAKAGE"]
+        other_findings = [f for f in findings.findings if f.issue_type != "DATA_LEAKAGE"]
+        
+        # Data Leakage Section
         if leakage_findings:
-            leakage_columns = [f.column for f in leakage_findings if f.column]
+            console_lines.append(f">>> data_leakage_detected = {len(leakage_findings)}")
+            console_lines.append("")
+            console_lines.append(">>> leakage_columns:")
             
-            if leakage_columns:
-                console_message = "🚨 DATA LEAKAGE DETECTED\n"
-                console_message += "=" * 50 + "\n\n"
-                console_message += f"Leakage Columns ({len(leakage_findings)}):\n\n"
+            for finding in leakage_findings:
+                details = finding.details
+                leakage_type = details.get('leakage_type', 'Unknown')
                 
-                for finding in leakage_findings:
-                    console_message += f"  • {finding.column}\n"
-                    details = finding.details
-                    leakage_type = details.get('leakage_type', 'Unknown')
-                    
-                    # Show relevant numeric data based on leakage type
-                    if leakage_type == "PERFECT_CORRELATION":
-                        match_ratio = details.get('match_ratio')
-                        if match_ratio is not None:
-                            console_message += f"    Match Ratio: {match_ratio:.4f}\n"
-                    elif leakage_type == "HIGH_CORRELATION":
-                        correlation = details.get('correlation')
-                        if correlation is not None:
-                            console_message += f"    Correlation: {correlation:.4f}\n"
-                    elif leakage_type == "PERFECT_SEPARATION":
-                        separation_ratio = details.get('separation_ratio')
-                        if separation_ratio is not None:
-                            console_message += f"    Separation Ratio: {separation_ratio:.4f}\n"
-                    elif leakage_type == "SUSPICIOUS_NAME":
-                        pattern = details.get('matched_pattern')
-                        if pattern:
-                            console_message += f"    Pattern: {pattern}\n"
-                    elif leakage_type == "POTENTIAL_AGGREGATION":
-                        unique_ratio = details.get('unique_ratio')
-                        if unique_ratio is not None:
-                            console_message += f"    Unique Ratio: {unique_ratio:.4f}\n"
-                    
-                    console_message += "\n"
+                # Format column name
+                console_lines.append(f"    {finding.column}:")
                 
-                console_message += "=" * 50
+                # Show relevant metrics based on leakage type
+                if leakage_type == "PERFECT_CORRELATION":
+                    match_ratio = details.get('match_ratio')
+                    if match_ratio is not None:
+                        console_lines.append(f"        type = 'PERFECT_CORRELATION'")
+                        console_lines.append(f"        match_ratio = {match_ratio:.4f}")
+                elif leakage_type == "HIGH_CORRELATION":
+                    correlation = details.get('correlation')
+                    if correlation is not None:
+                        console_lines.append(f"        type = 'HIGH_CORRELATION'")
+                        console_lines.append(f"        correlation = {correlation:.4f}")
+                elif leakage_type == "HIGH_MUTUAL_INFORMATION":
+                    mi_score = details.get('mutual_information')
+                    if mi_score is not None:
+                        console_lines.append(f"        type = 'HIGH_MUTUAL_INFORMATION'")
+                        console_lines.append(f"        mutual_information = {mi_score:.4f}")
+                elif leakage_type == "PERFECT_SEPARATION":
+                    separation_ratio = details.get('separation_ratio')
+                    if separation_ratio is not None:
+                        console_lines.append(f"        type = 'PERFECT_SEPARATION'")
+                        console_lines.append(f"        separation_ratio = {separation_ratio:.4f}")
+                elif leakage_type == "SUSPICIOUS_NAME":
+                    pattern = details.get('matched_pattern')
+                    if pattern:
+                        console_lines.append(f"        type = 'SUSPICIOUS_NAME'")
+                        console_lines.append(f"        matched_pattern = '{pattern}'")
+                elif leakage_type == "POTENTIAL_AGGREGATION":
+                    unique_ratio = details.get('unique_ratio')
+                    if unique_ratio is not None:
+                        console_lines.append(f"        type = 'POTENTIAL_AGGREGATION'")
+                        console_lines.append(f"        unique_ratio = {unique_ratio:.4f}")
+            
+            console_lines.append("")
+        
+        # Other Findings Summary
+        if other_findings:
+            # Group by issue type
+            findings_by_type = {}
+            for finding in other_findings:
+                issue_type = finding.issue_type
+                if issue_type not in findings_by_type:
+                    findings_by_type[issue_type] = []
+                findings_by_type[issue_type].append(finding)
+            
+            console_lines.append(f">>> other_findings = {len(other_findings)}")
+            console_lines.append("")
+            console_lines.append(">>> findings_by_type:")
+            for issue_type, type_findings in findings_by_type.items():
+                console_lines.append(f"    {issue_type} = {len(type_findings)}")
+        
+        console_message = "\n".join(console_lines)
         
         # Return findings and pass through original dataframe unchanged
         outputs = {
@@ -1343,10 +1375,9 @@ class PipelineExecutor:
                 "dataset_name": payload.get("dataset_name"),
                 "raw_schema": payload.get("raw_schema"),
                 "preprocessors": payload.get("preprocessors", []),
-            }
+            },
+            "console_output": console_message  # Add console output for embedded console
         }
-        
-        # Add console notification if leakage detected
         if console_message:
             outputs["console_notification"] = console_message
         
@@ -1784,6 +1815,89 @@ class PipelineExecutor:
             }
         )
 
+    def _exec_saved_model_ref(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Execute Saved Model node - loads model and makes predictions on input dataframe."""
+        if self.model_store is None:
+            raise ValueError("Model store not available")
+        
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Saved Model requires dataframe input")
+        
+        df: pd.DataFrame = payload["data"].copy()
+        if df.empty:
+            raise ValueError("Saved Model requires non-empty dataframe input")
+        
+        model_id = instance.properties.get("model_id")
+        if not model_id:
+            raise ValueError("Saved Model node missing model reference")
+        
+        # Load model metadata and bundle
+        meta = self.model_store.load_metadata(model_id)
+        bundle = self.model_store.load_model_bundle(model_id)
+        
+        # Get target column name - try to get from dataset, otherwise use default
+        target_column = "predictions"  # Default name
+        if meta.dataset_id:
+            dataset_ref = self.datasets.get_dataset(meta.dataset_id)
+            if dataset_ref and dataset_ref.target_column:
+                target_column = dataset_ref.target_column
+        
+        # Check if target column already exists in input dataframe with values
+        if target_column in df.columns:
+            # Check if the column has any non-null values
+            if df[target_column].notna().any():
+                raise ValueError(
+                    f"Input dataset already contains the target column '{target_column}' with values. "
+                    f"Did you mean to create predictions in a new column instead? "
+                    f"Consider dropping the '{target_column}' column from your input dataset or using a different column name for predictions."
+                )
+        
+        # Prepare data for prediction - similar to inference.py but adapted for pipeline
+        encoded_columns = bundle.get("encoded_columns", [])
+        
+        # One-hot encode categorical columns
+        encoded = pd.get_dummies(df, drop_first=True)
+        encoded = encoded.reindex(columns=encoded_columns, fill_value=0)
+        data = encoded
+        
+        # Apply preprocessors
+        for step in bundle.get("preprocessors", []):
+            processor = step.get("object")
+            if processor is None:
+                continue
+            transformed = processor.transform(data.values if isinstance(data, pd.DataFrame) else data)
+            if isinstance(data, pd.DataFrame) and hasattr(transformed, "shape"):
+                if transformed.ndim == 2:
+                    data = pd.DataFrame(transformed, columns=data.columns)
+                else:
+                    data = transformed
+            else:
+                data = transformed
+        
+        # Make predictions
+        estimator = bundle["estimator"]
+        predictions = estimator.predict(data)
+        
+        # Add predictions as a column to the dataframe
+        df_result = df.copy()
+        df_result[target_column] = predictions
+        
+        # Return dataframe in the expected format
+        return NodeExecutionResult(
+            outputs={
+                "dataframe": {
+                    "data": df_result,
+                    "target": target_column,
+                    "problem_type": meta.problem_type,
+                    "dataset_id": payload.get("dataset_id"),
+                    "dataset_name": payload.get("dataset_name"),
+                    "raw_schema": payload.get("raw_schema"),
+                    "preprocessors": payload.get("preprocessors", []),
+                }
+            }
+        )
+    
     def _exec_save_dataset(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
         """Execute Save Dataset node - saves dataframe to dataset manager."""
         payload = inputs.get("dataframe")
@@ -2094,9 +2208,21 @@ class PipelineExecutor:
         df_or_X = payload.get("X") if "X" in payload else payload.get("data")
         y = payload.get("y")
         
-        # Determine target column
+        # Determine target column - require explicit selection in ML node for training
         if not target_col:
-            target_col = instance.properties.get("target_column") or payload.get("target_column")
+            # For training, require explicit target selection in node properties
+            # Don't allow fallback to payload target (which might be from dataset's stored target)
+            if not is_test:
+                target_col = instance.properties.get("target_column")
+                if not target_col or target_col.strip() == "":
+                    node_name = instance.definition.display_name
+                    raise ValueError(
+                        f"Target feature must be explicitly selected in the '{node_name}' node properties. "
+                        f"Please select a target column from the dropdown menu in the node settings."
+                    )
+            else:
+                # For test data, allow fallback to payload target
+                target_col = instance.properties.get("target_column") or payload.get("target_column")
         
         # Determine problem type
         problem_type = instance.properties.get("problem_type") or payload.get("problem_type")
@@ -2112,14 +2238,52 @@ class PipelineExecutor:
         else:
             # If no target column, we can't train. But for prediction (is_test=True), we might not need y.
             if not is_test:
-                raise ValueError(f"Target column '{target_col}' not found in training data")
+                node_name = instance.definition.display_name
+                if not target_col:
+                    raise ValueError(
+                        f"Target feature must be explicitly selected in the '{node_name}' node properties. "
+                        f"Please select a target column from the dropdown menu in the node settings."
+                    )
+                else:
+                    raise ValueError(
+                        f"Target column '{target_col}' not found in training data. "
+                        f"Available columns: {list(df_or_X.columns)[:10]}{'...' if len(df_or_X.columns) > 10 else ''}"
+                    )
             X = df_or_X
             y = None
 
         # Auto-encoding for raw data
         # Check if we need to encode (if there are object columns)
-        if X.select_dtypes(include=['object', 'category']).shape[1] > 0:
-            X = pd.get_dummies(X, drop_first=True)
+        object_cols = X.select_dtypes(include=['object', 'category']).columns.tolist()
+        if object_cols:
+            # IMPORTANT: Drop high-cardinality columns to prevent memory explosion
+            # Columns with too many unique values (like IDs, names, URLs) will create
+            # massive one-hot encoded matrices that can exceed memory limits
+            MAX_CARDINALITY = 100  # Max unique values for one-hot encoding
+            
+            high_cardinality_cols = []
+            low_cardinality_cols = []
+            
+            for col in object_cols:
+                n_unique = X[col].nunique()
+                if n_unique > MAX_CARDINALITY:
+                    high_cardinality_cols.append(col)
+                else:
+                    low_cardinality_cols.append(col)
+            
+            # Drop high-cardinality columns (they're usually IDs or free text, not useful for ML)
+            if high_cardinality_cols:
+                import logging
+                logging.warning(
+                    f"Dropping {len(high_cardinality_cols)} high-cardinality columns "
+                    f"(>{MAX_CARDINALITY} unique values): {high_cardinality_cols[:5]}"
+                    f"{'...' if len(high_cardinality_cols) > 5 else ''}"
+                )
+                X = X.drop(columns=high_cardinality_cols)
+            
+            # One-hot encode remaining low-cardinality categorical columns
+            if low_cardinality_cols:
+                X = pd.get_dummies(X, columns=low_cardinality_cols, drop_first=True)
             
         return X, y, problem_type, target_col
 
@@ -3292,10 +3456,18 @@ class PipelineExecutor:
     def _exec_python_code(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute custom Python code in a restricted context with dynamic inputs/outputs/parameters."""
         import json
+        from .node_sdk.code_parser import parse_code_annotations
         
         code = instance.properties.get("code", "")
         if not code or not code.strip():
             raise ValueError("Python Code node requires code to execute")
+        
+        # Check if code uses SDK syntax (class/function-based)
+        # SDK syntax code should be compiled and executed via SDK runtime
+        parsed = parse_code_annotations(code)
+        if parsed.get("is_function_based"):
+            # SDK syntax detected - compile and execute via SDK runtime
+            return self._exec_sdk_syntax_code(instance, inputs, code, parsed)
 
         # Build safe builtins - preserve original builtins to avoid breaking Qt internals
         # Copy essential internal functions from original builtins
@@ -3320,7 +3492,15 @@ class PipelineExecutor:
             allowed_modules = {
                 'numpy', 'np', 'pandas', 'pd', 'sklearn', 'scipy',
                 'math', 'random', 'collections', 'itertools', 'functools',
+                'ml_builder',  # Allow ml_builder for SDK node imports
             }
+            
+            # Allow ml_builder.core.node_sdk imports (for SDK syntax)
+            # Also allow ml_builder.core and submodules needed for SDK
+            if (name == 'ml_builder.core.node_sdk' or 
+                name.startswith('ml_builder.core.node_sdk.') or
+                name.startswith('ml_builder.core.')):
+                return builtins.__import__(name, globals, locals, fromlist, level)
             
             if name in allowed_modules:
                 return builtins.__import__(name, globals, locals, fromlist, level)
@@ -3437,6 +3617,20 @@ class PipelineExecutor:
         # Build outputs based on parsed output definitions
         outputs: Dict[str, Any] = {}
         
+        # Collect inherited metadata from any input payload for passthrough
+        inherited_metadata = {}
+        for input_value in inputs.values():
+            if isinstance(input_value, dict) and "data" in input_value:
+                inherited_metadata = {
+                    "target": input_value.get("target"),
+                    "problem_type": input_value.get("problem_type"),
+                    "dataset_id": input_value.get("dataset_id"),
+                    "dataset_name": input_value.get("dataset_name"),
+                    "raw_schema": input_value.get("raw_schema"),
+                    "preprocessors": input_value.get("preprocessors", []),
+                }
+                break
+        
         parsed_outputs = instance.properties.get("_parsed_outputs", "")
         if parsed_outputs:
             try:
@@ -3448,9 +3642,18 @@ class PipelineExecutor:
                     # Get value from local context
                     value = local_ctx.get(output_name)
                     
-                    # Wrap dataframe outputs in payload structure
+                    # Wrap dataframe outputs in payload structure with inherited metadata
                     if output_type == "dataframe" and value is not None:
-                        outputs[output_name] = {"data": value}
+                        outputs[output_name] = {
+                            "data": value,
+                            **inherited_metadata,
+                        }
+                    elif output_type == "any" and hasattr(value, "iloc") and hasattr(value, "columns"):
+                        # Looks like a DataFrame - wrap it
+                        outputs[output_name] = {
+                            "data": value,
+                            **inherited_metadata,
+                        }
                     else:
                         outputs[output_name] = value
             except (json.JSONDecodeError, KeyError):
@@ -3469,11 +3672,79 @@ class PipelineExecutor:
                 updated_payload["data"] = output_df
                 outputs["dataframe"] = updated_payload
             else:
-                outputs["dataframe"] = output_df
+                # Wrap with inherited metadata even in legacy mode
+                if output_df is not None and hasattr(output_df, "iloc"):
+                    outputs["dataframe"] = {"data": output_df, **inherited_metadata}
+                else:
+                    outputs["dataframe"] = output_df
             
             outputs["result"] = result
 
         return NodeExecutionResult(outputs=outputs)
+
+    def _exec_sdk_syntax_code(
+        self, 
+        instance: NodeInstance, 
+        inputs: Dict[str, Any], 
+        code: str, 
+        parsed: Dict[str, Any]
+    ) -> NodeExecutionResult:
+        """Execute SDK syntax code by dynamically compiling and running it.
+        
+        This method handles class-based and function-based SDK syntax in python_code nodes,
+        compiling them on-the-fly and executing via the SDK runtime.
+        """
+        import uuid
+        from .node_sdk.code_to_node import analyze_code_to_node
+        from .node_sdk.converter import sdk_node_to_definition
+        from .node_sdk.runtime import execute_sdk_node
+        from .node_sdk.base import Node
+        import importlib.util
+        
+        try:
+            # Generate the SDK node class code
+            class_code, metadata = analyze_code_to_node(code)
+            
+            # Create a unique module to compile the class into
+            module_name = f"_dynamic_sdk_node_{uuid.uuid4().hex[:8]}"
+            spec = importlib.util.spec_from_loader(module_name, loader=None)
+            module = importlib.util.module_from_spec(spec)
+            
+            # Execute the generated class code in the module namespace
+            exec(class_code, module.__dict__)
+            
+            # Find the Node subclass in the compiled module
+            node_class = None
+            for name in dir(module):
+                obj = getattr(module, name)
+                if isinstance(obj, type) and issubclass(obj, Node) and obj is not Node:
+                    node_class = obj
+                    break
+            
+            if node_class is None:
+                raise ValueError("Could not find Node class in compiled code")
+            
+            # Convert to NodeDefinition (this attaches _sdk_class and _sdk_metadata)
+            temp_definition = sdk_node_to_definition(node_class)
+            
+            # Create a temporary NodeInstance with the SDK definition
+            temp_instance = NodeInstance(
+                node_id=instance.node_id,
+                definition=temp_definition,
+                properties=dict(instance.properties),
+                position=instance.position,
+            )
+            
+            # Execute via SDK runtime
+            success, outputs, error_msg = execute_sdk_node(temp_instance, inputs)
+            
+            if not success:
+                raise ValueError(error_msg or "SDK node execution failed")
+            
+            return NodeExecutionResult(outputs=outputs or {})
+            
+        except Exception as e:
+            raise ValueError(f"Error executing SDK code: {str(e)}") from e
 
     # Filter Rows method --------------------------------------------------
 
@@ -4881,6 +5152,7 @@ class PipelineExecutor:
         
         return NodeExecutionResult(outputs={"output": input_data})
     
+
     def _exec_log(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute Log node - logs messages and data."""
         data = inputs.get("data")
@@ -5482,17 +5754,32 @@ class PipelineExecutor:
         except ImportError:
             raise ValueError("XGBoost requires xgboost package. Install with: pip install xgboost")
         
-        train_input = inputs.get("train", {})
-        test_input = inputs.get("test", {})
+        train_input = inputs.get("train")
+        test_input = inputs.get("test")
         
-        if not isinstance(train_input, dict) or "X" not in train_input:
+        if train_input is None:
             raise ValueError("XGBoost requires train input")
         
-        X_train = train_input["X"]
-        y_train = train_input["y"]
-        X_test = test_input.get("X", X_train.iloc[:0].copy()) if isinstance(test_input, dict) else X_train.iloc[:0].copy()
-        y_test = test_input.get("y_true", test_input.get("y", y_train.iloc[:0] if hasattr(y_train, 'iloc') else [])) if isinstance(test_input, dict) else y_train.iloc[:0] if hasattr(y_train, 'iloc') else []
-        problem_type = train_input.get("problem_type", "classification")
+        X_train, y_train, detected_problem_type, target_col = self._prepare_model_data(instance, train_input)
+        
+        if y_train is None:
+            raise ValueError("Target column not found in training data")
+            
+        if test_input:
+            X_test, y_test, _, _ = self._prepare_model_data(instance, test_input, target_col=target_col, is_test=True)
+        else:
+            X_test = X_train.iloc[:0].copy()
+            y_test = y_train.iloc[:0].copy()
+        
+        # Use explicit regression checkbox from node properties, fallback to detected or auto-detect
+        is_regression = instance.properties.get("regression", "false") == "true"
+        if is_regression:
+            problem_type = "regression"
+        elif detected_problem_type:
+            problem_type = detected_problem_type
+        else:
+            unique_values = len(y_train.unique())
+            problem_type = "classification" if unique_values <= 20 or y_train.dtype == "object" else "regression"
         
         n_estimators = int(instance.properties.get("n_estimators", "100"))
         max_depth = int(instance.properties.get("max_depth", "6")) if instance.properties.get("max_depth") else 6
@@ -5536,17 +5823,32 @@ class PipelineExecutor:
         except ImportError:
             raise ValueError("LightGBM requires lightgbm package. Install with: pip install lightgbm")
         
-        train_input = inputs.get("train", {})
-        test_input = inputs.get("test", {})
+        train_input = inputs.get("train")
+        test_input = inputs.get("test")
         
-        if not isinstance(train_input, dict) or "X" not in train_input:
+        if train_input is None:
             raise ValueError("LightGBM requires train input")
         
-        X_train = train_input["X"]
-        y_train = train_input["y"]
-        X_test = test_input.get("X", X_train.iloc[:0].copy()) if isinstance(test_input, dict) else X_train.iloc[:0].copy()
-        y_test = test_input.get("y_true", test_input.get("y", y_train.iloc[:0] if hasattr(y_train, 'iloc') else [])) if isinstance(test_input, dict) else y_train.iloc[:0] if hasattr(y_train, 'iloc') else []
-        problem_type = train_input.get("problem_type", "classification")
+        X_train, y_train, detected_problem_type, target_col = self._prepare_model_data(instance, train_input)
+        
+        if y_train is None:
+            raise ValueError("Target column not found in training data")
+            
+        if test_input:
+            X_test, y_test, _, _ = self._prepare_model_data(instance, test_input, target_col=target_col, is_test=True)
+        else:
+            X_test = X_train.iloc[:0].copy()
+            y_test = y_train.iloc[:0].copy()
+        
+        # Use explicit regression checkbox from node properties, fallback to detected or auto-detect
+        is_regression = instance.properties.get("regression", "false") == "true"
+        if is_regression:
+            problem_type = "regression"
+        elif detected_problem_type:
+            problem_type = detected_problem_type
+        else:
+            unique_values = len(y_train.unique())
+            problem_type = "classification" if unique_values <= 20 or y_train.dtype == "object" else "regression"
         
         n_estimators = int(instance.properties.get("n_estimators", "100"))
         max_depth = int(instance.properties.get("max_depth", "-1")) if instance.properties.get("max_depth") else -1
@@ -5590,17 +5892,32 @@ class PipelineExecutor:
         except ImportError:
             raise ValueError("CatBoost requires catboost package. Install with: pip install catboost")
         
-        train_input = inputs.get("train", {})
-        test_input = inputs.get("test", {})
+        train_input = inputs.get("train")
+        test_input = inputs.get("test")
         
-        if not isinstance(train_input, dict) or "X" not in train_input:
+        if train_input is None:
             raise ValueError("CatBoost requires train input")
         
-        X_train = train_input["X"]
-        y_train = train_input["y"]
-        X_test = test_input.get("X", X_train.iloc[:0].copy()) if isinstance(test_input, dict) else X_train.iloc[:0].copy()
-        y_test = test_input.get("y_true", test_input.get("y", y_train.iloc[:0] if hasattr(y_train, 'iloc') else [])) if isinstance(test_input, dict) else y_train.iloc[:0] if hasattr(y_train, 'iloc') else []
-        problem_type = train_input.get("problem_type", "classification")
+        X_train, y_train, detected_problem_type, target_col = self._prepare_model_data(instance, train_input)
+        
+        if y_train is None:
+            raise ValueError("Target column not found in training data")
+            
+        if test_input:
+            X_test, y_test, _, _ = self._prepare_model_data(instance, test_input, target_col=target_col, is_test=True)
+        else:
+            X_test = X_train.iloc[:0].copy()
+            y_test = y_train.iloc[:0].copy()
+        
+        # Use explicit regression checkbox from node properties, fallback to detected or auto-detect
+        is_regression = instance.properties.get("regression", "false") == "true"
+        if is_regression:
+            problem_type = "regression"
+        elif detected_problem_type:
+            problem_type = detected_problem_type
+        else:
+            unique_values = len(y_train.unique())
+            problem_type = "classification" if unique_values <= 20 or y_train.dtype == "object" else "regression"
         
         n_estimators = int(instance.properties.get("n_estimators", "100"))
         max_depth = int(instance.properties.get("max_depth", "6")) if instance.properties.get("max_depth") else 6

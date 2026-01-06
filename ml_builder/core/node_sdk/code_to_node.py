@@ -7,15 +7,14 @@ SDK node classes with inputs, outputs, and parameters extracted from the code.
 
 from __future__ import annotations
 
-import ast
-import inspect
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .base import Node
 from .ports import Input, Output
 from .controls import Slider, Checkbox, Dropdown
 from .exceptions import NodeValidationError
+from .function_parser import parse_function_based_code
 
 
 class CodeAnalyzer:
@@ -28,357 +27,42 @@ class CodeAnalyzer:
         self.parameters: Dict[str, Dict[str, Any]] = {}
         self.node_name: Optional[str] = None
         self.category: str = "Custom"
+        self.code_body: Optional[str] = None
+        self.is_function_based: bool = False
     
     def analyze(self) -> Dict[str, Any]:
-        """Analyze the code and return extracted metadata."""
-        try:
-            tree = ast.parse(self.code)
-        except SyntaxError as e:
-            raise NodeValidationError(f"Invalid Python syntax: {e}") from e
+        """Analyze the code and return extracted metadata using function-based parsing only."""
+        # Use function-based parsing (required - no comment syntax fallback)
+        func_result = parse_function_based_code(self.code)
+        if func_result.get("is_function_based"):
+            self.is_function_based = True
+            self.node_name = func_result.get("node_name")
+            self.category = func_result.get("category", "Custom")
+            self.code_body = func_result.get("code_body")
+            
+            # Convert lists to dicts for compatibility
+            for inp in func_result.get("inputs", []):
+                self.inputs[inp["name"]] = {k: v for k, v in inp.items() if k != "name"}
+            for out in func_result.get("outputs", []):
+                self.outputs[out["name"]] = {k: v for k, v in out.items() if k != "name"}
+            for param in func_result.get("parameters", []):
+                self.parameters[param["name"]] = {k: v for k, v in param.items() if k != "name"}
+            
+            return {
+                "node_name": self.node_name,
+                "category": self.category,
+                "inputs": self.inputs,
+                "outputs": self.outputs,
+                "parameters": self.parameters,
+                "code_body": self.code_body,
+                "is_function_based": True,
+            }
         
-        # Extract metadata
-        self._extract_node_info(tree)
-        self._extract_inputs(tree)
-        self._extract_outputs(tree)
-        self._extract_parameters(tree)
-        
-        return {
-            "node_name": self.node_name,
-            "category": self.category,
-            "inputs": self.inputs,
-            "outputs": self.outputs,
-            "parameters": self.parameters,
-        }
-    
-    def _extract_node_info(self, tree: ast.AST) -> None:
-        """Extract node name and category from docstring or comments."""
-        # Look for docstring at module level
-        if isinstance(tree, ast.Module) and tree.body:
-            first_stmt = tree.body[0]
-            if isinstance(first_stmt, ast.Expr) and isinstance(first_stmt.value, ast.Constant):
-                docstring = first_stmt.value.value
-                if isinstance(docstring, str) and docstring:
-                    # Extract node name from docstring
-                    lines = docstring.strip().split('\n')
-                    if lines:
-                        self.node_name = lines[0].strip()
-        
-        # Look for comments with # @node_name or # @category
-        # Also check raw source code for comment lines
-        if isinstance(tree, ast.Module):
-            # Parse source code lines directly
-            source_lines = self.code.split('\n')
-            for line in source_lines:
-                line = line.strip()
-                if line.startswith('# @node_name:'):
-                    try:
-                        self.node_name = line.split(':', 1)[1].strip()
-                    except (IndexError, AttributeError):
-                        pass
-                elif line.startswith('# @category:'):
-                    try:
-                        self.category = line.split(':', 1)[1].strip()
-                    except (IndexError, AttributeError):
-                        pass
-        
-        # Also check AST nodes for string constants
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-                value = node.value.value
-                if isinstance(value, str) and value:
-                    try:
-                        for line in value.split('\n'):
-                            line = line.strip()
-                            if line.startswith('# @node_name:'):
-                                self.node_name = line.split(':', 1)[1].strip()
-                            elif line.startswith('# @category:'):
-                                self.category = line.split(':', 1)[1].strip()
-                    except (AttributeError, IndexError):
-                        pass
-    
-    def _extract_inputs(self, tree: ast.AST) -> None:
-        """Extract inputs from code analysis."""
-        # Standard inputs from python_code node
-        standard_inputs = {
-            "df": {"type": "dataframe", "required": True},
-            "dataframe": {"type": "dataframe", "required": True},
-            "input": {"type": "any", "required": False},
-            "inputs": {"type": "dict", "required": False},
-        }
-        
-        # Check which standard inputs are used
-        used_vars = self._find_used_variables(tree)
-        
-        # Always include df if code uses it (most common case)
-        # Check if df is used in the code
-        df_used = "df" in used_vars or any(
-            isinstance(node, ast.Name) and node.id == "df"
-            for node in ast.walk(tree)
+        # Function-based syntax not found - raise error
+        raise NodeValidationError(
+            "Code must use function-based syntax. Define a class inheriting from Node "
+            "or a function decorated with @node. See examples for proper syntax."
         )
-        
-        if df_used and "df" not in self.inputs:  # Don't override explicit @input annotations
-            self.inputs["df"] = standard_inputs["df"]
-        
-        # Add other standard inputs if used
-        for var_name, var_info in standard_inputs.items():
-            if var_name in used_vars and var_name not in self.inputs:
-                self.inputs[var_name] = var_info
-        
-        # Look for input annotations in comments
-        # Format: # @input: variable_name type required
-        # Check source code lines directly
-        source_lines = self.code.split('\n')
-        for line in source_lines:
-            line = line.strip()
-            if line.startswith('# @input:'):
-                try:
-                    parts = line.split(':', 1)[1].strip().split()
-                    if len(parts) >= 2:
-                        var_name = parts[0]
-                        var_type = parts[1]
-                        required = len(parts) > 2 and parts[2].lower() == "true"
-                        self.inputs[var_name] = {
-                            "type": var_type,
-                            "required": required,
-                        }
-                except (IndexError, AttributeError):
-                    pass
-        
-        # Also check AST nodes
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-                value = node.value.value
-                if isinstance(value, str) and value:
-                    try:
-                        for line in value.split('\n'):
-                            line = line.strip()
-                            if line.startswith('# @input:'):
-                                parts = line.split(':', 1)[1].strip().split()
-                                if len(parts) >= 2:
-                                    var_name = parts[0]
-                                    var_type = parts[1]
-                                    required = len(parts) > 2 and parts[2].lower() == "true"
-                                    self.inputs[var_name] = {
-                                        "type": var_type,
-                                        "required": required,
-                                    }
-                    except (AttributeError, IndexError):
-                        pass
-    
-    def _extract_outputs(self, tree: ast.AST) -> None:
-        """Extract outputs from code analysis."""
-        # Check for 'result' variable assignment
-        if self._variable_assigned(tree, "result"):
-            self.outputs["result"] = {"type": "any"}
-        
-        # Check for 'df' modification (dataframe output)
-        if self._variable_modified(tree, "df") or self._variable_modified(tree, "dataframe"):
-            self.outputs["dataframe"] = {"type": "dataframe"}
-        
-        # Look for output annotations in comments
-        # Format: # @output: variable_name type
-        # Check source code lines directly
-        source_lines = self.code.split('\n')
-        for line in source_lines:
-            line = line.strip()
-            if line.startswith('# @output:'):
-                try:
-                    parts = line.split(':', 1)[1].strip().split()
-                    if len(parts) >= 2:
-                        var_name = parts[0]
-                        var_type = parts[1]
-                        self.outputs[var_name] = {"type": var_type}
-                except (IndexError, AttributeError):
-                    pass
-        
-        # Also check AST nodes
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-                value = node.value.value
-                if isinstance(value, str) and value:
-                    try:
-                        for line in value.split('\n'):
-                            line = line.strip()
-                            if line.startswith('# @output:'):
-                                parts = line.split(':', 1)[1].strip().split()
-                                if len(parts) >= 2:
-                                    var_name = parts[0]
-                                    var_type = parts[1]
-                                    self.outputs[var_name] = {"type": var_type}
-                    except (AttributeError, IndexError):
-                        pass
-    
-    def _extract_parameters(self, tree: ast.AST) -> None:
-        """Extract parameters from variable assignments and comments."""
-        # Look for parameter annotations in comments
-        # Format: # @param: variable_name type min max step default label
-        # Check source code lines directly first (more reliable)
-        source_lines = self.code.split('\n')
-        for line in source_lines:
-            line = line.strip()
-            if line.startswith('# @param:'):
-                try:
-                    parts = line.split(':', 1)[1].strip().split('|')
-                    if len(parts) >= 2:
-                        var_name = parts[0].strip()
-                        param_type = parts[1].strip()
-                        
-                        # Parse parameter definition
-                        if param_type == "slider":
-                            # @param: var_name slider|min|max|step|default|label
-                            if len(parts) >= 6:
-                                try:
-                                    self.parameters[var_name] = {
-                                        "type": "slider",
-                                        "min": float(parts[2].strip()),
-                                        "max": float(parts[3].strip()),
-                                        "step": float(parts[4].strip()),
-                                        "default": float(parts[5].strip()) if parts[5].strip() else None,
-                                        "label": parts[6].strip() if len(parts) > 6 else var_name,
-                                    }
-                                except (ValueError, IndexError):
-                                    pass
-                        elif param_type == "checkbox":
-                            # @param: var_name checkbox|default|label
-                            if len(parts) >= 3:
-                                try:
-                                    self.parameters[var_name] = {
-                                        "type": "checkbox",
-                                        "default": parts[2].strip().lower() == "true",
-                                        "label": parts[3].strip() if len(parts) > 3 else var_name,
-                                    }
-                                except (IndexError, AttributeError):
-                                    pass
-                        elif param_type == "dropdown":
-                            # @param: var_name dropdown|option1,option2,option3|default|label
-                            if len(parts) >= 3:
-                                try:
-                                    options = [opt.strip() for opt in parts[2].strip().split(',') if opt.strip()]
-                                    self.parameters[var_name] = {
-                                        "type": "dropdown",
-                                        "options": options,
-                                        "default": parts[3].strip() if len(parts) > 3 and parts[3].strip() else (options[0] if options else None),
-                                        "label": parts[4].strip() if len(parts) > 4 else var_name,
-                                    }
-                                except (IndexError, AttributeError):
-                                    pass
-                except (IndexError, AttributeError, ValueError):
-                    pass
-        
-        # Also check AST nodes
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-                value = node.value.value
-                if isinstance(value, str) and value:
-                    try:
-                        for line in value.split('\n'):
-                            line = line.strip()
-                            if line.startswith('# @param:'):
-                                parts = line.split(':', 1)[1].strip().split('|')
-                                if len(parts) >= 2:
-                                    var_name = parts[0].strip()
-                                    param_type = parts[1].strip()
-                                    
-                                    if param_type == "slider" and len(parts) >= 6:
-                                        try:
-                                            self.parameters[var_name] = {
-                                                "type": "slider",
-                                                "min": float(parts[2].strip()),
-                                                "max": float(parts[3].strip()),
-                                                "step": float(parts[4].strip()),
-                                                "default": float(parts[5].strip()) if parts[5].strip() else None,
-                                                "label": parts[6].strip() if len(parts) > 6 else var_name,
-                                            }
-                                        except (ValueError, IndexError):
-                                            pass
-                                    elif param_type == "checkbox" and len(parts) >= 3:
-                                        try:
-                                            self.parameters[var_name] = {
-                                                "type": "checkbox",
-                                                "default": parts[2].strip().lower() == "true",
-                                                "label": parts[3].strip() if len(parts) > 3 else var_name,
-                                            }
-                                        except (IndexError, AttributeError):
-                                            pass
-                                    elif param_type == "dropdown" and len(parts) >= 3:
-                                        try:
-                                            options = [opt.strip() for opt in parts[2].strip().split(',') if opt.strip()]
-                                            self.parameters[var_name] = {
-                                                "type": "dropdown",
-                                                "options": options,
-                                                "default": parts[3].strip() if len(parts) > 3 and parts[3].strip() else (options[0] if options else None),
-                                                "label": parts[4].strip() if len(parts) > 4 else var_name,
-                                            }
-                                        except (IndexError, AttributeError):
-                                            pass
-                    except (AttributeError, IndexError, ValueError):
-                        pass
-        
-        # Also check for numeric variables that could be sliders
-        numeric_vars = self._find_numeric_assignments(tree)
-        for var_name, value in numeric_vars.items():
-            if var_name not in self.parameters and var_name not in self.inputs:
-                # Create a slider parameter
-                if isinstance(value, (int, float)):
-                    min_val = max(0, value * 0.1) if value > 0 else -abs(value) * 10
-                    max_val = value * 10 if value > 0 else abs(value) * 0.1
-                    self.parameters[var_name] = {
-                        "type": "slider",
-                        "min": float(min_val),
-                        "max": float(max_val),
-                        "step": 1.0 if isinstance(value, int) else 0.1,
-                        "default": float(value),
-                        "label": var_name.replace("_", " ").title(),
-                    }
-    
-    def _find_used_variables(self, tree: ast.AST) -> Set[str]:
-        """Find all variable names used in the code."""
-        used = set()
-        
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                used.add(node.id)
-        
-        return used
-    
-    def _variable_assigned(self, tree: ast.AST, var_name: str) -> bool:
-        """Check if a variable is assigned in the code."""
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id == var_name:
-                        return True
-        return False
-    
-    def _variable_modified(self, tree: ast.AST, var_name: str) -> bool:
-        """Check if a variable is modified (assigned or has methods called on it)."""
-        # Check for assignment
-        if self._variable_assigned(tree, var_name):
-            return True
-        
-        # Check for method calls on the variable
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Attribute):
-                    if isinstance(node.func.value, ast.Name) and node.func.value.id == var_name:
-                        return True
-        
-        return False
-    
-    def _find_numeric_assignments(self, tree: ast.AST) -> Dict[str, Any]:
-        """Find numeric variable assignments."""
-        numeric_vars = {}
-        
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        if isinstance(node.value, (ast.Constant, ast.Num)):
-                            value = node.value.value if isinstance(node.value, ast.Constant) else node.value.n
-                            if isinstance(value, (int, float)):
-                                numeric_vars[target.id] = value
-        
-        return numeric_vars
 
 
 class CodeToNodeGenerator:
@@ -512,8 +196,12 @@ class CodeToNodeGenerator:
                     default = param_info.get("default", param_info.get("options", [""])[0])
                     param_names[-1] = f'{param_name}="{default}"'
         
-        # Extract user code (remove header/footer if present)
-        user_code = self._extract_user_code(self.code)
+        # Extract user code
+        # If function-based, use the extracted code body; otherwise extract from full code
+        if self.metadata.get("is_function_based") and self.metadata.get("code_body"):
+            user_code = self.metadata["code_body"]
+        else:
+            user_code = self._extract_user_code(self.code)
         
         # Build execution context - extract all inputs and parameters from kwargs
         lines.append('        # Extract inputs and parameters from kwargs')
@@ -562,6 +250,14 @@ class CodeToNodeGenerator:
                 lines.append('        ' + line)
             else:
                 lines.append('')
+        
+        lines.append('')
+        # Fix: Sync 'df' and 'dataframe' if one is modified but output needs the other
+        lines.append('        # Automatic DataFrame output mapping')
+        lines.append('        if "df" in locals() and "dataframe" not in locals():')
+        lines.append('            dataframe = df')
+        lines.append('        elif "dataframe" in locals() and "df" not in locals():')
+        lines.append('            df = dataframe')
         
         lines.append('')
         lines.append('        # Return outputs')

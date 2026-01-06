@@ -4,8 +4,8 @@ import uuid
 import random
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal, QTimer
+from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen
 from PySide6.QtWidgets import (
     QDialog,
     QGraphicsBlurEffect,
@@ -30,6 +30,7 @@ from .constants import DATASET_MIME_TYPE, MODEL_MIME_TYPE, NODE_MIME_TYPE, COLUM
 from .styles import Colors
 from .undo_manager import UndoManager
 from .sound_manager import SoundManager
+from .dataset_insights_panel import DatasetInsightsPanel
 from PySide6.QtWidgets import QInputDialog, QColorDialog, QLineEdit, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QLabel
 from PySide6.QtCore import QMimeData
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
@@ -581,13 +582,15 @@ class BlenderSliderWidget(QWidget):
     - Rectangular bar with fill showing current value
     - Label and value displayed on the slider
     - Click and drag to adjust value
+    - Double-click to enter value manually
     - Works for both float (0-1) and integer ranges
     """
     
     valueChanged = Signal(object)  # Emits the new value (int or float)
     
     def __init__(self, label: str = "", min_val: float = 0, max_val: float = 100, 
-                 value: float = 0, is_float: bool = False, decimals: int = 2, parent=None):
+                 value: float = 0, is_float: bool = False, decimals: int = 2, 
+                 snap_step: float = 0, parent=None):
         super().__init__(parent)
         self._label = label
         self._min_val = min_val
@@ -595,13 +598,32 @@ class BlenderSliderWidget(QWidget):
         self._value = value
         self._is_float = is_float
         self._decimals = decimals
+        self._snap_step = snap_step  # If > 0, values snap to multiples of this
         self._dragging = False
         self._hover = False
+        self._editing = False
         
         self.setFixedHeight(22)
         self.setMinimumWidth(80)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
+        
+        # Create line edit for manual entry (hidden by default)
+        self._edit = QLineEdit(self)
+        self._edit.setAlignment(Qt.AlignCenter)
+        self._edit.hide()
+        self._edit.setStyleSheet("""
+            QLineEdit {
+                background: #1e1e1e;
+                color: #ffffff;
+                border: 1px solid #4a6fa5;
+                border-radius: 3px;
+                font-size: 10px;
+                padding: 2px;
+            }
+        """)
+        self._edit.returnPressed.connect(self._finish_editing)
+        self._edit.editingFinished.connect(self._finish_editing)
         
     def setValue(self, value: float) -> None:
         """Set the current value."""
@@ -640,6 +662,9 @@ class BlenderSliderWidget(QWidget):
     
     def paintEvent(self, event) -> None:
         """Draw the slider."""
+        if self._editing:
+            return  # Don't draw while editing
+            
         from PySide6.QtGui import QPainter, QColor, QLinearGradient, QPen, QFont
         
         painter = QPainter(self)
@@ -689,7 +714,7 @@ class BlenderSliderWidget(QWidget):
         
     def mousePressEvent(self, event) -> None:
         """Start dragging."""
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and not self._editing:
             self._dragging = True
             self._update_value_from_pos(event.pos().x())
             self.update()
@@ -704,6 +729,40 @@ class BlenderSliderWidget(QWidget):
         if event.button() == Qt.LeftButton:
             self._dragging = False
             self.update()
+    
+    def mouseDoubleClickEvent(self, event) -> None:
+        """Double-click to enter value manually."""
+        if event.button() == Qt.LeftButton:
+            self._start_editing()
+    
+    def _start_editing(self) -> None:
+        """Show text input for manual value entry."""
+        self._editing = True
+        self._edit.setText(self._format_value())
+        self._edit.setGeometry(0, 0, self.width(), self.height())
+        self._edit.show()
+        self._edit.selectAll()
+        self._edit.setFocus()
+        self.update()
+    
+    def _finish_editing(self) -> None:
+        """Complete manual entry."""
+        if not self._editing:
+            return
+        try:
+            new_value = float(self._edit.text())
+            new_value = max(self._min_val, min(self._max_val, new_value))
+            if not self._is_float:
+                new_value = round(new_value)
+            if new_value != self._value:
+                self._value = new_value
+                self.valueChanged.emit(self._value)
+        except ValueError:
+            pass  # Invalid input, keep old value
+        
+        self._editing = False
+        self._edit.hide()
+        self.update()
             
     def enterEvent(self, event) -> None:
         """Mouse entered widget."""
@@ -721,8 +780,12 @@ class BlenderSliderWidget(QWidget):
         ratio = max(0, min(1, (x - 2) / (self.width() - 4)))
         new_value = self._ratio_to_value(ratio)
         
+        # Snap to step if snap_step is set
+        if self._snap_step > 0:
+            new_value = round(new_value / self._snap_step) * self._snap_step
+            new_value = max(self._min_val, min(self._max_val, new_value))
         # Snap to integer if not float
-        if not self._is_float:
+        elif not self._is_float:
             new_value = round(new_value)
         
         if new_value != self._value:
@@ -824,13 +887,32 @@ class PortItem(QGraphicsEllipseItem):
 
 
 class ConnectionItem(QGraphicsPathItem):
-    def __init__(self, source_port: PortItem, target_port: Optional[PortItem] = None) -> None:
+    MAX_JOINTS = 4
+    JOINT_RADIUS = 4.0
+    JOINT_HIT_RADIUS = 8.0  # Larger hit area for easier clicking
+    
+    def __init__(self, source_port: PortItem, target_port: Optional[PortItem] = None, connection: Optional[Connection] = None) -> None:
         super().__init__()
         self.source_port = source_port
         self.target_port = target_port
+        self.connection = connection  # Reference to Connection object for persistence
+        self.joints: List[QPointF] = []  # Joint positions in scene coordinates
+        self._selected_joint_index: Optional[int] = None  # For joint removal
+        self._dragging_joint_index: Optional[int] = None  # Joint being dragged
+        self._drag_start_pos: Optional[QPointF] = None  # Starting position when drag begins
+        
+        # Load joints from connection if available
+        if connection and connection.joints:
+            self.joints = [QPointF(x, y) for x, y in connection.joints]
+        
         self.setZValue(-1)
         self.setPen(QPen(QColor(Colors.CONNECTION_NORMAL), 2.5))
         self.setAcceptHoverEvents(True)
+        self.setAcceptTouchEvents(False)
+        # Enable mouse events for joint creation and dragging
+        self.setAcceptedMouseButtons(Qt.LeftButton | Qt.RightButton)
+        # Enable keyboard focus for Delete key support
+        self.setFlag(QGraphicsItem.ItemIsFocusable, True)
         self._is_hovered = False
         self.update_path()
     
@@ -845,20 +927,301 @@ class ConnectionItem(QGraphicsPathItem):
         self.setPen(QPen(QColor(Colors.CONNECTION_NORMAL), 2.5))
         self.update()
         super().hoverLeaveEvent(event)
-
+    
+    def mousePressEvent(self, event) -> None:
+        """Handle mouse clicks on connection to create, drag, or select joints."""
+        if event.button() == Qt.LeftButton:
+            scene_pos = event.scenePos()
+            
+            # Check if clicking on an existing joint (for dragging or selection)
+            clicked_joint = self._get_joint_at(scene_pos)
+            if clicked_joint is not None:
+                # Ensure current joints are saved to connection before saving state
+                self._save_joints_to_connection()
+                
+                # Save state for undo/redo before starting drag (state will have current joint positions)
+                self._save_state_for_undo()
+                
+                # Start dragging the joint
+                self._dragging_joint_index = clicked_joint
+                self._drag_start_pos = scene_pos
+                self._selected_joint_index = clicked_joint
+                
+                # Set focus to this connection item so it can receive keyboard events
+                self.setFocus()
+                
+                event.accept()
+                return
+            
+            # Check if clicking on the path itself (not on a joint)
+            if self._is_point_on_path(scene_pos):
+                # Clear any selected joint
+                self._selected_joint_index = None
+                # Create new joint if under limit
+                if len(self.joints) < self.MAX_JOINTS:
+                    self._add_joint(scene_pos)
+                    event.accept()
+                else:
+                    # Show feedback that limit is reached
+                    event.accept()
+                return
+            else:
+                # Clicked elsewhere - clear selection
+                self._selected_joint_index = None
+                self.clearFocus()
+        
+        super().mousePressEvent(event)
+    
+    def mouseMoveEvent(self, event) -> None:
+        """Handle mouse movement to drag joints."""
+        if self._dragging_joint_index is not None:
+            scene_pos = event.scenePos()
+            
+            # Update joint position
+            if 0 <= self._dragging_joint_index < len(self.joints):
+                self.joints[self._dragging_joint_index] = scene_pos
+                # Save joints to connection during drag (for real-time updates)
+                self._save_joints_to_connection()
+                self.update_path()
+                self.update()
+                event.accept()
+                return
+        
+        super().mouseMoveEvent(event)
+    
+    def mouseReleaseEvent(self, event) -> None:
+        """Handle mouse release to stop dragging joints."""
+        if event.button() == Qt.LeftButton and self._dragging_joint_index is not None:
+            # Final update
+            if 0 <= self._dragging_joint_index < len(self.joints):
+                scene_pos = event.scenePos()
+                self.joints[self._dragging_joint_index] = scene_pos
+                self._save_joints_to_connection()
+                self.update_path()
+                self.update()
+            
+            # Stop dragging but keep selection (so Delete key can work)
+            self._dragging_joint_index = None
+            self._drag_start_pos = None
+            # Keep focus so Delete key works
+            self.setFocus()
+            event.accept()
+            return
+        
+        super().mouseReleaseEvent(event)
+    
+    def contextMenuEvent(self, event) -> None:
+        """Handle right-click to remove joints."""
+        scene_pos = event.scenePos()
+        clicked_joint = self._get_joint_at(scene_pos)
+        
+        if clicked_joint is not None:
+            # Remove the joint
+            self._remove_joint(clicked_joint)
+            event.accept()
+        else:
+            super().contextMenuEvent(event)
+    
+    def _get_joint_at(self, pos: QPointF) -> Optional[int]:
+        """Find joint index at given position, or None if no joint there."""
+        for i, joint_pos in enumerate(self.joints):
+            dist = (pos - joint_pos).manhattanLength()
+            if dist <= self.JOINT_HIT_RADIUS:
+                return i
+        return None
+    
+    def _is_point_on_path(self, pos: QPointF, tolerance: float = 10.0) -> bool:
+        """Check if a point is on or near the connection path."""
+        # Convert scene position to item coordinates
+        item_pos = self.mapFromScene(pos)
+        path = self.path()
+        # Create a small rect around the point
+        hit_rect = QRectF(item_pos.x() - tolerance, item_pos.y() - tolerance, tolerance * 2, tolerance * 2)
+        # Check if path intersects with this rect
+        return path.intersects(hit_rect) or path.contains(item_pos)
+    
+    def _add_joint(self, pos: QPointF) -> None:
+        """Add a joint at the specified position."""
+        if len(self.joints) >= self.MAX_JOINTS:
+            return
+        
+        # Ensure current joints are saved to connection before saving state
+        self._save_joints_to_connection()
+        
+        # Save state for undo/redo (state will have current joints, before adding new one)
+        self._save_state_for_undo()
+        
+        # Insert joint in order along the path
+        self._insert_joint_along_path(pos)
+        self._save_joints_to_connection()
+        self.update_path()
+        self.update()
+    
+    def _insert_joint_along_path(self, pos: QPointF) -> None:
+        """Insert joint at appropriate position along path based on distance."""
+        # Rebuild path temporarily to find closest point
+        start = self.source_port.scenePos()
+        end = self.target_port.scenePos() if self.target_port else getattr(self, "target_pos", start)
+        
+        temp_path = QPainterPath(start)
+        current_point = start
+        waypoints = self.joints + [end]
+        
+        for target_point in waypoints:
+            dx = (target_point.x() - current_point.x()) * 0.5
+            c1 = QPointF(current_point.x() + dx, current_point.y())
+            c2 = QPointF(target_point.x() - dx, target_point.y())
+            temp_path.cubicTo(c1, c2, target_point)
+            current_point = target_point
+        
+        # Find the closest point on the path
+        closest_point = pos
+        min_dist = float('inf')
+        closest_t = 0.0
+        
+        # Sample points along the path to find closest
+        for t in range(0, 101, 2):  # Sample at 2% intervals
+            point_at_t = temp_path.pointAtPercent(t / 100.0)
+            dist = (pos - point_at_t).manhattanLength()
+            if dist < min_dist:
+                min_dist = dist
+                closest_point = point_at_t
+                closest_t = t / 100.0
+        
+        # Find insertion index based on path position (t value)
+        if not self.joints:
+            self.joints.append(closest_point)
+            return
+        
+        # Calculate approximate t values for existing joints
+        joint_t_values = []
+        for joint in self.joints:
+            min_joint_t = 0.0
+            min_joint_dist = float('inf')
+            for t in range(0, 101, 2):
+                point_at_t = temp_path.pointAtPercent(t / 100.0)
+                dist = (joint - point_at_t).manhattanLength()
+                if dist < min_joint_dist:
+                    min_joint_dist = dist
+                    min_joint_t = t / 100.0
+            joint_t_values.append(min_joint_t)
+        
+        # Insert at appropriate position based on t value
+        insert_index = 0
+        for i, joint_t in enumerate(joint_t_values):
+            if closest_t < joint_t:
+                insert_index = i
+                break
+            insert_index = i + 1
+        
+        self.joints.insert(insert_index, closest_point)
+    
+    def _remove_joint(self, index: int) -> None:
+        """Remove a joint at the given index."""
+        if 0 <= index < len(self.joints):
+            # Ensure current joints are saved to connection before saving state
+            self._save_joints_to_connection()
+            
+            # Save state for undo/redo (state will have current joints, before removal)
+            self._save_state_for_undo()
+            
+            self.joints.pop(index)
+            self._save_joints_to_connection()
+            self.update_path()
+            self.update()
+    
+    def _save_joints_to_connection(self) -> None:
+        """Save joints to connection object for persistence."""
+        if self.connection:
+            self.connection.joints = [(float(j.x()), float(j.y())) for j in self.joints]
+    
+    def _save_state_for_undo(self) -> None:
+        """Save state to undo manager before joint operation."""
+        # First, ensure joints are saved to connection object
+        self._save_joints_to_connection()
+        
+        # Then save state
+        scene = self.scene()
+        if scene and hasattr(scene, '_save_state'):
+            scene._save_state()
+    
+    def reload_joints_from_connection(self) -> None:
+        """Reload joints from connection object (used after undo/redo)."""
+        if self.connection and self.connection.joints:
+            self.joints = [QPointF(x, y) for x, y in self.connection.joints]
+        else:
+            self.joints = []
+        self.update_path()
+        self.update()
+    
+    def keyPressEvent(self, event) -> None:
+        """Handle keyboard events for joint deletion."""
+        if event.key() == Qt.Key_Delete or event.key() == Qt.Key_Backspace:
+            if self._selected_joint_index is not None and 0 <= self._selected_joint_index < len(self.joints):
+                # Remove the selected joint
+                self._remove_joint(self._selected_joint_index)
+                self._selected_joint_index = None
+                event.accept()
+                return
+        
+        super().keyPressEvent(event)
+    
     def set_target_pos(self, pos: QPointF) -> None:
         self.target_pos = pos
         self.update_path()
 
     def update_path(self) -> None:
+        """Update the connection path, using joints as fixed anchor points."""
         start = self.source_port.scenePos()
         end = self.target_port.scenePos() if self.target_port else getattr(self, "target_pos", start)
-        path = QPainterPath(start)
-        dx = (end.x() - start.x()) * 0.5
-        c1 = QPointF(start.x() + dx, start.y())
-        c2 = QPointF(end.x() - dx, end.y())
-        path.cubicTo(c1, c2, end)
+        
+        # Convert scene coordinates to item coordinates for the path
+        start_item = self.mapFromScene(start)
+        end_item = self.mapFromScene(end)
+        
+        path = QPainterPath(start_item)
+        
+        # Build path through joints
+        current_point = start_item
+        waypoints = [self.mapFromScene(joint) for joint in self.joints] + [end_item]
+        
+        for target_point in waypoints:
+            # Create cubic bezier segment from current_point to target_point
+            dx = (target_point.x() - current_point.x()) * 0.5
+            c1 = QPointF(current_point.x() + dx, current_point.y())
+            c2 = QPointF(target_point.x() - dx, target_point.y())
+            path.cubicTo(c1, c2, target_point)
+            current_point = target_point
+        
         self.setPath(path)
+    
+    def shape(self) -> QPainterPath:
+        """Override shape to make path easier to click (wider hit area)."""
+        path = super().shape()
+        # Create a stroked path with wider width for better hit detection
+        stroked_path = QPainterPathStroker()
+        stroked_path.setWidth(10.0)  # Wider hit area
+        return stroked_path.createStroke(path)
+    
+    def paint(self, painter: QPainter, option, widget=None) -> None:
+        """Override paint to draw joints."""
+        # Draw the path first
+        super().paint(painter, option, widget)
+        
+        # Draw joints
+        for i, joint_pos in enumerate(self.joints):
+            # Convert scene coordinates to item coordinates
+            item_pos = self.mapFromScene(joint_pos)
+            
+            # Highlight selected/dragged joint
+            if i == self._selected_joint_index or i == self._dragging_joint_index:
+                painter.setPen(QPen(QColor(Colors.CONNECTION_HOVER), 2))
+                painter.setBrush(QBrush(QColor(Colors.CONNECTION_HOVER)))
+                painter.drawEllipse(item_pos, self.JOINT_RADIUS + 2, self.JOINT_RADIUS + 2)
+            else:
+                painter.setPen(QPen(QColor(Colors.CONNECTION_NORMAL), 1.5))
+                painter.setBrush(QBrush(QColor(Colors.CONNECTION_NORMAL)))
+                painter.drawEllipse(item_pos, self.JOINT_RADIUS, self.JOINT_RADIUS)
 
 
 class CommentBoxItem(QGraphicsItem):
@@ -1351,6 +1714,8 @@ class NodeItem(QGraphicsItem):
         self.input_ports: Dict[str, PortItem] = {}
         self.output_ports: Dict[str, PortItem] = {}
         self._inline_editors: Dict[str, QGraphicsProxyWidget] = {}  # Store inline property editors
+        self._insights_panel_proxy: Optional[QGraphicsProxyWidget] = None  # Insights panel for dataset nodes
+        self._insights_panel: Optional[DatasetInsightsPanel] = None
         self.setFlags(
             QGraphicsItem.ItemIsMovable
             | QGraphicsItem.ItemIsSelectable
@@ -1374,6 +1739,7 @@ class NodeItem(QGraphicsItem):
         self._update_size()
         self._create_inline_editors()  # Create inline property editors
         self._update_ports()  # Position ports after editors (ports go below editors)
+        self._create_insights_panel()  # Create insights panel for dataset nodes
         self.update_paused_state()
     
     def _get_node_width_for_type(self, type_name: str) -> float:
@@ -1457,6 +1823,14 @@ class NodeItem(QGraphicsItem):
             skip_patterns = []
             MAX_INLINE_EDITORS = 10  # Allow more editors for custom nodes with parameters
         else:
+            # Check if this is an ML model node that needs more editors
+            ml_model_nodes = {
+                "random_forest", "gradient_boosting", "xgboost", "lightgbm", "catboost",
+                "linear_regression", "logistic_regression", "decision_tree", "svm",
+                "adaboost", "knn", "naive_bayes"
+            }
+            is_ml_model = self.instance.definition.type_name in ml_model_nodes
+            
             # For other nodes, skip styling/color properties
             skip_patterns = [
                 "background_color", "grid_color", "line_color", "point_color", 
@@ -1466,7 +1840,7 @@ class NodeItem(QGraphicsItem):
                 "grid_visible", "show_values", "show_ap", "show_auc",
                 "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
             ]
-            MAX_INLINE_EDITORS = 5  # Keep non-viz nodes compact
+            MAX_INLINE_EDITORS = 8 if is_ml_model else 5  # More for ML models to show save_model
         
         # Calculate starting Y position for editors (below title, above ports)
         editor_start_y = -self.height / 2 + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
@@ -1476,11 +1850,29 @@ class NodeItem(QGraphicsItem):
         current_y = editor_start_y
         editor_count = 0
         
+        # Special handling for outlier_treatment dynamic properties
+        allowed_props = None
+        if self.instance.definition.type_name == "outlier_treatment":
+            strategy = self.instance.properties.get("strategy", "iqr")
+            allowed_props = {"strategy", "columns"}
+            if strategy == "percentile":
+                allowed_props.update({"lower_percentile", "upper_percentile"})
+            elif strategy == "iqr":
+                allowed_props.add("iqr_multiplier")
+            elif strategy == "zscore":
+                allowed_props.add("zscore_threshold")
+            elif strategy == "winsorize":
+                allowed_props.add("winsorize_limit")
+        
         # Create editors for each property in schema
         for prop_key, prop_field in schema.items():
             # Stop if we've reached the limit
             if editor_count >= MAX_INLINE_EDITORS:
                 break
+            
+            # Use dynamic filtering if defined
+            if allowed_props is not None and prop_key not in allowed_props:
+                continue
             
             # Skip internal properties
             if prop_key.startswith("_"):
@@ -1567,6 +1959,14 @@ class NodeItem(QGraphicsItem):
                 proxy.scene().removeItem(proxy)
         self._inline_editors.clear()
     
+    def _clear_insights_panel(self) -> None:
+        """Remove insights panel."""
+        if self._insights_panel_proxy:
+            if self._insights_panel_proxy.scene():
+                self._insights_panel_proxy.scene().removeItem(self._insights_panel_proxy)
+            self._insights_panel_proxy = None
+        self._insights_panel = None
+    
     def refresh_inline_editors(self) -> None:
         """Refresh inline editors (e.g., when properties change)."""
         self._update_size()  # Update size first to accommodate new editors
@@ -1595,11 +1995,11 @@ class NodeItem(QGraphicsItem):
             if sdk_meta:
                 # This is a dynamic slider parameter - use numeric editor
                 return self._create_numeric_editor(prop_key, prop_field, current_value, width)
-            # Only show code editor launcher if no dynamic parameters (not transformed)
-            if prop_key == "code" and not self.instance.properties.get("_parsed_parameters"):
-                return self._create_code_editor_launcher(prop_key, current_value, width)
+            # Skip code property - double-click opens editor, no inline buttons needed
+            if prop_key == "code":
+                return None
         
-        if prop_key == "columns" and node_type in ("categorical_encoding", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns"):
+        if prop_key == "columns" and node_type in ("categorical_encoding", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns", "outlier_treatment", "distribution_transform"):
             return self._create_multi_column_selector(prop_key, prop_field, current_value, width)
         
         # Dataset selector dropdown for dataset nodes
@@ -1625,6 +2025,10 @@ class NodeItem(QGraphicsItem):
             return self._create_dropdown_editor(prop_key, prop_field, current_value, width)
         
         # Numeric inputs - check by common keywords
+        # Special case: row_limit on dataset nodes should use snapping slider with dataset row count
+        if prop_key == "row_limit" and node_type == "dataset":
+            return self._create_row_limit_slider(prop_key, prop_field, current_value, width)
+        
         if any(key in prop_key.lower() for key in ["size", "width", "alpha", "bins", "window", "sigma", "degree", "ratio", "rate", "tolerance", "state", "iter", "percentile", "multiplier", "threshold", "limit", "n_", "max_", "min_", "num_"]):
             return self._create_numeric_editor(prop_key, prop_field, current_value, width)
         
@@ -1721,6 +2125,14 @@ class NodeItem(QGraphicsItem):
                     self.instance.properties["row_limit"] = str(rows)
                     # Refresh editors to update row_limit slider
                     self.refresh_inline_editors()
+                    # Trigger insights analysis (only if panel exists)
+                    if self._insights_panel:
+                        self._trigger_insights_analysis(ref)
+            else:
+                # Dataset cleared - clear insights
+                if self._insights_panel:
+                    self._insights_panel._clear_content()
+                    self._insights_panel.stop_loading()
         
         dropdown.valueChanged.connect(on_changed)
         layout.addWidget(dropdown)
@@ -2036,79 +2448,86 @@ class NodeItem(QGraphicsItem):
             max_val = 100
             decimals = 2
             
-            # Check for SDK node property metadata first
-            node_type = self.instance.definition.type_name
-            sdk_metadata = None
-            try:
-                from ..core.node_sdk.ui_generator import get_sdk_property_metadata
-                sdk_metadata = get_sdk_property_metadata(node_type, prop_key)
-            except ImportError:
-                pass  # SDK not available, use heuristics
-            
-            if sdk_metadata:
-                # Use SDK metadata for slider properties
-                min_val = sdk_metadata["min"]
-                max_val = sdk_metadata["max"]
-                step = sdk_metadata["step"]
-                is_float = sdk_metadata.get("is_float", False)
-                # Calculate decimals from step
-                if step < 1.0:
-                    step_str = str(step)
-                    if '.' in step_str:
-                        decimals = len(step_str.split('.')[-1].rstrip('0'))
-                    else:
-                        decimals = 2
-                elif is_float:
-                    decimals = 2
-                else:
-                    decimals = 0
+            # Priority 1: Check if PropertyField has explicit slider settings
+            if prop_field.property_type == "slider":
+                min_val = prop_field.slider_min
+                max_val = prop_field.slider_max
+                decimals = prop_field.slider_decimals
+                is_float = decimals > 0
             else:
-                # Fall back to heuristics for non-SDK nodes
-                # Float properties (0-1 range): test_size, ratio, alpha, rate, threshold
-                if any(key in prop_key.lower() for key in ["test_size", "ratio", "alpha", "rate", "threshold", "tolerance"]):
-                    is_float = True
-                    min_val = 0.0
-                    max_val = 1.0
-                    decimals = 2
-                # Integer properties with specific ranges
-                elif "random_state" in prop_key.lower() or "state" in prop_key.lower():
-                    min_val = 0
-                    max_val = 9999
-                elif "iter" in prop_key.lower():
-                    min_val = 1
-                    max_val = 10000
-                elif "bins" in prop_key.lower():
-                    min_val = 2
-                    max_val = 100
-                elif "window" in prop_key.lower():
-                    min_val = 1
-                    max_val = 100
-                elif "degree" in prop_key.lower():
-                    min_val = 1
-                    max_val = 10
-                elif "percentile" in prop_key.lower():
-                    min_val = 0
-                    max_val = 100
-                elif "multiplier" in prop_key.lower():
-                    is_float = True
-                    min_val = 0.1
-                    max_val = 10.0
-                    decimals = 1
-                elif "limit" in prop_key.lower():
-                    min_val = 1
-                    max_val = 1000
-                elif "size" in prop_key.lower():
-                    # For sizes other than test_size (which is already handled above)
-                    min_val = 1
-                    max_val = 1000
-                elif "width" in prop_key.lower():
-                    min_val = 1
-                    max_val = 500
-                elif "sigma" in prop_key.lower():
-                    is_float = True
-                    min_val = 0.1
-                    max_val = 10.0
-                    decimals = 1
+                # Priority 2: Check for SDK node property metadata
+                node_type = self.instance.definition.type_name
+                sdk_metadata = None
+                try:
+                    from ..core.node_sdk.ui_generator import get_sdk_property_metadata
+                    sdk_metadata = get_sdk_property_metadata(node_type, prop_key)
+                except ImportError:
+                    pass  # SDK not available, use heuristics
+                
+                if sdk_metadata:
+                    # Use SDK metadata for slider properties
+                    min_val = sdk_metadata["min"]
+                    max_val = sdk_metadata["max"]
+                    step = sdk_metadata["step"]
+                    is_float = sdk_metadata.get("is_float", False)
+                    # Calculate decimals from step
+                    if step < 1.0:
+                        step_str = str(step)
+                        if '.' in step_str:
+                            decimals = len(step_str.split('.')[-1].rstrip('0'))
+                        else:
+                            decimals = 2
+                    elif is_float:
+                        decimals = 2
+                    else:
+                        decimals = 0
+                else:
+                    # Fall back to heuristics for non-SDK nodes
+                    # Float properties (0-1 range): test_size, ratio, alpha, rate, threshold
+                    if any(key in prop_key.lower() for key in ["test_size", "ratio", "alpha", "rate", "threshold", "tolerance"]):
+                        is_float = True
+                        min_val = 0.0
+                        max_val = 1.0
+                        decimals = 2
+                    # Integer properties with specific ranges
+                    elif "random_state" in prop_key.lower() or "state" in prop_key.lower():
+                        min_val = 0
+                        max_val = 9999
+                    elif "iter" in prop_key.lower():
+                        min_val = 1
+                        max_val = 10000
+                    elif "bins" in prop_key.lower():
+                        min_val = 2
+                        max_val = 100
+                    elif "window" in prop_key.lower():
+                        min_val = 1
+                        max_val = 100
+                    elif "degree" in prop_key.lower():
+                        min_val = 1
+                        max_val = 10
+                    elif "percentile" in prop_key.lower():
+                        min_val = 0
+                        max_val = 100
+                    elif "multiplier" in prop_key.lower():
+                        is_float = True
+                        min_val = 0.1
+                        max_val = 10.0
+                        decimals = 1
+                    elif "limit" in prop_key.lower():
+                        min_val = 1
+                        max_val = 1000
+                    elif "size" in prop_key.lower():
+                        # For sizes other than test_size (which is already handled above)
+                        min_val = 1
+                        max_val = 1000
+                    elif "width" in prop_key.lower():
+                        min_val = 1
+                        max_val = 500
+                    elif "sigma" in prop_key.lower():
+                        is_float = True
+                        min_val = 0.1
+                        max_val = 10.0
+                        decimals = 1
             
             # Create the Blender-style slider
             slider = BlenderSliderWidget(
@@ -2126,6 +2545,76 @@ class NodeItem(QGraphicsItem):
                     self.instance.properties[prop_key] = str(value)
                 else:
                     self.instance.properties[prop_key] = str(int(value))
+                self._emit_property_changed()
+            
+            slider.valueChanged.connect(on_changed)
+            layout.addWidget(slider)
+            
+        except (ValueError, TypeError):
+            return self._create_text_editor(prop_key, prop_field, current_value, width)
+        
+        return container
+    
+    def _create_row_limit_slider(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a snapping slider for dataset row limit with 10 discrete segments."""
+        container = QWidget()
+        container.setFixedHeight(28)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+        
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 2, 0, 2)
+        layout.setSpacing(0)
+        
+        try:
+            num_value = int(current_value) if current_value else 0
+            
+            # Get max value from dataset
+            max_val = 10000  # Default fallback
+            dataset_id = self.instance.properties.get("dataset_id")
+            if dataset_id:
+                scene = self.scene()
+                if hasattr(scene, 'dataset_manager') and scene.dataset_manager:
+                    dataset_ref = scene.dataset_manager.get_dataset(dataset_id)
+                    if dataset_ref and dataset_ref.dataframe is not None:
+                        max_val = len(dataset_ref.dataframe)
+            
+            # Calculate nice snap step (10 segments, rounded to nice number)
+            # e.g., 1296675 rows -> step ~130000 -> round to 150000
+            raw_step = max_val / 10
+            if raw_step > 0:
+                # Find order of magnitude
+                import math
+                magnitude = 10 ** int(math.floor(math.log10(raw_step)))
+                # Round to 1, 2, or 5 times the magnitude
+                normalized = raw_step / magnitude
+                if normalized <= 1.5:
+                    snap_step = magnitude
+                elif normalized <= 3.5:
+                    snap_step = 2 * magnitude
+                elif normalized <= 7.5:
+                    snap_step = 5 * magnitude
+                else:
+                    snap_step = 10 * magnitude
+            else:
+                snap_step = 1000
+            
+            # Ensure snap_step is at least 1
+            snap_step = max(1, int(snap_step))
+            
+            slider = BlenderSliderWidget(
+                label="Rows",
+                min_val=0,
+                max_val=max_val,
+                value=num_value,
+                is_float=False,
+                decimals=0,
+                snap_step=snap_step
+            )
+            slider.setFixedHeight(22)
+            
+            def on_changed(value):
+                self.instance.properties[prop_key] = str(int(value))
                 self._emit_property_changed()
             
             slider.valueChanged.connect(on_changed)
@@ -2216,6 +2705,28 @@ class NodeItem(QGraphicsItem):
         
         btn.clicked.connect(open_editor)
         layout.addWidget(btn)
+        
+        # Convert to Node button
+        convert_btn = QPushButton("Convert to Node")
+        convert_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #2d2d30;
+                border: 1px solid #3e3e42;
+                border-radius: 3px;
+                color: #e0e0e0;
+                padding: 4px;
+            }
+            QPushButton:hover {
+                background-color: #3e3e42;
+                border-color: #007acc;
+            }
+        """)
+        
+        def convert_node():
+            self._convert_code_to_node()
+            
+        convert_btn.clicked.connect(convert_node)
+        layout.addWidget(convert_btn)
         
         return container
 
@@ -2388,6 +2899,12 @@ class NodeItem(QGraphicsItem):
             # Refresh ports if needed (for dynamic outputs or inputs)
             if self.instance.definition.supports_dynamic_outputs or self.instance.definition.supports_dynamic_inputs:
                 self.refresh_ports()
+            
+            # Refresh inline editors for nodes with dynamic properties
+            if self.instance.definition.type_name in ("outlier_treatment", "dataset"):
+                # Use singleShot to defer the refresh, preventing crash due to
+                # destroying widget while it's still processing the signal
+                QTimer.singleShot(0, self.refresh_inline_editors)
 
     def _update_ports(self) -> None:
         """Update ports based on current instance definition and properties."""
@@ -2423,6 +2940,10 @@ class NodeItem(QGraphicsItem):
     
     def _update_size(self) -> None:
         """Update node size based on current ports and inline editors."""
+        # IMPORTANT: Notify the graphics system that geometry is about to change
+        # This prevents rendering artifacts when node size changes
+        self.prepareGeometryChange()
+        
         effective_outputs = self.instance.get_effective_outputs()
         effective_inputs = self.instance.get_effective_inputs() if hasattr(self.instance, 'get_effective_inputs') else self.instance.definition.inputs
         max_ports = max(len(effective_inputs), len(effective_outputs))
@@ -2442,21 +2963,72 @@ class NodeItem(QGraphicsItem):
             skip_patterns = []
             schema = dynamic_schema  # Use dynamic schema for size calculation
         else:
-            MAX_INLINE_EDITORS = 5
-            skip_patterns = [
-                "background_color", "grid_color", "line_color", "point_color", 
-                "curve_color", "bar_color", "train_color", "val_color", "value_color",
-                "diagonal_color", "gradient_start", "gradient_end", "colormap",
-                "x_label", "y_label", "z_label", "title", "legend_visible", 
-                "grid_visible", "show_values", "show_ap", "show_auc",
-                "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
-            ]
+            # Check for visualization nodes
+            visualization_nodes = {
+                "scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot",
+                "feature_distribution", "correlation_heatmap", "loss_curve", "model_comparison"
+            }
+            is_visualization_node = self.instance.definition.type_name in visualization_nodes
+            
+            # Check for ML model nodes
+            ml_model_nodes = {
+                "random_forest", "gradient_boosting", "xgboost", "lightgbm", "catboost",
+                "linear_regression", "logistic_regression", "decision_tree", "svm",
+                "adaboost", "knn", "naive_bayes"
+            }
+            is_ml_model = self.instance.definition.type_name in ml_model_nodes
+            
+            if is_visualization_node:
+                MAX_INLINE_EDITORS = 15
+                skip_patterns = [
+                    "smoothing_alpha", "smoothing_polyorder", "smoothing_sigma", "smoothing_expression",
+                    "gradient_start", "gradient_end"
+                ]
+            elif is_ml_model:
+                MAX_INLINE_EDITORS = 8
+                skip_patterns = [
+                    "background_color", "grid_color", "line_color", "point_color", 
+                    "curve_color", "bar_color", "train_color", "val_color", "value_color",
+                    "diagonal_color", "gradient_start", "gradient_end", "colormap",
+                    "x_label", "y_label", "z_label", "title", "legend_visible", 
+                    "grid_visible", "show_values", "show_ap", "show_auc",
+                    "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
+                ]
+            else:
+                MAX_INLINE_EDITORS = 5
+                skip_patterns = [
+                    "background_color", "grid_color", "line_color", "point_color", 
+                    "curve_color", "bar_color", "train_color", "val_color", "value_color",
+                    "diagonal_color", "gradient_start", "gradient_end", "colormap",
+                    "x_label", "y_label", "z_label", "title", "legend_visible", 
+                    "grid_visible", "show_values", "show_ap", "show_auc",
+                    "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
+                ]
             schema = PROPERTY_SCHEMAS.get(self.instance.definition.type_name, {})
+        
+        # Special handling for outlier_treatment dynamic properties in size calculation
+        allowed_props = None
+        if self.instance.definition.type_name == "outlier_treatment":
+            strategy = self.instance.properties.get("strategy", "iqr")
+            allowed_props = {"strategy", "columns"}
+            if strategy == "percentile":
+                allowed_props.update({"lower_percentile", "upper_percentile"})
+            elif strategy == "iqr":
+                allowed_props.add("iqr_multiplier")
+            elif strategy == "zscore":
+                allowed_props.add("zscore_threshold")
+            elif strategy == "winsorize":
+                allowed_props.add("winsorize_limit")
         
         num_editors = 0
         for prop_key in schema.keys():
             if num_editors >= MAX_INLINE_EDITORS:
                 break
+            
+            # Use dynamic filtering if defined
+            if allowed_props is not None and prop_key not in allowed_props:
+                continue
+            
             if prop_key.startswith("_"):
                 continue
             if any(pattern in prop_key.lower() for pattern in skip_patterns):
@@ -2539,12 +3111,105 @@ class NodeItem(QGraphicsItem):
                     target_port = target_item.input_ports.get(conn.target_port)
                     
                     if source_port and target_port:
-                        conn_item = ConnectionItem(source_port, target_port)
+                        conn_item = ConnectionItem(source_port, target_port, conn)
                         scene.addItem(conn_item)
                         key = (conn.source_node, conn.source_port, conn.target_node, conn.target_port)
                         scene._connection_items[key] = conn_item
             
             scene.refresh_connections()
+        self.update()
+    
+    def _create_insights_panel(self) -> None:
+        """Create insights panel for dataset nodes."""
+        # Only create for dataset nodes
+        if self.instance.definition.type_name not in ("dataset", "test_dataset"):
+            return
+        
+        # Create the panel widget
+        self._insights_panel = DatasetInsightsPanel()
+        
+        # Connect to expand/collapse signal to update bounding rect
+        self._insights_panel.expanded_changed.connect(self._on_insights_panel_expanded_changed)
+        
+        # Create proxy widget to embed in graphics scene
+        self._insights_panel_proxy = QGraphicsProxyWidget(self)
+        self._insights_panel_proxy.setWidget(self._insights_panel)
+        self._insights_panel_proxy.setFlags(
+            QGraphicsItem.ItemIsFocusable |
+            QGraphicsItem.ItemIsSelectable
+        )
+        self._insights_panel_proxy.setAcceptHoverEvents(True)
+        self._insights_panel_proxy.setAcceptedMouseButtons(Qt.LeftButton | Qt.RightButton)
+        
+        # Position panel below the node
+        self._update_insights_panel_position()
+        
+        # Use QTimer to defer analysis until after node is fully added to scene
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(100, self._try_trigger_insights_analysis)
+    
+    def _on_insights_panel_expanded_changed(self, expanded: bool):
+        """Handle insights panel expand/collapse."""
+        self.prepareGeometryChange()
+        self._update_insights_panel_position()
+        self.update()
+    
+    def _update_insights_panel_position(self) -> None:
+        """Update insights panel position below the node."""
+        if not self._insights_panel_proxy or not self._insights_panel:
+            return
+        
+        # Match panel width to node width
+        self._insights_panel.setFixedWidth(int(self.width))
+        
+        # Position panel centered below the node
+        panel_x = -self.width / 2
+        panel_y = self.height / 2  # Below the node
+        self._insights_panel_proxy.setPos(panel_x, panel_y)
+        self._insights_panel_proxy.setZValue(5)  # Above node body but below connections
+    
+    def _try_trigger_insights_analysis(self) -> None:
+        """Try to trigger insights analysis if dataset is assigned."""
+        if not self._insights_panel:
+            return
+        
+        dataset_id = self.instance.properties.get("dataset_id")
+        if not dataset_id:
+            return
+        
+        scene = self.scene()
+        if not scene or not hasattr(scene, 'dataset_manager') or not scene.dataset_manager:
+            return
+        
+        ref = scene.dataset_manager.get_dataset(dataset_id)
+        if ref:
+            self._trigger_insights_analysis(ref)
+    
+    def _trigger_insights_analysis(self, dataset_ref) -> None:
+        """Trigger background analysis for dataset insights."""
+        if not self._insights_panel:
+            return
+        
+        # Get thread pool from scene
+        scene = self.scene()
+        if not scene:
+            return
+        
+        # Try to get thread pool from scene or create one
+        thread_pool = None
+        if hasattr(scene, 'thread_pool'):
+            thread_pool = scene.thread_pool
+        else:
+            # Create a thread pool if not available
+            from PySide6.QtCore import QThreadPool
+            thread_pool = QThreadPool.globalInstance()
+        
+        # Start analysis
+        self._insights_panel.start_analysis(dataset_ref, thread_pool)
+        
+        # Update panel position after analysis starts (in case size changes)
+        self._update_insights_panel_position()
+        self.prepareGeometryChange()
         self.update()
     
     def _update_title(self, new_title: str) -> None:
@@ -2560,12 +3225,38 @@ class NodeItem(QGraphicsItem):
         return self.instance.definition.display_name
 
     def boundingRect(self) -> QRectF:
-        return QRectF(-self.width / 2, -self.height / 2, self.width, self.height)
+        """Return bounding rect including insights panel if present."""
+        base_rect = QRectF(-self.width / 2, -self.height / 2, self.width, self.height)
+        
+        # Add insights panel height if present and expanded
+        if self._insights_panel and self._insights_panel._is_expanded:
+            panel_height = self._insights_panel.EXPANDED_HEIGHT
+        elif self._insights_panel:
+            panel_height = self._insights_panel.COLLAPSED_HEIGHT
+        else:
+            panel_height = 0
+        
+        if panel_height > 0:
+            # Extend bounding rect downward to include panel
+            base_rect.setBottom(base_rect.bottom() + panel_height)
+        
+        return base_rect
     
     def shape(self) -> QPainterPath:
         """Return the shape of the node for hit testing."""
         path = QPainterPath()
-        path.addRoundedRect(self.boundingRect(), self.CORNER_RADIUS, self.CORNER_RADIUS)
+        rect = self.boundingRect()
+        # Only round the top corners, bottom is extended for insights panel
+        if self._insights_panel:
+            # Node body (rounded top corners)
+            node_rect = QRectF(rect.left(), rect.top(), rect.width(), self.height)
+            path.addRoundedRect(node_rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            # Insights panel (rectangular, attached below)
+            if rect.height() > self.height:
+                panel_rect = QRectF(rect.left(), rect.top() + self.height, rect.width(), rect.height() - self.height)
+                path.addRect(panel_rect)
+        else:
+            path.addRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
         return path
 
     def paint(self, painter, option, widget=None) -> None:  # noqa: D401
@@ -2645,10 +3336,15 @@ class NodeItem(QGraphicsItem):
                 header_gradient.setColorAt(0, QColor("#4a4a4a"))
                 header_gradient.setColorAt(0.5, QColor("#3a3a3a"))
                 header_gradient.setColorAt(1, QColor("#2a2a2a"))
-            else:
-                header_gradient.setColorAt(0, QColor(self.HEADER_GRADIENT_TOP))
-                header_gradient.setColorAt(0.5, QColor(self.HEADER_GRADIENT_MID))
-                header_gradient.setColorAt(1, QColor(self.HEADER_GRADIENT_BOTTOM))
+                # Custom Nodes / Python Code - Special Yellow/Gold Style
+                if self.instance.definition.category == "Custom Nodes" or self.instance.definition.type_name == "python_code":
+                   header_gradient.setColorAt(0, QColor("#D4AF37"))      # Gold/Yellow Top
+                   header_gradient.setColorAt(0.5, QColor("#C5A028"))    # Gold Middle
+                   header_gradient.setColorAt(1, QColor("#A6861E"))      # Darker Gold Bottom
+                else:
+                    header_gradient.setColorAt(0, QColor(self.HEADER_GRADIENT_TOP))
+                    header_gradient.setColorAt(0.5, QColor(self.HEADER_GRADIENT_MID))
+                    header_gradient.setColorAt(1, QColor(self.HEADER_GRADIENT_BOTTOM))
             
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(header_gradient))
@@ -2865,7 +3561,13 @@ class NodeItem(QGraphicsItem):
             painter.drawText(label_rect, Qt.AlignRight | Qt.AlignVCenter | Qt.TextSingleLine, name)
 
     def itemChange(self, change, value):
-        if change == QGraphicsItem.ItemPositionHasChanged:
+        if change == QGraphicsItem.ItemSceneHasChanged:
+            # Item was added to or removed from scene
+            if value:  # Added to scene
+                # Try to trigger analysis now that we're in the scene
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(50, self._try_trigger_insights_analysis)
+        elif change == QGraphicsItem.ItemPositionHasChanged:
             self.instance.position = (self.pos().x(), self.pos().y())
             scene = self.scene()
             if isinstance(scene, NodeGraphScene):
@@ -2873,6 +3575,8 @@ class NodeItem(QGraphicsItem):
                 scene.refresh_connections()
                 # Update comment box bounds to fit the node (no constraining)
                 scene._update_comment_boxes_for_node(self.instance.node_id)
+            # Update insights panel position
+            self._update_insights_panel_position()
         return super().itemChange(change, value)
 
     def update_status(self, status: NodeStatus) -> None:
@@ -2938,7 +3642,7 @@ class NodeItem(QGraphicsItem):
         if self.instance.definition.type_name == "python_code":
             # Open external code editor
             print(f"[DEBUG] Double-click detected on python_code node: {self.instance.node_id}")
-            self._open_external_code_editor()
+            self._open_external_code_editor(event.screenPos())
             event.accept()
             return
         
@@ -2948,7 +3652,7 @@ class NodeItem(QGraphicsItem):
     def _convert_code_to_node(self) -> None:
         """Convert the python_code node's code into a registered SDK node."""
         from ..core.node_sdk.dynamic_registry import get_dynamic_registry
-        from PySide6.QtWidgets import QMessageBox, QInputDialog
+        from PySide6.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QLabel, QLineEdit, QCheckBox, QDialogButtonBox
         
         # Get the code
         code = self.instance.properties.get("code", "")
@@ -2979,51 +3683,67 @@ class NodeItem(QGraphicsItem):
             dynamic_registry = DynamicNodeRegistry(registry)
             set_dynamic_registry(dynamic_registry)
         
-        # Check if node was already generated
-        is_update = dynamic_registry.has_generated_node(self.instance.node_id)
+        # Create Custom Dialog
+        dialog = QDialog()
+        dialog.setWindowTitle("Convert to Node")
+        dialog.resize(400, 180)
         
-        # Ask for node name (only if new, or allow rename on update)
-        if is_update:
-            # For updates, use existing name or ask for new name
-            node_name, ok = QInputDialog.getText(
-                None,
-                "Update Node",
-                "Enter a name for the node (or leave empty to keep current name):",
-                text=""
-            )
-            if not ok:
-                return
-            # If empty, keep existing name (will be extracted from code)
-            node_name = node_name.strip() if node_name.strip() else None
-        else:
-            # For new nodes, ask for name
-            node_name, ok = QInputDialog.getText(
-                None,
-                "Convert to Node",
-                "Enter a name for the new node:",
-                text=f"Custom Node {self.instance.node_id[:8]}"
-            )
+        layout = QVBoxLayout(dialog)
+        
+        layout.addWidget(QLabel("Node Name:"))
+        name_input = QLineEdit()
+        name_input.setText(f"Custom Node {self.instance.node_id[:8]}")
+        # Select all text for easy replacement
+        name_input.selectAll()
+        layout.addWidget(name_input)
+        
+        layout.addSpacing(10)
+        
+        persist_cb = QCheckBox("Save to Custom Nodes category (Persistent)")
+        persist_cb.setToolTip("If checked, this node will be saved to your disk and available in future sessions.")
+        layout.addWidget(persist_cb)
+        
+        layout.addSpacing(10)
+        
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        button_box.accepted.connect(dialog.accept)
+        button_box.rejected.connect(dialog.reject)
+        layout.addWidget(button_box)
+        
+        name_input.setFocus()
+        
+        if dialog.exec() != QDialog.Accepted:
+            return
             
-            if not ok or not node_name.strip():
-                return
-            node_name = node_name.strip()
+        node_name = name_input.text().strip()
+        if not node_name:
+            QMessageBox.warning(None, "Invalid Name", "Node name cannot be empty.")
+            return
+
+        should_persist = persist_cb.isChecked()
         
         # Generate and register the node
         try:
-            definition = dynamic_registry.generate_and_register_node(
-                self.instance.node_id,
-                code,
-                node_name
-            )
+            definition = None
+            if should_persist:
+                 definition = dynamic_registry.save_custom_node(node_name, code)
+            else:
+                 definition = dynamic_registry.generate_and_register_node(
+                    self.instance.node_id,
+                    code,
+                    node_name
+                )
             
             if definition:
-                action = "updated" if is_update else "created"
+                action = "saved and registered" if should_persist else "registered"
+                location = "Custom Nodes" if should_persist else definition.category
+                
                 QMessageBox.information(
                     None,
                     "Success",
-                    f"Node '{definition.display_name}' has been {action} and registered!\n\n"
-                    f"It will appear in the '{definition.category}' category in the node palette.\n\n"
-                    f"Future code changes will automatically update this node."
+                    f"Node '{definition.display_name}' has been {action}!\n\n"
+                    f"It is available in the '{location}' category.\n"
+                    f"{'It will persist across restarts.' if should_persist else 'It is available for this session only.'}"
                 )
                 
                 # Refresh node palette
@@ -3042,6 +3762,8 @@ class NodeItem(QGraphicsItem):
                 "Error",
                 f"Error converting code to node:\n{str(e)}\n\n{traceback.format_exc()}"
             )
+
+
     
     def _refresh_node_palette_in_main_window(self) -> None:
         """Refresh the node palette in the main window."""
@@ -3071,24 +3793,69 @@ class NodeItem(QGraphicsItem):
             if isinstance(child, NodePalette):
                 child.refresh()
     
-    def _open_external_code_editor(self) -> None:
-        """Open the node's code in an external editor (VS Code, Cursor, etc.)."""
+    def _open_external_code_editor(self, pos: Optional[QPoint] = None) -> None:
+        """Open the node's code in an external editor with selection menu."""
         try:
-            from ..core.editor_launcher import open_external_editor, is_editor_open
+            from ..core.editor_launcher import open_external_editor, is_editor_open, detect_editors
+            from PySide6.QtGui import QCursor
             
             node_id = self.instance.node_id
             current_code = self.instance.properties.get("code", "")
             
-            # If already open, just refocus
-            if is_editor_open(node_id):
-                success, message = open_external_editor(node_id, current_code)
-                if not success:
-                    from PySide6.QtWidgets import QMessageBox
-                    QMessageBox.warning(
-                        None,
-                        "External Editor",
-                        f"Could not refocus editor:\n{message}"
-                    )
+            # Detect available editors
+            editors = detect_editors()
+            
+            if not editors:
+                # Fallback to built-in message
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(
+                    None,
+                    "No Editor Found",
+                    "No supported external code editors (VS Code, Cursor, Sublime) found."
+                )
+                return
+            
+            target_editor_name = None
+            
+            # If we have multiple editors or want to force selection, show menu
+            # The user explicitly requested a menu to select the editor
+            menu = QMenu()
+            menu.setStyleSheet("""
+                QMenu {
+                    background-color: #252526;
+                    border: 1px solid #3e3e42;
+                    padding: 4px;
+                }
+                QMenu::item {
+                    padding: 6px 20px;
+                    color: #cccccc;
+                }
+                QMenu::item:selected {
+                    background-color: #094771;
+                    color: #ffffff;
+                }
+            """)
+            
+            # Title action (disabled)
+            title = menu.addAction("Open with:")
+            title.setEnabled(False)
+            menu.addSeparator()
+            
+            # Add action for each editor
+            for ed in editors:
+                action = menu.addAction(ed.name)
+                action.setData(ed.name)
+            
+            # Show menu
+            if pos is None:
+                pos = QCursor.pos()
+                
+            selected_action = menu.exec(pos)
+            
+            if selected_action:
+                target_editor_name = selected_action.data()
+            else:
+                # User cancelled menu
                 return
             
             # Define callback to update node properties when code changes
@@ -3101,6 +3868,7 @@ class NodeItem(QGraphicsItem):
                 node_id=node_id,
                 initial_code=current_code,
                 on_code_changed=on_code_changed,
+                editor_name=target_editor_name
             )
             
             if not success:
@@ -3109,7 +3877,7 @@ class NodeItem(QGraphicsItem):
                 reply = QMessageBox.question(
                     None,
                     "External Editor Not Available",
-                    f"Could not open external editor:\n{message}\n\n"
+                    f"Could not open {target_editor_name}:\n{message}\n\n"
                     "Would you like to use the built-in editor instead?",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.Yes
@@ -3289,6 +4057,13 @@ class NodeGraphScene(QGraphicsScene):
             self._undo_manager.save_state(self.graph_model, self.registry)
             self.state_changed.emit()
     
+    def clear_status_colors(self) -> None:
+        """Clear execution status colors from all nodes (reset to IDLE)."""
+        from ..core.nodes import NodeStatus
+        for node_item in self._node_items.values():
+            if node_item.instance.status in (NodeStatus.SUCCESS, NodeStatus.ERROR, NodeStatus.RUNNING):
+                node_item.update_status(NodeStatus.IDLE)
+    
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
         """Draw modern grid background - supports infinite scrolling like Unreal Blueprints."""
         super().drawBackground(painter, rect)
@@ -3381,7 +4156,7 @@ class NodeGraphScene(QGraphicsScene):
             target_port=target_port,
         )
         self.graph_model.add_connection(connection)
-        item = ConnectionItem(source_port_item, target_port_item)
+        item = ConnectionItem(source_port_item, target_port_item, connection)
         self.addItem(item)
         key = (connection.source_node, connection.source_port, connection.target_node, connection.target_port)
         self._connection_items[key] = item
@@ -3483,7 +4258,7 @@ class NodeGraphScene(QGraphicsScene):
         
         # Create the new connection
         self.graph_model.add_connection(connection)
-        item = ConnectionItem(source_port, target_port)
+        item = ConnectionItem(source_port, target_port, connection)
         self.addItem(item)
         self._connection_items[existing_key] = item
         self.connection_created.emit(connection)
@@ -3498,6 +4273,8 @@ class NodeGraphScene(QGraphicsScene):
 
     def refresh_connections(self) -> None:
         for item in self._connection_items.values():
+            # Reload joints from connection (important after undo/redo)
+            item.reload_joints_from_connection()
             item.update_path()
 
     def delete_selected(self) -> None:
@@ -3919,7 +4696,7 @@ class NodeGraphScene(QGraphicsScene):
                 target_port = target_item.input_ports.get(conn.target_port)
                 
                 if source_port and target_port:
-                    item = ConnectionItem(source_port, target_port)
+                    item = ConnectionItem(source_port, target_port, conn)
                     self.addItem(item)
                     key = (conn.source_node, conn.source_port, conn.target_node, conn.target_port)
                     self._connection_items[key] = item
@@ -4009,8 +4786,6 @@ class NodeGraphScene(QGraphicsScene):
         
         if not ok or not name.strip():
             return  # User cancelled or entered empty name
-        
-        self._save_state()
         
         # Calculate bounding area of selected nodes
         min_x = float('inf')

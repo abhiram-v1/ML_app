@@ -6,7 +6,7 @@ Users define nodes using Python classes, and the engine automatically
 generates UI, ports, validates connections, and executes logic.
 """
 
-from .base import Node
+from .base import Node, node
 from .ports import Input, Output
 from .controls import Slider, Checkbox, Dropdown
 from .exceptions import (
@@ -14,12 +14,6 @@ from .exceptions import (
     NodeValidationError,
     NodeExecutionError,
     PortTypeMismatchError,
-)
-from .registry import (
-    register_sdk_node,
-    load_sdk_module,
-    scan_sdk_directory,
-    get_sdk_nodes,
 )
 from .converter import (
     sdk_node_to_definition,
@@ -47,6 +41,7 @@ from .dynamic_registry import (
 
 __all__ = [
     "Node",
+    "node",
     "Input",
     "Output",
     "Slider",
@@ -56,10 +51,6 @@ __all__ = [
     "NodeValidationError",
     "NodeExecutionError",
     "PortTypeMismatchError",
-    "register_sdk_node",
-    "load_sdk_module",
-    "scan_sdk_directory",
-    "get_sdk_nodes",
     "sdk_node_to_definition",
     "is_sdk_node",
     "get_sdk_class",

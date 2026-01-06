@@ -130,19 +130,20 @@ def generate_all_sdk_schemas(registry) -> Dict[str, Dict[str, PropertyField]]:
     
     Args:
         registry: A NodeRegistry
-        
+    
     Returns:
         Dictionary mapping node type names to property schemas
     """
-    from .registry import get_sdk_nodes
+    from .converter import is_sdk_node
     
     all_schemas: Dict[str, Dict[str, PropertyField]] = {}
-    sdk_nodes = get_sdk_nodes(registry)
     
-    for type_name, definition in sdk_nodes.items():
-        schema = generate_property_schema(definition)
-        if schema:
-            all_schemas[type_name] = schema
+    # Get SDK nodes directly from registry by checking is_sdk_node
+    for type_name, definition in registry._definitions.items():
+        if is_sdk_node(definition):
+            schema = generate_property_schema(definition)
+            if schema:
+                all_schemas[type_name] = schema
     
     return all_schemas
 
