@@ -31,6 +31,9 @@ class SavedModelMeta:
     encoded_columns: List[str]
     path: Path
     archived: bool = False
+    is_imported: bool = False  # True if model was imported from external file
+    original_path: Optional[str] = None  # Original path for imported models
+    framework: Optional[str] = None  # "sklearn", "keras", "onnx", "pytorch"
 
 
 class ModelStore:
@@ -73,6 +76,9 @@ class ModelStore:
                     encoded_columns=data.get("encoded_columns", []),
                     path=item,
                     archived=data.get("archived", False),
+                    is_imported=data.get("is_imported", False),
+                    original_path=data.get("original_path"),
+                    framework=data.get("framework"),
                 )
             )
         return metas
@@ -122,6 +128,9 @@ class ModelStore:
             "feature_schema": feature_schema,
             "encoded_columns": encoded_columns,
             "archived": False,
+            "is_imported": False,
+            "original_path": None,
+            "framework": "sklearn",
         }
         with self._meta_path(model_id).open("w", encoding="utf-8") as fh:
             json.dump(meta_data, fh, indent=2)
@@ -146,6 +155,9 @@ class ModelStore:
             encoded_columns=list(encoded_columns),
             path=model_dir,
             archived=False,
+            is_imported=False,
+            original_path=None,
+            framework="sklearn",
         )
 
     def load_model_bundle(self, model_id: str) -> Dict[str, Any]:
@@ -178,6 +190,9 @@ class ModelStore:
             encoded_columns=data.get("encoded_columns", []),
             path=meta_file.parent,
             archived=data.get("archived", False),
+            is_imported=data.get("is_imported", False),
+            original_path=data.get("original_path"),
+            framework=data.get("framework"),
         )
 
     def rename_model(self, model_id: str, new_name: str) -> None:
@@ -225,3 +240,112 @@ class ModelStore:
         data["archived"] = False
         with meta_file.open("w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
+
+    def import_external_model(
+        self,
+        name: str,
+        estimator: Any,
+        framework: str,
+        problem_type: str,
+        original_path: Path,
+        feature_names: Optional[List[str]] = None,
+        n_features: Optional[int] = None,
+        save_to_store: bool = True,
+    ) -> SavedModelMeta:
+        """
+        Import an external model into the model store.
+        
+        Args:
+            name: Display name for the model
+            estimator: The model object (or bundle)
+            framework: Framework name ("sklearn", "keras", "onnx", "pytorch")
+            problem_type: "classification", "regression", or "unknown"
+            original_path: Original file path
+            feature_names: List of feature names (if known)
+            n_features: Number of features (if known)
+            save_to_store: If True, save model to store directory
+            
+        Returns:
+            SavedModelMeta for the imported model
+        """
+        model_id = uuid.uuid4().hex
+        model_dir = self.base_dir / model_id
+        model_dir.mkdir(parents=True, exist_ok=True)
+        created_at = datetime.now(timezone.utc).isoformat()
+        
+        # Build feature schema from feature names
+        feature_schema: List[Dict[str, Any]] = []
+        if feature_names:
+            for feat_name in feature_names:
+                feature_schema.append({
+                    "name": feat_name,
+                    "kind": "numeric",  # Default, we don't know actual types
+                    "dtype": "float64",
+                })
+        elif n_features:
+            for i in range(n_features):
+                feature_schema.append({
+                    "name": f"feature_{i}",
+                    "kind": "numeric",
+                    "dtype": "float64",
+                })
+        
+        # Determine algorithm name from model type
+        algorithm = type(estimator).__name__
+        if isinstance(estimator, dict) and 'estimator' in estimator:
+            algorithm = type(estimator['estimator']).__name__
+        
+        # Save model bundle if requested
+        if save_to_store:
+            bundle = {
+                "estimator": estimator,
+                "preprocessors": [],
+                "encoded_columns": [],
+                "is_imported": True,
+                "framework": framework,
+            }
+            joblib.dump(bundle, self._model_path(model_id))
+        
+        # Save metadata
+        meta_data = {
+            "model_id": model_id,
+            "name": name,
+            "created_at": created_at,
+            "algorithm": algorithm,
+            "problem_type": problem_type,
+            "dataset_id": None,
+            "dataset_name": "Imported Model",
+            "feature_schema": feature_schema,
+            "encoded_columns": [],
+            "archived": False,
+            "is_imported": True,
+            "original_path": str(original_path),
+            "framework": framework,
+        }
+        with self._meta_path(model_id).open("w", encoding="utf-8") as fh:
+            json.dump(meta_data, fh, indent=2)
+        
+        return SavedModelMeta(
+            model_id=model_id,
+            name=name,
+            created_at=created_at,
+            algorithm=algorithm,
+            problem_type=problem_type,
+            dataset_id=None,
+            dataset_name="Imported Model",
+            feature_schema=[
+                FeatureSpec(
+                    name=spec["name"],
+                    kind=spec["kind"],
+                    dtype=spec["dtype"],
+                    options=spec.get("options"),
+                )
+                for spec in feature_schema
+            ],
+            encoded_columns=[],
+            path=model_dir,
+            archived=False,
+            is_imported=True,
+            original_path=str(original_path),
+            framework=framework,
+        )

@@ -52,13 +52,30 @@ class SandboxExecutor:
         port_values: Dict[Tuple[str, str], Any],
         node_id: str,
     ) -> Dict[str, Any]:
-        inputs: Dict[str, Any] = {}
+        # Support multiple connections to same port (Blender-style)
+        # First pass: collect all values for each port
+        port_collections: Dict[str, list] = {}
         for connection in graph.connections:
             if connection.target_node != node_id:
                 continue
             key = (connection.source_node, connection.source_port)
             if key in port_values:
-                inputs[connection.target_port] = port_values[key]
+                target_port = connection.target_port
+                if target_port not in port_collections:
+                    port_collections[target_port] = []
+                port_collections[target_port].append(port_values[key])
+        
+        # Second pass: use single value or merge multiple values
+        inputs: Dict[str, Any] = {}
+        for port_name, values in port_collections.items():
+            if len(values) == 1:
+                inputs[port_name] = values[0]
+            else:
+                # Multiple connections - merge DataFrames or return list
+                if all(isinstance(v, pd.DataFrame) for v in values):
+                    inputs[port_name] = pd.concat(values, ignore_index=True)
+                else:
+                    inputs[port_name] = values
         return inputs
 
     def _topological_sort(self, graph: GraphModel) -> List[str]:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Optional, Dict, Any, List
 
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTabWidget
 from PySide6.QtCore import Qt, QTimer, Signal, QSize, QThreadPool, QPointF
 from PySide6.QtGui import QIcon, QAction
 
@@ -20,6 +20,8 @@ from .profiler_console import ProfilerConsole
 from .undo_manager import UndoManager # Import UndoManager
 from .widgets import PROPERTY_SCHEMAS
 from PySide6.QtWidgets import QMessageBox
+from .training_progress_dialog import TrainingProgressDialog, DeepLearningModeDialog
+from .nn_loading_screen import NNLoadingScreen
 
 import pathlib
 
@@ -34,6 +36,7 @@ class PipelineTab(QWidget):
     status_message = Signal(str, bool) # message, is_success
     progress_update = Signal(int, int)  # current, total - matches progress_value signal
     save_model_requested = Signal()
+    state_changed = Signal()  # Emitted when undo/redo state changes
     
     def __init__(
         self, 
@@ -70,6 +73,10 @@ class PipelineTab(QWidget):
         self.thread_pool = QThreadPool()
         self._pipeline_executed = False
         
+        # Training progress dialog for neural network (minimal loading screen)
+        self._nn_loading_screen: Optional[NNLoadingScreen] = None
+        self._setup_nn_training_callback()
+        
         # Connect internal signals
         self._connect_signals()
 
@@ -81,21 +88,23 @@ class PipelineTab(QWidget):
         
         # --- Toolbar ---
         toolbar = QWidget()
+        toolbar.setFixedHeight(58)
         toolbar_layout = QHBoxLayout(toolbar)
-        toolbar_layout.setContentsMargins(8, 8, 8, 8)
+        toolbar_layout.setContentsMargins(8, 4, 8, 4)
         toolbar_layout.setSpacing(8)
         
         # Run/Pause Button (toggles between play and pause)
-        play_icon_path = pathlib.Path(__file__).parents[2] / "ml_builder" / "ui" / "icons" / "play.svg"
+        play_icon_path = pathlib.Path(__file__).parent / "icons" / "play.svg"
         play_icon = QIcon(str(play_icon_path)) if play_icon_path.exists() else QIcon()
         
-        pause_icon_path = pathlib.Path(__file__).parents[0].parent.parent / "pause-svgrepo-com.svg"
+        pause_icon_path = pathlib.Path(__file__).parent / "icons" / "pause-svgrepo-com.svg"
         pause_icon = QIcon(str(pause_icon_path)) if pause_icon_path.exists() else QIcon()
         
         self.run_button = QPushButton()
         self.run_button.setIcon(play_icon)
         self.run_button.setIconSize(QSize(14, 14))
         self.run_button.setToolTip("Run Pipeline")
+        self.run_button.setFixedSize(40, 40)
         self.run_button.setStyleSheet("""
             QPushButton {
                 background-color: #007acc;
@@ -103,8 +112,6 @@ class PipelineTab(QWidget):
                 border: none;
                 border-radius: 4px;
                 padding: 6px;
-                min-width: 28px;
-                min-height: 28px;
                 outline: none;
             }
             QPushButton:hover {
@@ -128,8 +135,11 @@ class PipelineTab(QWidget):
         self._play_icon = play_icon
         self._pause_icon = pause_icon
         self._is_paused = False
-        
+
+        from .resource_monitor_strip import ResourceMonitorStrip
+        self._resource_monitor_strip = ResourceMonitorStrip()
         toolbar_layout.addWidget(self.run_button)
+        toolbar_layout.addWidget(self._resource_monitor_strip, 1)
         toolbar_layout.addStretch()
         
         layout.addWidget(toolbar)
@@ -180,12 +190,43 @@ class PipelineTab(QWidget):
         """)
         self.console_toggle_btn.toggled.connect(self._toggle_console)
         
-        self.profiler_console = ProfilerConsole()
-        self.profiler_console.setMinimumHeight(200)
-        self.profiler_console.setMaximumHeight(400)
+        # Tab widget for multiple consoles
+        self.console_tabs = QTabWidget()
+        self.console_tabs.setMinimumHeight(200)
+        self.console_tabs.setMaximumHeight(400)
+        self.console_tabs.setTabPosition(QTabWidget.South)
+        self.console_tabs.setStyleSheet("""
+            QTabWidget::pane {
+                border: none;
+                background-color: #1e1e1e;
+            }
+            QTabBar::tab {
+                background-color: #2d2d30;
+                color: #888888;
+                padding: 5px 10px;
+                margin-right: 2px;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
+            }
+            QTabBar::tab:selected {
+                background-color: #1e1e1e;
+                color: #d4d4d4;
+            }
+            QTabBar::tab:hover {
+                background-color: #3e3e42;
+            }
+        """)
+        
+        # Keep track of created tabs
+        self.console_instances = {}  # node_id -> ProfilerConsole widget
+        
+        # Create a default "Main" console for general logs
+        self.main_console = ProfilerConsole()
+        self.console_tabs.addTab(self.main_console, "Main")
+        self.console_instances["main"] = self.main_console
         
         console_layout.addWidget(self.console_toggle_btn)
-        console_layout.addWidget(self.profiler_console, 1)  # Add stretch factor to expand
+        console_layout.addWidget(self.console_tabs, 1)  # Add stretch factor to expand
         
         # We add the view later in `initialize_scene` to handle dependency injection cleanly
         # But to keep it simple, let's require data_inspector in init.
@@ -208,23 +249,73 @@ class PipelineTab(QWidget):
         # Connect scene signals
         self.node_scene.properties_changed.connect(self._handle_properties_changed)
         self.node_scene.connection_created.connect(self._handle_connection_created)
+        
+        # Connect state_changed signal to forward to parent for undo/redo UI updates
+        self.node_scene.state_changed.connect(self._on_state_changed)
+        
         # We need to forward node drops, selection changes etc if MainWindow needs them
         # MainWindow used to listen to `node_view.right_clicked` for palette.
         
         # Connect background click
         self.node_view.background_clicked.connect(self._clear_execution_outlines)
+        
+        # Ensure view is properly set up for mouse events and focus
+        self.node_view.setFocusPolicy(Qt.StrongFocus)
+        self.node_view.setMouseTracking(True)
+    
+    def showEvent(self, event) -> None:
+        """Handle tab becoming visible - ensure view is properly activated."""
+        super().showEvent(event)
+        # When tab becomes visible, ensure the view can receive focus and events
+        if hasattr(self, 'node_view') and self.node_view:
+            # Give focus to the view so it can receive mouse/keyboard events
+            QTimer.singleShot(0, lambda: self.node_view.setFocus() if self.node_view else None)
+    
+    def _on_state_changed(self) -> None:
+        """Handle state change from node scene (undo/redo state updated)."""
+        self.state_changed.emit()
 
     def _connect_signals(self) -> None:
         """Connect internal signals."""
-        self.profiler_console.column_selected.connect(self._on_profiler_column_selected)
+        self.main_console.column_selected.connect(self._on_profiler_column_selected)
+
+    def get_registry(self):
+        return self.registry
+
+    def _get_or_create_console_tab(self, node_id: str, title: str) -> ProfilerConsole:
+        """Get existing console tab for a node or create a new one."""
+        if node_id in self.console_instances:
+            return self.console_instances[node_id]
+            
+        # Create new console
+        console = ProfilerConsole()
+        console.column_selected.connect(self._on_profiler_column_selected)
+        
+        # Add to tabs
+        self.console_tabs.addTab(console, title)
+        self.console_instances[node_id] = console
+        
+        return console
+
+    def _reset_consoles(self) -> None:
+        """Clear all consoles and remove extra tabs."""
+        # Clear main console
+        self.main_console.clear()
+        
+        # Remove all other tabs
+        while self.console_tabs.count() > 1:
+            self.console_tabs.removeTab(1)
+            
+        # Reset instances
+        self.console_instances = {"main": self.main_console}
 
     def _toggle_console(self, checked: bool) -> None:
         if checked:
             self.console_toggle_btn.setText("▼ Console")
-            self.profiler_console.show()
+            self.console_tabs.show()
         else:
             self.console_toggle_btn.setText("▶ Console")
-            self.profiler_console.hide()
+            self.console_tabs.hide()
     
     def _handle_run_pause_click(self) -> None:
         """Handle run/pause button click - toggles between run and resume."""
@@ -236,23 +327,40 @@ class PipelineTab(QWidget):
             self.train_pipeline()
     
     def _resume_pipeline(self) -> None:
-        """Resume pipeline execution from breakpoint."""
+        """Resume pipeline execution from breakpoint.
+        
+        Deactivates the current breakpoint so it won't pause again,
+        then reruns the pipeline. Like stepping over a breakpoint in VS Code.
+        """
         if not self._is_paused:
             return
         
-        # Request resume from executor
+        # Get the breakpoint node and deactivate it
+        pause_node_id = self.executor.get_pause_node_id()
+        if pause_node_id:
+            node = self.node_scene.graph_model.nodes.get(pause_node_id)
+            if node and node.definition.type_name == "breakpoint":
+                # Deactivate this breakpoint so it won't pause again
+                node.properties["active"] = "false"
+                
+                # Update the visual state
+                node_item = self.node_scene._node_items.get(pause_node_id)
+                if node_item:
+                    node_item.update()  # Refresh icon
+                    node_item.refresh_inline_editors()  # Update toggle state
+        
+        # Clear pause state in executor
         self.executor.request_resume()
         self._is_paused = False
         
-        # Update button to play icon
+        # Update button back to play icon
         self.run_button.setIcon(self._play_icon)
         self.run_button.setToolTip("Run Pipeline")
         
-        # Continue execution (would need to implement resume logic in executor)
-        # For now, we'll just reset the pause state
         self.status_message.emit("Resuming pipeline...", False)
-        # Note: Full resume implementation would require storing execution state
-        # This is a simplified version
+        
+        # Re-run the pipeline - the breakpoint is now inactive so it will continue
+        self.train_pipeline()
 
     def train_pipeline(self) -> None:
         """Execute the pipeline in this tab."""
@@ -268,7 +376,9 @@ class PipelineTab(QWidget):
         self.training_started.emit()
         self.status_message.emit("Training...", False)
         
-        self.profiler_console.clear()
+        self.status_message.emit("Training...", False)
+        
+        self._reset_consoles()
         self._pipeline_executed = False
         self.last_model_artifacts = None # Clear previous artifacts
         
@@ -299,9 +409,24 @@ class PipelineTab(QWidget):
             pause_node_id = self.executor.get_pause_node_id()
             if pause_node_id:
                 self.status_message.emit(f"Pipeline paused at breakpoint", False)
+                # Update the breakpoint node visual state
+                node_item = self.node_scene._node_items.get(pause_node_id)
+                if node_item:
+                    node_item.update()
+        elif not self.run_button.isEnabled():
+            # Pipeline is still running, check again later
+            QTimer.singleShot(100, self._check_for_pause)
 
     def _collect_validation_errors(self) -> List[str]:
         errors: List[str] = []
+        
+        # ML model nodes that require a target column to be selected
+        ml_nodes_requiring_target = {
+            "random_forest", "svm", "logistic_regression", "linear_regression",
+            "gradient_boosting", "adaboost", "knn", "naive_bayes", "decision_tree",
+            "xgboost", "lightgbm", "catboost", "neural_network"
+        }
+        
         for node in self.node_scene.graph_model.nodes.values():
             schema = PROPERTY_SCHEMAS.get(node.definition.type_name, {})
             for key, field in schema.items():
@@ -315,11 +440,80 @@ class PipelineTab(QWidget):
                 if value_str == "" or (field.options and is_placeholder_default and value_str.lower() == default_str.lower()):
                     errors.append(f"{node.definition.display_name}: {field.label} is required.")
             
+            # Check for target_column in ML model nodes
+            if node.definition.type_name in ml_nodes_requiring_target:
+                target_col = node.properties.get("target_column", "")
+                print(f"[DEBUG] Validation: {node.definition.type_name} target_column='{target_col}'")
+                if not target_col or str(target_col).strip() == "":
+                    errors.append(f"{node.definition.display_name}: Target Column is required.")
+            
             if node.definition.type_name == "data_balancer":
                 method = (node.properties.get("method") or "none").lower()
                 # If specific checks needed for balancer, add here
                 pass
+        
+        print(f"[DEBUG] Validation errors: {errors}")
         return errors
+    
+    def _setup_nn_training_callback(self) -> None:
+        """Setup the neural network training callback on the executor."""
+        self.executor._nn_training_callback = self._handle_nn_training
+    
+    def _handle_nn_training(self, event: str, data: Dict[str, Any]) -> None:
+        """Handle neural network training events (thread-safe).
+        
+        Args:
+            event: One of 'start', 'progress', 'complete'
+            data: Event-specific data
+        """
+        # Use QTimer to ensure UI updates happen on main thread
+        # This prevents crashes when callback is called from worker thread
+        def update_ui():
+            try:
+                if event == "start":
+                    # Show minimal loading screen
+                    total_epochs = data.get("total_epochs", 100)
+                    if self._nn_loading_screen is None:
+                        self._nn_loading_screen = NNLoadingScreen(self, total_epochs)
+                    self._nn_loading_screen.show()
+                    # Position in bottom-right of parent window
+                    if self.parent():
+                        parent_rect = self.parent().geometry()
+                        x = parent_rect.right() - self._nn_loading_screen.width() - 20
+                        y = parent_rect.bottom() - self._nn_loading_screen.height() - 60
+                        self._nn_loading_screen.move(x, y)
+                    
+                elif event == "progress":
+                    if self._nn_loading_screen:
+                        epoch = data.get("epoch", 0)
+                        eta = data.get("eta")
+                        loss = data.get("loss")
+                        accuracy = data.get("accuracy")
+                        self._nn_loading_screen.update_progress(epoch, eta, loss, accuracy)
+                    
+                elif event == "complete":
+                    if self._nn_loading_screen:
+                        self._nn_loading_screen.set_complete(True)
+                        # Clear reference after auto-close
+                        QTimer.singleShot(2000, self._close_nn_loading_screen)
+            except Exception as e:
+                # Silently handle any UI update errors to prevent crashes
+                logging.debug(f"NN loading screen update error: {e}")
+        
+        # Schedule UI update on main thread
+        QTimer.singleShot(0, update_ui)
+    
+    def _on_training_cancelled(self) -> None:
+        """Handle training cancellation."""
+        # Note: Currently we can't actually cancel sklearn training mid-epoch
+        # This is a placeholder for future implementation with proper threading
+        self.status_message.emit("Training cancellation requested...", False)
+    
+    def _close_nn_loading_screen(self) -> None:
+        """Close the neural network loading screen."""
+        if self._nn_loading_screen:
+            self._nn_loading_screen.close()
+            self._nn_loading_screen = None
 
     def _on_node_started(self, node_id: str) -> None:
         item = self.node_scene._node_items.get(node_id)
@@ -334,27 +528,42 @@ class PipelineTab(QWidget):
         # Handle console/profiler outputs
         node = self.node_scene.graph_model.nodes.get(node_id)
         if node and success:
+            console_tab = None
+            
             # Check for console output in executor's current values
             if hasattr(self.executor, '_current_port_values'):
+                
+                # 1. Handle Profiler Findings (Structure)
                 if node.definition.type_name == "data_profiler":
                     findings_key = (node_id, "findings")
                     findings_data = self.executor._current_port_values.get(findings_key)
                     if findings_data:
                         from ..core.data_profiler import ProfilerFindings
                         findings = ProfilerFindings.from_dict(findings_data)
-                        self.profiler_console.display_findings(findings)
-                elif node.definition.type_name in ("console", "log", "inspect", "statistics"):
-                    # Console, Log, Inspect, and Statistics nodes output to console panel
+                        
+                        console_tab = self._get_or_create_console_tab(node_id, f"Profiler: {node.get_display_name()}")
+                        console_tab.display_findings(findings)
+
+                # 2. Handle Text Output (Statistics, Console, Log, Inspect, Profiler)
+                # We check for console output for ALL these types
+                if node.definition.type_name in ("console", "log", "inspect", "statistics", "data_profiler"):
                     console_key = (node_id, "console_output")
                     console_output = self.executor._current_port_values.get(console_key)
+                    
+                    print(f"[DEBUG] pipeline_tab: node_type={node.definition.type_name}, console_key={console_key}")
+                    print(f"[DEBUG] pipeline_tab: console_output found={console_output is not None}, length={len(console_output) if console_output else 0}")
+                    
                     if console_output:
-                        self.profiler_console.append_text(console_output)
-                elif node.definition.type_name == "data_profiler":
-                    # Data profiler also outputs to console
-                    console_key = (node_id, "console_output")
-                    console_output = self.executor._current_port_values.get(console_key)
-                    if console_output:
-                        self.profiler_console.append_text(console_output)
+                        if console_tab is None:
+                             # Use simple name for non-profiler
+                             title = f"{node.definition.display_name}: {node.get_display_name()}"
+                             console_tab = self._get_or_create_console_tab(node_id, title)
+                        
+                        console_tab.append_text(console_output)
+            
+            # Switch to the updated tab
+            if console_tab:
+                self.console_tabs.setCurrentWidget(console_tab)
             
             # Check for model output to enable saving
             if hasattr(self.executor, '_current_port_values'):
@@ -379,27 +588,24 @@ class PipelineTab(QWidget):
             pause_node_id = self.executor.get_pause_node_id()
             if pause_node_id:
                 self.status_message.emit(f"Pipeline paused at breakpoint", False)
+                # Update the breakpoint node visual (mark as paused)
+                node_item = self.node_scene._node_items.get(pause_node_id)
+                if node_item:
+                    node_item.update()
             return
         
-        # Auto-update breakpoint nodes: change "Stop" to "Ignore" after first run
-        for node in self.node_scene.graph_model.nodes.values():
-            if node.definition.type_name == "breakpoint":
-                if node.properties.get("ignore", "Stop") == "Stop":
-                    node.properties["ignore"] = "Ignore"
-                    # Emit property change to update UI
-                    self.node_scene.properties_changed.emit(node.node_id, dict(node.properties))
+        # Check if outcome message indicates a pause (backup check)
+        if not outcome.success and "paused at breakpoint" in outcome.message.lower():
+            self._is_paused = True
+            self.run_button.setIcon(self._pause_icon)
+            self.run_button.setToolTip("Resume Pipeline")
+            self.status_message.emit("Pipeline paused at breakpoint", False)
+            return
         
         if outcome.success:
             self.status_message.emit("Training completed successfully", True)
         else:
-            # Check if it's a pause, not a real error
-            if "paused at breakpoint" in outcome.message.lower():
-                self._is_paused = True
-                self.run_button.setIcon(self._pause_icon)
-                self.run_button.setToolTip("Resume Pipeline")
-                self.status_message.emit("Pipeline paused at breakpoint", False)
-            else:
-                self.status_message.emit(f"Training failed: {outcome.message}", False)
+            self.status_message.emit(f"Training failed: {outcome.message}", False)
         
         # If we had metrics/artifacts, they would be in results
         # We can emit them if needed for a shared metrics panel if one existed
@@ -432,10 +638,14 @@ class PipelineTab(QWidget):
             return
             
         if node.definition.supports_dynamic_outputs:
-            self.node_scene._save_state()
-            node_item = self.node_scene._node_items.get(node_id)
-            if node_item:
-                node_item.refresh_ports()
+            # Avoid disconnecting breakpoint nodes when toggling active/inactive.
+            # Breakpoint ports only need refresh when num_ports changes, which is
+            # already handled in the node editor's property change logic.
+            if node.definition.type_name != "breakpoint":
+                self.node_scene._save_state()
+                node_item = self.node_scene._node_items.get(node_id)
+                if node_item:
+                    node_item.refresh_ports()
                 
         if node.definition.type_name == "linear_regression":
              node_item = self.node_scene._node_items.get(node_id)

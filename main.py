@@ -12,11 +12,6 @@ from ml_builder.ui.themes import get_theme, get_default_theme
 def main() -> int:
     app = QApplication(sys.argv)
     
-    # Silently check C++ visualization library (only build if missing, no verbose output)
-    # This check is deferred - the library will be checked when actually needed
-    # Remove automatic build check to speed up startup
-    # Users can manually build if needed, or it will be checked lazily when visualization is used
-    
     # Check for qtawesome (Material Icons) and initialize silently
     try:
         import qtawesome as qta

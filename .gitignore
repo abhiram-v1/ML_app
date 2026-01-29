@@ -21,7 +21,6 @@ dist/
 *.pyd
 
 # CMake build files
-cpp_viz/build/
 *.vcxproj
 *.vcxproj.filters
 *.sln

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Active breakpoint - bright red circle with glow effect -->
+<svg width="64px" height="64px" viewBox="0 0 64 64" version="1.1" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+        <!-- Glow filter for active state -->
+        <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+            <feGaussianBlur stdDeviation="3" result="coloredBlur"/>
+            <feMerge>
+                <feMergeNode in="coloredBlur"/>
+                <feMergeNode in="coloredBlur"/>
+                <feMergeNode in="SourceGraphic"/>
+            </feMerge>
+        </filter>
+    </defs>
+    <g transform="translate(1.000000, 1.000000)">
+        <!-- Outer glow circle -->
+        <circle cx="31" cy="31" r="28" fill="#ff3333" opacity="0.4" filter="url(#glow)"/>
+        <!-- Main filled circle with white stroke -->
+        <circle cx="31" cy="31" r="24" stroke="#ffffff" stroke-width="2" fill="#ff3333" filter="url(#glow)"/>
+        <!-- Inner highlight for 3D effect -->
+        <circle cx="31" cy="27" r="16" fill="url(#highlight)" opacity="0.3"/>
+        <defs>
+            <radialGradient id="highlight" cx="50%" cy="30%" r="50%" fx="50%" fy="30%">
+                <stop offset="0%" style="stop-color:#ffffff;stop-opacity:0.6"/>
+                <stop offset="100%" style="stop-color:#ffffff;stop-opacity:0"/>
+            </radialGradient>
+        </defs>
+    </g>
+</svg>

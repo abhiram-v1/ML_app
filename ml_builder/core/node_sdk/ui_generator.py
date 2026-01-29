@@ -8,7 +8,7 @@ from typing import Dict, Any, Optional
 
 from ..nodes import NodeDefinition
 from .converter import is_sdk_node, get_sdk_metadata
-from .controls import Slider, Checkbox, Dropdown
+from .controls import Slider, Checkbox, Dropdown, TextArea
 
 # Import PropertyField with try/except to handle cases where UI isn't available
 try:
@@ -104,6 +104,22 @@ def generate_property_schema(definition: NodeDefinition) -> Dict[str, PropertyFi
                 label=control.label or control_name.replace('_', ' ').title(),
                 default=control.default or (control.options[0] if control.options else ""),
                 options=control.options,
+                required=False,
+            )
+        
+        elif isinstance(control, TextArea):
+            # TextArea → text property (multi-line)
+            # Store metadata for UI to render as textarea
+            _SDK_PROPERTY_METADATA[type_name][control_name] = {
+                "type": "textarea",
+                "rows": control.rows,
+                "placeholder": control.placeholder,
+            }
+            
+            schema[control_name] = PropertyField(
+                label=control.label or control_name.replace('_', ' ').title(),
+                default=control.default,
+                options=None,
                 required=False,
             )
     

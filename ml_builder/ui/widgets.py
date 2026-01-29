@@ -242,11 +242,18 @@ class SavedModelsPanel(QWidget):
                 QMessageBox.critical(self, "Error", f"Failed to delete model: {e}")
 
 
+def _format_dataset_label(ref: DatasetRef) -> str:
+    intent = getattr(ref, "intent_label", None)
+    suffix = f" · {intent}" if intent else ""
+    return f"{ref.name}{suffix} ({ref.shape_text})"
+
+
 class DatasetPanel(QWidget):
     dataset_double_clicked = Signal(str)
     dataset_double_clicked = Signal(str)
     dataset_deleted = Signal(str)  # Emit when dataset is deleted (permanently)
     dataset_archived = Signal(str) # Emit when dataset is archived
+    dataset_intent_changed = Signal(str, object)  # dataset_id, intent_label or None
 
     def __init__(self) -> None:
         super().__init__()
@@ -301,15 +308,40 @@ class DatasetPanel(QWidget):
         from PySide6.QtWidgets import QMenu
         menu = QMenu()
         
+        intent_menu = menu.addMenu("Set Intent")
+        clear_intent = intent_menu.addAction("Clear")
+        ml_intent = intent_menu.addAction("ML")
+        dl_intent = intent_menu.addAction("DL")
+        text_intent = intent_menu.addAction("Text")
+        seq_intent = intent_menu.addAction("Sequence")
+        menu.addSeparator()
         delete_action = menu.addAction("Delete (Remove from list)")
         archive_action = menu.addAction("Archive")
         
         action = menu.exec(self.list_widget.mapToGlobal(position))
         
-        if action == delete_action:
+        if action == clear_intent:
+            self._set_dataset_intent(None)
+        elif action == ml_intent:
+            self._set_dataset_intent("ML")
+        elif action == dl_intent:
+            self._set_dataset_intent("DL")
+        elif action == text_intent:
+            self._set_dataset_intent("Text")
+        elif action == seq_intent:
+            self._set_dataset_intent("Sequence")
+        elif action == delete_action:
             self._delete_selected_dataset()
         elif action == archive_action:
             self._archive_selected_dataset()
+
+    def _set_dataset_intent(self, intent_label: Optional[str]) -> None:
+        item = self.list_widget.currentItem()
+        if not item:
+            return
+        dataset_id = item.data(Qt.UserRole)
+        if dataset_id:
+            self.dataset_intent_changed.emit(dataset_id, intent_label)
 
     def _archive_selected_dataset(self) -> None:
         """Archive selection."""
@@ -352,7 +384,8 @@ class DatasetPanel(QWidget):
         dataset_icon_path = Path(__file__).parent / "icons" / "datasets.svg"
         dataset_icon = QIcon(str(dataset_icon_path)) if dataset_icon_path.exists() else QIcon()
         for ref in datasets:
-            item = QListWidgetItem(f"{ref.name} ({ref.shape_text})")
+            label = _format_dataset_label(ref)
+            item = QListWidgetItem(label)
             item.setIcon(dataset_icon)
             item.setData(Qt.UserRole, ref.dataset_id)
             self.list_widget.addItem(item)
@@ -1197,7 +1230,7 @@ class DataInspector(QWidget):
         dataset_icon_path = Path(__file__).parent / "icons" / "datasets.svg"
         dataset_icon = QIcon(str(dataset_icon_path)) if dataset_icon_path.exists() else QIcon()
         for ref in datasets:
-            item = QListWidgetItem(f"{ref.name} ({ref.shape_text})")
+            item = QListWidgetItem(_format_dataset_label(ref))
             item.setIcon(dataset_icon)
             item.setData(Qt.UserRole, ref.dataset_id)
             self.dataset_list.addItem(item)
@@ -1375,6 +1408,7 @@ class DataInspector(QWidget):
         
         Returns a dict with keys: 'target_column', 'problem_type'
         Returns None if dataset not found or not configured.
+        NOTE: target_column must be explicitly set - no auto-fallback.
         """
         if dataset_id not in self._datasets:
             return None
@@ -1382,8 +1416,8 @@ class DataInspector(QWidget):
         info = self._target_cache.get(dataset_id, {})
         ref = self._datasets[dataset_id]
         
-        # Get target column (prefer Data Inspector selection over dataset default)
-        target_column = info.get("column") or ref.target_column
+        # Get target column - ONLY from explicit Data Inspector selection, no auto-fallback
+        target_column = info.get("column")
         
         # Get problem type (prefer Data Inspector selection)
         problem_type = info.get("problem_type")
@@ -1412,7 +1446,7 @@ class DataInspector(QWidget):
         if ref is None:
             return
         info = self._target_cache.get(self._current_dataset_id, {})
-        target = info.get("column") or ref.target_column
+        target = info.get("column")  # No auto-fallback to ref.target_column
         if not target or target not in ref.dataframe.columns:
             self.imbalance_summary.setPlainText("Select a target feature to view class distribution.")
             return
@@ -1494,6 +1528,11 @@ class NodePalette(QWidget):
             "Data",
             "Processing",  # Preprocessing nodes
             "Models",
+            "Architecture",
+            "Activation",
+            "Init & Regularization",
+            "Training",
+            "Evaluation",
             "Visualization",
             "Outputs",
             "Testing",
@@ -1644,12 +1683,16 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "fallback_label": PropertyField("Fallback Label", "Other"),
     },
     "categorical_encoding": {
+        # Default global encoding (fallback if per-column not specified)
         "encoding_method": PropertyField(
-            "Encoding Method",
+            "Default Encoding",
             "one_hot",
             ["one_hot", "ordinal", "frequency", "hashing", "target"],
         ),
-        "columns": PropertyField("Columns (comma-separated, leave empty for all categorical)", ""),
+        # Column selector - selects which columns to encode
+        "columns": PropertyField("Columns (select categorical columns)", ""),
+        # Per-column encoding mappings as JSON: {"col1": "one_hot", "col2": "ordinal"}
+        "column_encodings": PropertyField("Per-Column Encodings (JSON)", "{}"),
         "handle_unknown": PropertyField("Handle Unknown", "error", ["error", "ignore", "use_encoded_value"]),
         "hash_features": PropertyField("Hash Features (for hashing method)", "10"),
     },
@@ -1700,6 +1743,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
             True,
         ),
         "random_state": PropertyField("Random State", "42"),
+        "target_column": PropertyField("Target Column(Required if not set in Dataset)", "", None, False, "column"),
     },
     "random_forest": {
         "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
@@ -1806,9 +1850,17 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "k": PropertyField("Number of Features (K)", "10"),
         "threshold": PropertyField("Variance Threshold", "0.0"),
     },
+    "base_model_selector": {
+        "algorithm": PropertyField(
+            "Algorithm", 
+            "random_forest", 
+            ["random_forest", "svm", "logistic_regression", "linear_regression",
+             "gradient_boosting", "adaboost", "knn", "naive_bayes", "decision_tree",
+             "xgboost", "lightgbm", "catboost"]
+        ),
+    },
     "hyperparameter_tuner": {
         "tuning_method": PropertyField("Tuning Method", "grid_search", ["grid_search", "random_search"]),
-        "model_type": PropertyField("Model Type (Auto-detected)", "none", None),  # Auto-detected, not user-selectable
         "cv_folds": PropertyField("CV Folds", "5"),
         "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "precision", "recall", "f1", "r2", "mse"]),
         "n_iter": PropertyField("Random Search Iterations", "20"),
@@ -1826,6 +1878,91 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "learning_rate": PropertyField("Learning Rate", "0.1", None, False, "slider", 0.01, 1.0, 0.01, 2),
         "random_state": PropertyField("Random State", "42"),
         "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
+    },
+    "neural_network": {
+        "problem_type": PropertyField("Problem Type", "classification", ["classification", "regression"], False),
+        "target_column": PropertyField("Target Column", "", None, False, "column"),
+        "layer1_neurons": PropertyField("Layer 1 Neurons", "64", None, False, "slider", 8, 512, 8, 0),
+        "layer2_neurons": PropertyField("Layer 2 Neurons", "32", None, False, "slider", 8, 512, 8, 0),
+        "layer3_neurons": PropertyField("Layer 3 Neurons", "16", None, False, "slider", 8, 512, 8, 0),
+        "activation": PropertyField("Activation Function", "relu", ["relu", "tanh", "sigmoid", "leaky_relu"], False),
+        "epochs": PropertyField("Epochs", "100", None, False, "slider", 10, 1000, 10, 0),
+        "batch_size": PropertyField("Batch Size", "32", None, False, "slider", 8, 256, 8, 0),
+        "learning_rate": PropertyField("Learning Rate", "0.001", None, False, "slider", 0.0001, 0.1, 0.0001, 4),
+        "optimizer": PropertyField("Optimizer", "adam", ["adam", "sgd", "rmsprop", "adagrad"], False),
+        "dropout_rate": PropertyField("Dropout Rate", "0.2", None, False, "slider", 0.0, 0.5, 0.05, 2),
+        "random_state": PropertyField("Random State", "42"),
+        "save_model": PropertyField("Save Model", "false", ["true", "false"], False),
+    },
+    # Deep Learning v1 nodes (Neural Networks only)
+    "dl_architecture": {
+        # Only hidden layer config - input/output inferred by Activation Config
+        "num_hidden_layers": PropertyField("Hidden Layers", "1", None, False, "slider", 1, 5, 1, 0),
+        "layer1_neurons": PropertyField("Layer 1 Neurons", "32", None, False, "slider", 1, 512, 1, 0),
+        "layer2_neurons": PropertyField("Layer 2 Neurons", "16", None, False, "slider", 1, 512, 1, 0),
+        "layer3_neurons": PropertyField("Layer 3 Neurons", "8", None, False, "slider", 1, 512, 1, 0),
+        "layer4_neurons": PropertyField("Layer 4 Neurons", "8", None, False, "slider", 1, 512, 1, 0),
+        "layer5_neurons": PropertyField("Layer 5 Neurons", "8", None, False, "slider", 1, 512, 1, 0),
+        # layer_type and connectivity removed - not needed in v1
+    },
+    "dl_activation_config": {
+        "target_type": PropertyField(
+            "Target Type",
+            "binary_classification",
+            ["binary_classification", "multiclass_classification", "multilabel_classification", "regression"],
+            False,
+        ),
+        # Single unified target selector - supports one or more columns via MultiColumnDropWidget
+        "target_columns": PropertyField("Target Feature(s)", "[]", None, False, "multi_column"),
+        "activation": PropertyField("Activation (Global)", "relu", ["relu", "sigmoid", "tanh", "linear"]),
+        "per_layer_overrides": PropertyField("Per-Layer Overrides (JSON)", "[]", None, False, "json"),
+    },
+    "dl_init_regularization": {
+        "initializer": PropertyField("Initializer", "xavier", ["xavier", "he", "normal"]),
+        "dropout_rate": PropertyField("Dropout Rate", "0.0", None, False, "slider", 0.0, 0.8, 0.05, 2),
+        "batch_norm": PropertyField("Batch Norm", "false", ["true", "false"]),
+        "l1": PropertyField("L1 Strength", "0.0", None, False, "slider", 0.0, 1.0, 0.01, 2),
+        "l2": PropertyField("L2 Strength", "0.0", None, False, "slider", 0.0, 1.0, 0.01, 2),
+    },
+    "dl_training_strategy": {
+        "optimizer": PropertyField("Optimizer", "adam", ["sgd", "adam", "adamw", "rmsprop"]),
+        "learning_rate": PropertyField("Learning Rate", "0.001", None, False, "slider", 0.0001, 1.0, 0.0001, 4),
+        "lr_schedule": PropertyField("LR Schedule", "none", ["none", "step", "exponential"]),
+        "epochs": PropertyField("Epochs", "100", None, False, "slider", 1, 1000, 1, 0),
+        "batch_size": PropertyField("Batch Size", "32", None, False, "slider", 1, 512, 1, 0),
+        "device": PropertyField("Device", "cpu", ["cpu", "gpu"]),
+        # Optimizer hyperparameters (allowed mid-training)
+        "momentum": PropertyField("Momentum (SGD/RMSprop)", "0.0", None, False, "slider", 0.0, 0.99, 0.01, 2),
+        "beta1": PropertyField("Beta 1 (Adam/AdamW)", "0.9", None, False, "slider", 0.0, 0.999, 0.001, 3),
+        "beta2": PropertyField("Beta 2 (Adam/AdamW)", "0.999", None, False, "slider", 0.0, 0.9999, 0.0001, 4),
+        "epsilon": PropertyField("Epsilon", "1e-8"),
+        # Gradient clipping (allowed mid-training)
+        "grad_clip_enabled": PropertyField("Gradient Clipping", "false", ["true", "false"]),
+        "grad_clip_mode": PropertyField("Clip Mode", "norm", ["norm", "value"]),
+        "grad_clip_value": PropertyField("Clip Value", "1.0", None, False, "slider", 0.0, 10.0, 0.1, 2),
+        # Mixed precision / loss scaling (allowed mid-training)
+        "amp_enabled": PropertyField("Mixed Precision (AMP)", "false", ["true", "false"]),
+        "loss_scale": PropertyField("Loss Scale", "65536", None, False, "slider", 128.0, 1048576.0, 128.0, 0),
+        # Scheduler parameters (allowed mid-training)
+        "step_size": PropertyField("Step Size (StepLR)", "10", None, False, "slider", 1, 200, 1, 0),
+        "gamma": PropertyField("Gamma (LR decay)", "0.1", None, False, "slider", 0.0, 1.0, 0.01, 2),
+    },
+    "dl_evaluation_inference": {
+        "metrics": PropertyField("Metrics (comma-separated)", "accuracy,loss"),
+        "validation_split": PropertyField("Validation Split", "0.2", None, False, "slider", 0.0, 0.5, 0.05, 2),
+        "validation_dataset": PropertyField("Validation Dataset", ""),
+        "prediction_mode": PropertyField("Prediction Mode", "batch", ["batch", "single"]),
+        "threshold": PropertyField("Threshold", "0.5", None, False, "slider", 0.0, 1.0, 0.01, 2),
+    },
+    # Real-time Visualization nodes (no properties - just connect to activate)
+    "dl_training_loss_graph": {
+        # No properties - presence of this node activates training loss visualization
+    },
+    "dl_validation_loss_graph": {
+        # No properties - presence of this node activates validation loss visualization
+    },
+    "dl_gradient_norm_graph": {
+        # No properties - presence of this node activates gradient norm visualization
     },
     # Testing category nodes
     "test_dataset": {
@@ -2115,8 +2252,12 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "models": PropertyField("Models (JSON array, e.g., [\"random_forest\", \"svm\"])", "[]", None, True),
     },
     "feature_selection": {
-        "method": PropertyField("Selection Method", "select_k_best", ["select_k_best", "rfe"]),
+        "extraction_mode": PropertyField("Feature Extraction Mode", "false", ["true", "false"], False),
+        "method": PropertyField("Method", "select_k_best", ["select_k_best", "rfe"]),
+        "extraction_method": PropertyField("Extraction Method", "pca", ["pca", "kernel_pca", "factor_analysis", "ica", "truncated_svd"]),
         "k": PropertyField("Number of Features (K)", "10"),
+        "n_components": PropertyField("N Components", "5", None, False, "slider", 1, 100, 1, 0),  # Max dynamically adjusted to n-1
+        "kernel": PropertyField("Kernel (for Kernel PCA)", "rbf", ["linear", "poly", "rbf", "sigmoid", "cosine"]),
     },
     "python_code": {
         "code": PropertyField("Code", "", None, False),
@@ -2143,7 +2284,12 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "show_summary": PropertyField("Show Summary", "true", ["true", "false"], False),
     },
     "breakpoint": {
-        "ignore": PropertyField("Ignore", "Stop", ["Stop", "Ignore"], False),
+        "active": PropertyField("Active", "true", ["true", "false"], False),
+        "num_ports": PropertyField("Number of Ports", "1"),
+    },
+    "extract": {
+        "detail_level": PropertyField("Detail Level", "standard", ["minimal", "standard", "verbose"], False),
+        "include_sample_data": PropertyField("Include Sample Data", "false", ["true", "false"], False),
     },
     "statistics": {
         "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
@@ -2577,22 +2723,43 @@ class PropertiesPanel(QWidget):
         return self._category_groups[category]
     
     def _get_available_columns(self, node: NodeInstance) -> list[str]:
-        """Get available columns from connected dataframe input."""
+        """Get available columns from connected dataframe input.
+        
+        Traces back through all connection types (dataframe, train, test) to find original dataset.
+        """
         if not self.graph_model or not self.dataset_manager:
             return []
         
         columns = []
-        # Find dataframe input connection
-        for connection in self.graph_model.connections:
-            if connection.target_node == node.node_id and connection.target_port == "dataframe":
-                source_node = self.graph_model.nodes.get(connection.source_node)
-                if source_node and source_node.definition.type_name == "dataset":
-                    dataset_id = source_node.properties.get("dataset_id")
-                    if dataset_id:
-                        dataset = self.dataset_manager.get_dataset(dataset_id)
-                        if dataset:
-                            columns = list(dataset.dataframe.columns)
-                            break
+        visited = set()
+        to_check = [node.node_id]
+        
+        while to_check and not columns:
+            current_id = to_check.pop(0)
+            if current_id in visited:
+                continue
+            visited.add(current_id)
+            
+            # Check all incoming connections for this node
+            for connection in self.graph_model.connections:
+                if connection.target_node == current_id:
+                    source_node = self.graph_model.nodes.get(connection.source_node)
+                    if not source_node:
+                        continue
+                    
+                    # If source is a dataset node, get columns from it
+                    if source_node.definition.type_name in ("dataset", "test_dataset"):
+                        dataset_id = source_node.properties.get("dataset_id")
+                        if dataset_id:
+                            dataset = self.dataset_manager.get_dataset(dataset_id)
+                            if dataset:
+                                columns = list(dataset.dataframe.columns)
+                                break
+                    else:
+                        # Continue tracing back through other nodes
+                        if connection.source_node not in visited:
+                            to_check.append(connection.source_node)
+        
         return columns
     
     def _get_target_from_connected_dataset(self, node: NodeInstance) -> Optional[str]:
@@ -2814,7 +2981,7 @@ class PropertiesPanel(QWidget):
         # Special handling for algorithm nodes (use _build_algorithm_node_ui for proper checkbox handling)
         algorithm_nodes = [
             "random_forest", "svm", "logistic_regression", "gradient_boosting", 
-            "adaboost", "knn", "naive_bayes", "kmeans", "xgboost", "lightgbm", "catboost"
+            "adaboost", "knn", "naive_bayes", "kmeans", "xgboost", "lightgbm", "catboost", "neural_network"
         ]
         if node.definition.type_name in algorithm_nodes:
             self._build_algorithm_node_ui(node, schema)
@@ -2823,6 +2990,11 @@ class PropertiesPanel(QWidget):
         # Special handling for nodes that accept multiple columns via drag-and-drop
         if node.definition.type_name in ("select_columns", "drop_columns", "group_by", "aggregate"):
             self._build_multi_column_node_ui(node, schema)
+            return
+        
+        # Special handling for DL Activation Config node - uses MultiColumnDropWidget for target
+        if node.definition.type_name == "dl_activation_config":
+            self._build_dl_activation_config_ui(node, schema)
             return
         
         # Special handling for statistics node
@@ -3481,6 +3653,33 @@ class PropertiesPanel(QWidget):
             self._editors[key] = editor
             return editor
         
+        # Handle slider property type
+        if field.property_type == "slider":
+            try:
+                current_float = float(current_value) if current_value else float(field.default)
+            except (ValueError, TypeError):
+                current_float = float(field.default)
+            
+            editor = SliderWithEdit(
+                min_val=field.slider_min,
+                max_val=field.slider_max,
+                default_val=current_float,
+                step=field.slider_step,
+                decimals=field.slider_decimals
+            )
+            
+            def on_slider_change(value, key=key, decimals=field.slider_decimals):
+                if decimals > 0:
+                    self._handle_choice_change(key, str(value))
+                else:
+                    self._handle_choice_change(key, str(int(value)))
+            
+            editor.valueChanged.connect(on_slider_change)
+            editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            layout.addRow(label, editor)
+            self._editors[key] = editor
+            return editor
+        
         # Numeric inputs
         if any(key.endswith(suffix) for suffix in ["_size", "_width", "_alpha", "bins", "_window", "_sigma", "degree", "l1_ratio", "learning_rate_init", "tolerance"]) or key in ["alpha", "l1_ratio", "learning_rate_init", "tolerance", "degree", "max_iter", "random_state"]:
             try:
@@ -3735,16 +3934,11 @@ class PropertiesPanel(QWidget):
             update_encoding_visibility()
     
     def _build_algorithm_node_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
-        """Build UI for algorithm nodes with auto-populated target_column from dataset."""
+        """Build UI for algorithm nodes. Target column must be explicitly selected by user."""
         form_layout = self._get_form_layout("Configuration")
         
-        # Auto-populate target_column from connected dataset if not set
+        # Get current target (no auto-population - user must explicitly select)
         current_target = node.properties.get("target_column", "")
-        if not current_target:
-            auto_target = self._get_target_from_connected_dataset(node)
-            if auto_target:
-                node.properties["target_column"] = auto_target
-                current_target = auto_target
         
         # Add all properties
         for key, field in schema.items():
@@ -3800,13 +3994,8 @@ class PropertiesPanel(QWidget):
         """Build UI for linear regression node with conditional properties based on solver and degree."""
         form_layout = self._get_form_layout("Configuration")
         
-        # Auto-populate target_column from connected dataset if not set
+        # Get current target (no auto-population - user must explicitly select)
         current_target = node.properties.get("target_column", "")
-        if not current_target:
-            auto_target = self._get_target_from_connected_dataset(node)
-            if auto_target:
-                node.properties["target_column"] = auto_target
-                current_target = auto_target
         
         # Store editors for conditional visibility
         degree_editor = None
@@ -4144,6 +4333,80 @@ class PropertiesPanel(QWidget):
                 label_text = f"{field.label}{' *' if field.required else ''}"
                 self._add_form_row(form_layout, label_text, editor)
                 self._editors["method"] = editor
+    
+    def _build_dl_activation_config_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
+        """Build UI for DL Activation Config node with unified target column selector."""
+        form_layout = self._get_form_layout("Target Configuration")
+        
+        # Target Type dropdown
+        if "target_type" in schema:
+            field = schema["target_type"]
+            current_type = node.properties.get("target_type", field.default)
+            type_editor = QComboBox()
+            type_editor.addItems(field.options or [])
+            if current_type not in (field.options or []):
+                type_editor.addItem(current_type)
+            type_editor.setCurrentText(current_type)
+            type_editor.currentTextChanged.connect(lambda value: self._handle_choice_change("target_type", value))
+            type_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(form_layout, "Target Type:", type_editor)
+            self._editors["target_type"] = type_editor
+        
+        # Multi-column drop widget for target feature(s) - like drop_columns
+        target_drop = MultiColumnDropWidget("Drop target column(s) here", allow_multiple=True)
+        current_value = node.properties.get("target_columns", "[]")
+        try:
+            columns_json = json.loads(current_value) if isinstance(current_value, str) else current_value
+            if isinstance(columns_json, list):
+                target_drop.set_columns([str(c) for c in columns_json])
+        except (json.JSONDecodeError, TypeError):
+            pass
+        
+        def handle_target_change(columns: list[str]) -> None:
+            if not self._active_node or self._active_node.node_id != node.node_id:
+                return
+            # Store as JSON array
+            node.properties["target_columns"] = json.dumps(columns)
+            self.properties_changed.emit(node.node_id, dict(node.properties))
+        
+        target_drop.columns_changed.connect(handle_target_change)
+        target_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._add_form_row(form_layout, "Target Feature(s):", target_drop)
+        self._editors["target_columns"] = target_drop
+        
+        # Add info label for target selection
+        info_label = QLabel("Tip: For binary/multi-class classification, select ONE target column.\nFor multi-label or multi-output regression, select multiple columns.")
+        info_label.setWordWrap(True)
+        info_label.setStyleSheet("color: #888888; font-size: 10px; padding: 5px;")
+        form_layout.addRow("", info_label)
+        
+        # Activation settings section
+        activation_layout = self._get_form_layout("Activation Settings")
+        
+        # Global activation dropdown
+        if "activation" in schema:
+            field = schema["activation"]
+            current_activation = node.properties.get("activation", field.default)
+            act_editor = QComboBox()
+            act_editor.addItems(field.options or [])
+            if current_activation not in (field.options or []):
+                act_editor.addItem(current_activation)
+            act_editor.setCurrentText(current_activation)
+            act_editor.currentTextChanged.connect(lambda value: self._handle_choice_change("activation", value))
+            act_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(activation_layout, "Hidden Layer Activation:", act_editor)
+            self._editors["activation"] = act_editor
+        
+        # Per-layer overrides (JSON) - optional advanced config
+        if "per_layer_overrides" in schema:
+            field = schema["per_layer_overrides"]
+            current_overrides = node.properties.get("per_layer_overrides", field.default)
+            override_editor = ResponsiveLineEdit(current_overrides)
+            override_editor.setPlaceholderText('[{"layer": 0, "activation": "tanh"}]')
+            override_editor.editingFinished.connect(lambda: self._handle_text_change("per_layer_overrides", override_editor))
+            override_editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._add_form_row(activation_layout, "Per-Layer Overrides:", override_editor)
+            self._editors["per_layer_overrides"] = override_editor
     
     def _build_statistics_node_ui(self, node: NodeInstance, schema: Dict[str, PropertyField]) -> None:
         """Build UI for statistics node with column selection."""
@@ -5119,7 +5382,7 @@ class NodeTreeWidget(QTreeWidget):
 
 
 class InteractiveGraphWidget(QWidget):
-    """Widget for displaying interactive Plotly graphs or C++ Qt widgets."""
+    """Widget for displaying interactive Plotly graphs or chart widgets."""
     
     def __init__(self) -> None:
         super().__init__()
@@ -5190,7 +5453,7 @@ class InteractiveGraphWidget(QWidget):
         self.web_view.setHtml(html)
     
     def display_widget(self, widget: QWidget) -> None:
-        """Display a C++ Qt widget."""
+        """Display a chart widget."""
         if not widget:
             print("Warning: display_widget called with None widget")
             return
@@ -5338,7 +5601,7 @@ class GraphsWorkspace(QWidget):
             self.graph_selected.emit(graph_id)
     
     def display_graph(self, graph_id: str) -> None:
-        """Display a graph by ID (supports both Plotly JSON and C++ widgets)."""
+        """Display a graph by ID (supports both Plotly JSON and chart widgets)."""
         # Check if it's a widget or JSON
         if self.graph_manager.is_widget(graph_id):
             widget = self.graph_manager.get_widget(graph_id)
@@ -5354,10 +5617,7 @@ class GraphsWorkspace(QWidget):
                     self,
                     "Graph Display Error",
                     f"Failed to create widget for graph {graph_id}.\n\n"
-                    "This may be because:\n"
-                    "1. The C++ library needs to be rebuilt\n"
-                    "2. Close the app and run: cd cpp_viz && build.bat\n"
-                    "3. Then restart the app"
+                    "Charts are not available in this build; they will be reimplemented later."
                 )
         else:
             figure = self.graph_manager.get_graph(graph_id)

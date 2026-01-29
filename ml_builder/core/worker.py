@@ -26,11 +26,28 @@ class PipelineWorker(QRunnable):
         self.executor = executor
         self.graph = graph
         self.signals = WorkerSignals()
-        self._is_running = True
+        self._cancel_requested = False
+
+    def request_cancel(self) -> None:
+        """Request cancellation of the running pipeline/training."""
+        self._cancel_requested = True
+        try:
+            if hasattr(self.executor, "request_cancel"):
+                self.executor.request_cancel()
+        except Exception:
+            # Best-effort cancel; never crash UI for cancel attempts
+            pass
 
     @Slot()
     def run(self) -> None:
         try:
+            # Clear any previous cancel state before starting a new run
+            try:
+                if hasattr(self.executor, "reset_cancel"):
+                    self.executor.reset_cancel()
+            except Exception:
+                pass
+
             # We need to inject our signal callbacks into the executor
             # This requires a small modification to PipelineExecutor to accept callbacks
             # For now, we'll wrap the execution and just emit start/finish for the whole pipeline

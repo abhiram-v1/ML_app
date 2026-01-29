@@ -26,7 +26,10 @@ class NodePalettePopup(QDialog):
         layout.addWidget(self.palette)
         
         # Connect signals
-        self.palette.node_activated.connect(self.node_activated.emit)
+        self.palette.node_activated.connect(self._on_node_activated)
+        
+        # Connect Enter key on tree to activate selected item
+        self.palette.tree.itemClicked.connect(self._on_item_clicked)
         
         # Style
         self.setStyleSheet("""
@@ -36,13 +39,30 @@ class NodePalettePopup(QDialog):
             }
         """)
     
+    def _on_node_activated(self, type_name: str) -> None:
+        """Forward signal and close popup."""
+        self.node_activated.emit(type_name)
+    
+    def _on_item_clicked(self, item) -> None:
+        """Handle single click - select item for Enter key activation."""
+        # Just track selection, Enter key will activate
+        pass
+    
     def focus_search(self) -> None:
         """Focus the search box."""
         self.palette.focus_search()
     
     def keyPressEvent(self, event) -> None:
-        """Close on Escape."""
+        """Handle key presses - Escape to close, Enter to select."""
         if event.key() == Qt.Key_Escape:
             self.close()
-        super().keyPressEvent(event)
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            # Activate currently selected item
+            current = self.palette.tree.currentItem()
+            if current:
+                type_name = current.data(0, Qt.UserRole)
+                if type_name:
+                    self.node_activated.emit(type_name)
+        else:
+            super().keyPressEvent(event)
 

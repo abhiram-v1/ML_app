@@ -1,4 +1,7 @@
-"""Sound Manager for UI sound effects."""
+"""Sound Manager for UI sound effects.
+
+Uses a fresh QSoundEffect instance for each play to ensure sounds always work.
+"""
 
 from __future__ import annotations
 
@@ -12,23 +15,29 @@ from PySide6.QtMultimedia import QSoundEffect
 class SoundManager(QObject):
     """Manages sound effects for the application.
     
-    Uses a pool of QSoundEffect instances per sound type to ensure
-    sounds always play even with rapid repeated use.
+    Creates fresh QSoundEffect instances for each play call to ensure
+    sounds always play regardless of application state, zoom level,
+    or rapid repeated triggering.
     """
     
     _instance: Optional["SoundManager"] = None
-    POOL_SIZE = 4  # Number of instances per sound type
+    MAX_ACTIVE_SOUNDS = 8  # Maximum concurrent sounds before cleanup
     
     def __init__(self, parent: Optional[QObject] = None):
         """Initialize sound manager."""
         super().__init__(parent)
-        self._connect_sounds: List[QSoundEffect] = []
-        self._disconnect_sounds: List[QSoundEffect] = []
-        self._connect_index = 0
-        self._disconnect_index = 0
         self._enabled = True
         self._sounds_dir = Path(__file__).parent / "sounds"
-        self._load_sounds()
+        self._active_sounds: List[QSoundEffect] = []  # Track active sounds for cleanup
+        
+        # Verify sound files exist at startup
+        self._connect_path = self._sounds_dir / "connect.wav"
+        self._disconnect_path = self._sounds_dir / "disconnect.wav"
+        
+        # Setup cleanup timer - cleans up finished sounds every 500ms
+        self._cleanup_timer = QTimer(self)
+        self._cleanup_timer.timeout.connect(self._cleanup_finished_sounds)
+        self._cleanup_timer.start(500)
     
     @classmethod
     def instance(cls) -> "SoundManager":
@@ -37,78 +46,56 @@ class SoundManager(QObject):
             cls._instance = SoundManager()
         return cls._instance
     
-    def _create_sound_effect(self, file_path: Path) -> Optional[QSoundEffect]:
-        """Create a single QSoundEffect instance."""
-        if not file_path.exists():
-            return None
+    def _cleanup_finished_sounds(self) -> None:
+        """Remove finished sound instances to prevent memory buildup."""
+        # Keep only sounds that are still playing
+        still_playing = []
+        for sound in self._active_sounds:
+            if sound.isPlaying():
+                still_playing.append(sound)
+            else:
+                # Schedule for deletion
+                sound.deleteLater()
+        self._active_sounds = still_playing
+    
+    def _force_cleanup_oldest(self) -> None:
+        """Force cleanup oldest sounds if we have too many active."""
+        while len(self._active_sounds) >= self.MAX_ACTIVE_SOUNDS:
+            oldest = self._active_sounds.pop(0)
+            oldest.stop()
+            oldest.deleteLater()
+    
+    def _play_sound(self, file_path: Path) -> None:
+        """Play a sound by creating a fresh QSoundEffect instance."""
+        if not self._enabled:
+            return
         
+        if not file_path.exists():
+            return
+        
+        # Force cleanup if too many active sounds
+        self._force_cleanup_oldest()
+        
+        # Create fresh sound effect instance
         sound = QSoundEffect(self)
         sound.setSource(QUrl.fromLocalFile(str(file_path)))
         sound.setVolume(1.0)
-        return sound
-    
-    def _load_sounds(self) -> None:
-        """Load sound effect pools from files."""
-        connect_path = self._sounds_dir / "connect.wav"
-        disconnect_path = self._sounds_dir / "disconnect.wav"
         
-        # Create pool of connect sounds
-        self._connect_sounds = []
-        for _ in range(self.POOL_SIZE):
-            sound = self._create_sound_effect(connect_path)
-            if sound:
-                self._connect_sounds.append(sound)
+        # Track this sound for cleanup
+        self._active_sounds.append(sound)
         
-        # Create pool of disconnect sounds
-        self._disconnect_sounds = []
-        for _ in range(self.POOL_SIZE):
-            sound = self._create_sound_effect(disconnect_path)
-            if sound:
-                self._disconnect_sounds.append(sound)
-    
-    def _play_from_pool(self, pool: List[QSoundEffect], index_attr: str) -> None:
-        """Play a sound from a pool, cycling through instances."""
-        if not self._enabled or not pool:
-            return
-        
-        # Get current index and increment for next time
-        current_index = getattr(self, index_attr)
-        setattr(self, index_attr, (current_index + 1) % len(pool))
-        
-        sound = pool[current_index]
-        
-        # Check sound status and try to recover if needed
-        status = sound.status()
-        
-        if status == QSoundEffect.Status.Error:
-            # Reload the sound source
-            source = sound.source()
-            sound.setSource(QUrl())
-            sound.setSource(source)
-        elif status == QSoundEffect.Status.Null:
-            # Sound was never loaded or lost - reload
-            if index_attr == "_connect_index":
-                sound.setSource(QUrl.fromLocalFile(str(self._sounds_dir / "connect.wav")))
-            else:
-                sound.setSource(QUrl.fromLocalFile(str(self._sounds_dir / "disconnect.wav")))
-            sound.setVolume(1.0)
-        
-        # Stop if still playing (allows rapid re-trigger)
-        if sound.isPlaying():
-            sound.stop()
-        
-        # Play the sound
+        # Play immediately
         sound.play()
 
     @Slot()
     def play_connect(self) -> None:
         """Play the connection sound effect."""
-        self._play_from_pool(self._connect_sounds, "_connect_index")
+        self._play_sound(self._connect_path)
     
     @Slot()
     def play_disconnect(self) -> None:
         """Play the disconnection sound effect."""
-        self._play_from_pool(self._disconnect_sounds, "_disconnect_index")
+        self._play_sound(self._disconnect_path)
     
     def set_enabled(self, enabled: bool) -> None:
         """Enable or disable sound effects."""
@@ -119,17 +106,8 @@ class SoundManager(QObject):
         return self._enabled
     
     def reload_sounds(self) -> None:
-        """Force reload all sound effects (call this if sounds stop working)."""
-        # Clear existing sounds
-        for sound in self._connect_sounds:
+        """Force reload all sound effects (stop all active sounds)."""
+        for sound in self._active_sounds:
             sound.stop()
-        for sound in self._disconnect_sounds:
-            sound.stop()
-        
-        self._connect_sounds.clear()
-        self._disconnect_sounds.clear()
-        self._connect_index = 0
-        self._disconnect_index = 0
-        
-        # Reload all sounds
-        self._load_sounds()
+            sound.deleteLater()
+        self._active_sounds.clear()

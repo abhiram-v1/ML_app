@@ -101,11 +101,6 @@ for dll in qt_dlls:
     if dll_path.exists():
         binaries.append((str(dll_path), '.'))
 
-# Add C++ visualization module
-cpp_viz_path = project_root / 'ml_builder' / 'core' / 'cpp_viz.pyd'
-if cpp_viz_path.exists():
-    binaries.append((str(cpp_viz_path), '.'))
-
 # Hidden imports for PySide6 and other packages
 hiddenimports = [
     'PySide6.QtCore',
@@ -133,7 +128,6 @@ hiddenimports = [
     'joblib',
     'ml_builder',
     'ml_builder.core',
-    'ml_builder.core.cpp_viz_bindings',
     'ml_builder.ui',
 ]
 

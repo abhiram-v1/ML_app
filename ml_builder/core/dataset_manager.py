@@ -19,6 +19,7 @@ class DatasetRef:
     problem_type: Optional[str] = None
     problem_source: str = "manual"
     analysis_warning: Optional[str] = None
+    intent_label: Optional[str] = None
     archived: bool = False
 
     @property
@@ -74,6 +75,7 @@ class DatasetManager:
                         problem_type=dataset_info.get("problem_type"),
                         problem_source=dataset_info.get("problem_source", "manual"),
                         analysis_warning=dataset_info.get("analysis_warning"),
+                        intent_label=dataset_info.get("intent_label"),
                         archived=dataset_info.get("archived", False),
                     )
                     self._datasets[ref.dataset_id] = ref
@@ -102,6 +104,7 @@ class DatasetManager:
                 "problem_type": ref.problem_type,
                 "problem_source": ref.problem_source,
                 "analysis_warning": ref.analysis_warning,
+                "intent_label": getattr(ref, "intent_label", None),
                 "archived": getattr(ref, "archived", False),
             })
         
@@ -137,10 +140,20 @@ class DatasetManager:
             problem_type=problem_type,
             problem_source="manual",
             analysis_warning=analysis_warning,
+            intent_label=None,
         )
         self._datasets[dataset_id] = ref
         self._save_datasets_metadata()
         return ref
+
+    def set_dataset_intent(self, dataset_id: str, intent_label: Optional[str]) -> bool:
+        """Set the user intent label for a dataset (e.g., DL, ML, Text)."""
+        ref = self._datasets.get(dataset_id)
+        if not ref:
+            return False
+        ref.intent_label = intent_label or None
+        self._save_datasets_metadata()
+        return True
 
     def list_datasets(self, include_archived: bool = False) -> List[DatasetRef]:
         """List active datasets."""

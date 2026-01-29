@@ -198,6 +198,13 @@ def _parse_node_class(class_def: ast.ClassDef, code: str) -> Dict[str, Any]:
                                     "name": attr_name,
                                     **param_info
                                 })
+                        elif func_name == "TextArea":
+                            param_info = _parse_textarea_call(attr_value)
+                            if param_info:
+                                result["parameters"].append({
+                                    "name": attr_name,
+                                    **param_info
+                                })
         
         # Extract run method body
         elif isinstance(item, ast.FunctionDef) and item.name == "run":
@@ -263,6 +270,13 @@ def _parse_node_function(func_def: ast.FunctionDef, tree: ast.AST, code: str) ->
                         })
                 elif isinstance(annotation.func, ast.Name) and annotation.func.id == "Dropdown":
                     param_info = _parse_dropdown_call(annotation)
+                    if param_info:
+                        result["parameters"].append({
+                            "name": arg.arg,
+                            **param_info
+                        })
+                elif isinstance(annotation.func, ast.Name) and annotation.func.id == "TextArea":
+                    param_info = _parse_textarea_call(annotation)
                     if param_info:
                         result["parameters"].append({
                             "name": arg.arg,
@@ -385,6 +399,33 @@ def _parse_dropdown_call(call: ast.Call) -> Optional[Dict[str, Any]]:
     
     if result["options"] and result["default"] is None:
         result["default"] = result["options"][0]
+    
+    return result
+
+
+def _parse_textarea_call(call: ast.Call) -> Optional[Dict[str, Any]]:
+    """Parse TextArea(default=..., label=..., placeholder=..., rows=...) call."""
+    result = {
+        "type": "textarea",
+        "default": "",
+        "label": None,
+        "placeholder": None,
+        "rows": 5,
+    }
+    
+    for keyword in call.keywords:
+        if keyword.arg == "default":
+            if isinstance(keyword.value, ast.Constant):
+                result["default"] = str(keyword.value.value)
+        elif keyword.arg == "label":
+            if isinstance(keyword.value, ast.Constant):
+                result["label"] = keyword.value.value
+        elif keyword.arg == "placeholder":
+            if isinstance(keyword.value, ast.Constant):
+                result["placeholder"] = keyword.value.value
+        elif keyword.arg == "rows":
+            if isinstance(keyword.value, ast.Constant):
+                result["rows"] = int(keyword.value.value)
     
     return result
 

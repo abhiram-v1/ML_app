@@ -85,6 +85,19 @@ class NodeInstance:
                 # Split mode: one input -> multiple outputs
                 return [PortSpec("input", "any", PortDirection.INPUT)]
         
+        if self.definition.type_name == "breakpoint":
+            # Dynamic number of inputs based on num_ports property
+            try:
+                num_ports = int(self.properties.get("num_ports", "1"))
+                num_ports = max(1, min(10, num_ports))  # Limit between 1-10
+            except (ValueError, TypeError):
+                num_ports = 1
+            
+            inputs = []
+            for i in range(num_ports):
+                inputs.append(PortSpec(f"input_{i+1}", "any", PortDirection.INPUT))
+            return inputs
+        
         if self.definition.type_name == "python_code":
             # Parse code to get dynamic inputs
             return self._get_python_code_inputs()
@@ -170,6 +183,22 @@ class NodeInstance:
                     outputs.append(PortSpec(f"output_{i+1}", base_type, PortDirection.OUTPUT))
                 return outputs
         
+        if self.definition.type_name == "breakpoint":
+            # Dynamic number of outputs (must match inputs)
+            # Also include a 'dataframe' port for compatibility with downstream nodes
+            try:
+                num_ports = int(self.properties.get("num_ports", "1"))
+                num_ports = max(1, min(10, num_ports))  # Limit between 1-10
+            except (ValueError, TypeError):
+                num_ports = 1
+            
+            outputs = []
+            for i in range(num_ports):
+                outputs.append(PortSpec(f"output_{i+1}", "any", PortDirection.OUTPUT))
+            # Add dataframe output for compatibility (hidden, but used by execution)
+            outputs.append(PortSpec("dataframe", "dataframe", PortDirection.OUTPUT))
+            return outputs
+        
         if self.definition.type_name == "python_code":
             # Parse code to get dynamic outputs
             return self._get_python_code_outputs()
@@ -190,6 +219,11 @@ class NodeInstance:
         if self.definition.type_name == "data_split":
             merge_mode = self.properties.get("merge_mode", "false") == "true"
             return "Data Merge" if merge_mode else "Data Split"
+        
+        # For feature selection, show "Feature Extraction" when in extraction mode
+        if self.definition.type_name == "feature_selection":
+            extraction_mode = self.properties.get("extraction_mode", "false") == "true"
+            return "Feature Extraction" if extraction_mode else "Feature Selection"
         
         # For linear regression, check degree to determine if it should be called polynomial
         if self.definition.type_name == "linear_regression":
@@ -303,8 +337,8 @@ def build_default_registry() -> NodeRegistry:
                 PortSpec("dataframe", "dataframe", PortDirection.INPUT),
             ],
             outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
                 PortSpec("statistics", "any", PortDirection.OUTPUT),
-                PortSpec("console_output", "string", PortDirection.OUTPUT),
             ],
         )
     )
@@ -396,6 +430,7 @@ def build_default_registry() -> NodeRegistry:
             outputs=[
                 PortSpec("train", "dataframe", PortDirection.OUTPUT),
                 PortSpec("test", "dataframe", PortDirection.OUTPUT),
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
             ],
         )
     )
@@ -592,6 +627,21 @@ def build_default_registry() -> NodeRegistry:
     )
     registry.register(
         NodeDefinition(
+            type_name="neural_network",
+            display_name="Neural Network",
+            category="Models",
+            inputs=[
+                PortSpec("train", "dataframe", PortDirection.INPUT),
+                PortSpec("test", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[
+                PortSpec("model", "model", PortDirection.OUTPUT),
+                PortSpec("training_history", "any", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
             type_name="kmeans",
             display_name="K-Means Clustering",
             category="Models",
@@ -724,7 +774,10 @@ def build_default_registry() -> NodeRegistry:
             display_name="Saved Model",
             category="Models",
             inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
-            outputs=[PortSpec("dataframe", "dataframe", PortDirection.OUTPUT)],
+            outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+                PortSpec("model", "model", PortDirection.OUTPUT),  # Model metadata output for Extract node
+            ],
         )
     )
 
@@ -1142,10 +1195,26 @@ def build_default_registry() -> NodeRegistry:
             display_name="Breakpoint",
             category="Debugging",
             inputs=[
+                PortSpec("input_1", "any", PortDirection.INPUT),
+            ],
+            outputs=[
+                PortSpec("output_1", "any", PortDirection.OUTPUT),
+            ],
+            supports_dynamic_inputs=True,
+            supports_dynamic_outputs=True,
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="extract",
+            display_name="Extract",
+            category="Debugging",
+            inputs=[
                 PortSpec("input", "any", PortDirection.INPUT),
             ],
             outputs=[
-                PortSpec("output", "any", PortDirection.OUTPUT),
+                PortSpec("metadata", "any", PortDirection.OUTPUT),
+                PortSpec("passthrough", "any", PortDirection.OUTPUT),
             ],
         )
     )
@@ -1194,6 +1263,19 @@ def build_default_registry() -> NodeRegistry:
     # Feature Encoder and specific Feature Selector removed as they were redundant
     # with Categorical Encoding and Feature Selection nodes.
     
+    # Base Model Selector - outputs model configuration for hyperparameter tuning
+    registry.register(
+        NodeDefinition(
+            type_name="base_model_selector",
+            display_name="Base Model",
+            category="Models",
+            inputs=[],  # No inputs - just configuration
+            outputs=[
+                PortSpec("model_config", "model", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    
     # Hyperparameter Tuner
     registry.register(
         NodeDefinition(
@@ -1203,7 +1285,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
-                PortSpec("base_model", "model", PortDirection.INPUT),  # Optional: connected model for auto-detection
+                PortSpec("model_config", "model", PortDirection.INPUT),  # From Base Model Selector
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -1409,7 +1491,10 @@ def build_sandbox_registry() -> NodeRegistry:
             display_name="Saved Model",
             category="Models",
             inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
-            outputs=[PortSpec("dataframe", "dataframe", PortDirection.OUTPUT)],
+            outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+                PortSpec("model", "model", PortDirection.OUTPUT),  # Model metadata output for Extract node
+            ],
         )
     )
     registry.register(

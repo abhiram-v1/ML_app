@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from ..core.config_manager import ConfigManager
 from .themes import THEMES, get_theme, get_default_theme
+from ..core.live_training import get_global_live_training_controller
 
 
 class SettingsPanel(QWidget):
@@ -134,6 +135,96 @@ class SettingsPanel(QWidget):
         
         autosave_group.setLayout(autosave_layout)
         settings_layout.addWidget(autosave_group)
+
+        # Compute & power group
+        power_group = QGroupBox("Compute & power")
+        power_layout = QFormLayout()
+        power_layout.setSpacing(12)
+        power_layout.setContentsMargins(12, 20, 12, 12)
+
+        power_label = QLabel("Power profile:")
+        self.power_combo = QComboBox()
+        self.power_combo.addItem("Default (auto from hardware)", ConfigManager.POWER_DEFAULT)
+        self.power_combo.addItem("Minimum (low resource use)", ConfigManager.POWER_MINIMUM)
+        self.power_combo.addItem("Maximum (full compute)", ConfigManager.POWER_MAXIMUM)
+        idx = self.power_combo.findData(self.config_manager.get_power_profile())
+        if idx >= 0:
+            self.power_combo.setCurrentIndex(idx)
+        self.power_combo.currentIndexChanged.connect(self._on_power_profile_changed)
+        power_layout.addRow(power_label, self.power_combo)
+
+        self.power_hint = QLabel(
+            "Default: GPU when available, moderate threads. "
+            "Minimum: CPU-only, idle priority. Maximum: GPU + high priority, max threads."
+        )
+        self.power_hint.setWordWrap(True)
+        self.power_hint.setStyleSheet("color: #888888; font-size: 11px;")
+        power_layout.addRow(self.power_hint)
+
+        power_group.setLayout(power_layout)
+        settings_layout.addWidget(power_group)
+
+        # Resource monitoring group
+        mon_group = QGroupBox("Resource monitoring")
+        mon_layout = QFormLayout()
+        mon_layout.setSpacing(12)
+        mon_layout.setContentsMargins(12, 20, 12, 12)
+
+        self.monitor_cpu_cb = QCheckBox("Show CPU usage")
+        self.monitor_cpu_cb.setChecked(self.config_manager.get_monitor_cpu())
+        self.monitor_cpu_cb.toggled.connect(self._on_monitor_cpu_toggled)
+        mon_layout.addRow(self.monitor_cpu_cb)
+
+        self.monitor_gpu_cb = QCheckBox("Show GPU usage")
+        self.monitor_gpu_cb.setChecked(self.config_manager.get_monitor_gpu())
+        self.monitor_gpu_cb.toggled.connect(self._on_monitor_gpu_toggled)
+        mon_layout.addRow(self.monitor_gpu_cb)
+
+        self.monitor_vram_cb = QCheckBox("Show VRAM usage")
+        self.monitor_vram_cb.setChecked(self.config_manager.get_monitor_vram())
+        self.monitor_vram_cb.toggled.connect(self._on_monitor_vram_toggled)
+        mon_layout.addRow(self.monitor_vram_cb)
+
+        self.monitor_ram_cb = QCheckBox("Show RAM usage")
+        self.monitor_ram_cb.setChecked(self.config_manager.get_monitor_ram())
+        self.monitor_ram_cb.toggled.connect(self._on_monitor_ram_toggled)
+        mon_layout.addRow(self.monitor_ram_cb)
+
+        mon_hint = QLabel("Toolbar graphs (right of Run). Toggles apply immediately.")
+        mon_hint.setWordWrap(True)
+        mon_hint.setStyleSheet("color: #888888; font-size: 11px;")
+        mon_layout.addRow(mon_hint)
+
+        mon_group.setLayout(mon_layout)
+        settings_layout.addWidget(mon_group)
+
+        # Training group (human-in-the-loop)
+        training_group = QGroupBox("Training (real-time)")
+        training_layout = QFormLayout()
+        training_layout.setSpacing(12)
+        training_layout.setContentsMargins(12, 20, 12, 12)
+
+        self.realtime_adjust_cb = QCheckBox("Enable real-time training adjustments (mid-training)")
+        self.realtime_adjust_cb.setChecked(self.config_manager.get_realtime_training_adjustments())
+        self.realtime_adjust_cb.toggled.connect(self._on_realtime_adjust_toggled)
+        training_layout.addRow(self.realtime_adjust_cb)
+
+        hint = QLabel(
+            "When enabled, only safe parameters can be changed during training (e.g. learning rate, optimizer settings, "
+            "weight decay, gradient clipping, scheduler params, batch size at boundary). "
+            "Forbidden parameters are locked while training."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #888888; font-size: 11px;")
+        training_layout.addRow(hint)
+
+        self.realtime_graphs_cb = QCheckBox("Enable real-time training graphs")
+        self.realtime_graphs_cb.setChecked(self.config_manager.get_realtime_training_graphs())
+        self.realtime_graphs_cb.toggled.connect(self._on_realtime_graphs_toggled)
+        training_layout.addRow(self.realtime_graphs_cb)
+
+        training_group.setLayout(training_layout)
+        settings_layout.addWidget(training_group)
         
         settings_layout.addStretch()
         
@@ -238,4 +329,41 @@ class SettingsPanel(QWidget):
     def _on_interval_changed(self) -> None:
         """Handle autosave interval change."""
         self.config_manager.set_autosave_interval(self.interval_spinbox.value())
+        self.settings_changed.emit()
+
+    def _on_power_profile_changed(self, index: int) -> None:
+        """Handle power profile change."""
+        profile = self.power_combo.itemData(index)
+        if profile:
+            self.config_manager.set_power_profile(profile)
+            self.settings_changed.emit()
+
+    def _on_monitor_cpu_toggled(self, checked: bool) -> None:
+        self.config_manager.set_monitor_cpu(checked)
+        self.settings_changed.emit()
+
+    def _on_monitor_gpu_toggled(self, checked: bool) -> None:
+        self.config_manager.set_monitor_gpu(checked)
+        self.settings_changed.emit()
+
+    def _on_monitor_vram_toggled(self, checked: bool) -> None:
+        self.config_manager.set_monitor_vram(checked)
+        self.settings_changed.emit()
+
+    def _on_monitor_ram_toggled(self, checked: bool) -> None:
+        self.config_manager.set_monitor_ram(checked)
+        self.settings_changed.emit()
+
+    def _on_realtime_adjust_toggled(self, checked: bool) -> None:
+        self.config_manager.set_realtime_training_adjustments(checked)
+        # Wire to backend live-training controller (default OFF means no mid-training effects).
+        try:
+            ctl = get_global_live_training_controller()
+            ctl.update(enabled=bool(checked))
+        except Exception:
+            pass
+        self.settings_changed.emit()
+
+    def _on_realtime_graphs_toggled(self, checked: bool) -> None:
+        self.config_manager.set_realtime_training_graphs(checked)
         self.settings_changed.emit()

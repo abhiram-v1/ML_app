@@ -2,6 +2,7 @@ PySide6>=6.7.0
 pandas>=2.2.0
 numpy>=1.26.0
 scikit-learn>=1.4.0
+torch>=2.0.0
 imbalanced-learn>=0.12.0
 plotly>=5.18.0
 pybind11>=2.11.0
@@ -14,6 +15,13 @@ ydata-profiling>=4.0.0
 cleanlab>=2.5.0
 pyod>=1.1.0
 great-expectations>=0.18.0
+# Process priority / power profile (optional; used for min/max compute settings)
+psutil>=5.9.0
+
+# Real-time resource monitoring (toolbar graphs)
+pyqtgraph>=0.13.7
+nvidia-ml-py>=12.535.0
+
 # GPU support (optional - install only if you have NVIDIA GPU)
 # pynvml>=11.5.0  # For GPU detection
 # cuml-cu12>=24.2.0  # RAPIDS cuML for GPU-accelerated ML (CUDA 12.x)

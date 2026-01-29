@@ -3,11 +3,26 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+_global_config_manager: Optional["ConfigManager"] = None
+
+
+def set_global_config_manager(cm: "ConfigManager") -> None:
+    """Set the app-wide config manager (called from MainWindow)."""
+    global _global_config_manager
+    _global_config_manager = cm
+
+
+def get_global_config_manager() -> Optional["ConfigManager"]:
+    """Return the app-wide config manager for use in pipeline etc."""
+    return _global_config_manager
+
+
 class ConfigManager:
     def __init__(self) -> None:
         self.config_dir = Path.home() / ".aurora_ml"
         self.config_file = self.config_dir / "config.json"
         self._config: Dict[str, Any] = {}
+        self._last_compute_device: Optional[str] = None  # runtime only; not persisted
         self._load_config()
 
     def _load_config(self) -> None:
@@ -94,4 +109,115 @@ class ConfigManager:
     def set_node_style(self, style: str) -> None:
         """Set the node style."""
         self._config["node_style"] = style
+        self._save_config()
+
+    # --- GPU state (CUDA / PyTorch) ---
+
+    def get_gpu_detected(self) -> bool:
+        """Whether a CUDA GPU was detected during last scan."""
+        return self._config.get("gpu_detected", False)
+
+    def set_gpu_detected(self, detected: bool) -> None:
+        """Set GPU detected state."""
+        self._config["gpu_detected"] = bool(detected)
+        self._save_config()
+
+    def get_use_gpu(self) -> bool:
+        """Whether to use GPU for DL training when available."""
+        return self._config.get("use_gpu", False)
+
+    def set_use_gpu(self, use: bool) -> None:
+        """Set use-GPU-for-training flag."""
+        self._config["use_gpu"] = bool(use)
+        self._save_config()
+
+    def get_gpu_device_name(self) -> str:
+        """Name of detected GPU (e.g. from torch.cuda.get_device_name(0))."""
+        return self._config.get("gpu_device_name", "") or ""
+
+    def set_gpu_device_name(self, name: str) -> None:
+        """Set GPU device name."""
+        self._config["gpu_device_name"] = str(name) if name else ""
+        self._save_config()
+
+    # --- Power profile (default / minimum / maximum) ---
+
+    POWER_DEFAULT = "default"
+    POWER_MINIMUM = "minimum"
+    POWER_MAXIMUM = "maximum"
+
+    def get_power_profile(self) -> str:
+        """Current power profile: default, minimum, or maximum."""
+        v = self._config.get("power_profile", self.POWER_DEFAULT)
+        if v not in (self.POWER_DEFAULT, self.POWER_MINIMUM, self.POWER_MAXIMUM):
+            return self.POWER_DEFAULT
+        return v
+
+    def set_power_profile(self, profile: str) -> None:
+        """Set power profile. Persists to config."""
+        if profile not in (self.POWER_DEFAULT, self.POWER_MINIMUM, self.POWER_MAXIMUM):
+            profile = self.POWER_DEFAULT
+        self._config["power_profile"] = profile
+        self._save_config()
+
+    # --- Last compute device (runtime: cuda / cpu during DL training) ---
+
+    def get_last_compute_device(self) -> Optional[str]:
+        """Last device used for DL training: 'cuda', 'cpu', or None."""
+        return self._last_compute_device
+
+    def set_last_compute_device(self, device: Optional[str]) -> None:
+        """Set last compute device (used for accurate status display). Not persisted."""
+        if device in ("cuda", "cpu", None):
+            self._last_compute_device = device
+
+    # --- Resource monitoring toggles (CPU / GPU / VRAM / RAM) ---
+
+    def get_monitor_cpu(self) -> bool:
+        return self._config.get("monitor_cpu", True)
+
+    def set_monitor_cpu(self, value: bool) -> None:
+        self._config["monitor_cpu"] = bool(value)
+        self._save_config()
+
+    def get_monitor_gpu(self) -> bool:
+        return self._config.get("monitor_gpu", True)
+
+    def set_monitor_gpu(self, value: bool) -> None:
+        self._config["monitor_gpu"] = bool(value)
+        self._save_config()
+
+    def get_monitor_vram(self) -> bool:
+        return self._config.get("monitor_vram", True)
+
+    def set_monitor_vram(self, value: bool) -> None:
+        self._config["monitor_vram"] = bool(value)
+        self._save_config()
+
+    def get_monitor_ram(self) -> bool:
+        return self._config.get("monitor_ram", True)
+
+    def set_monitor_ram(self, value: bool) -> None:
+        self._config["monitor_ram"] = bool(value)
+        self._save_config()
+
+    # --- Human-in-the-loop training toggles ---
+
+    def get_realtime_training_adjustments(self) -> bool:
+        """Whether live mid-training hyperparameter updates are enabled (default: False)."""
+        return self._config.get("realtime_training_adjustments", False)
+
+    def set_realtime_training_adjustments(self, value: bool) -> None:
+        self._config["realtime_training_adjustments"] = bool(value)
+        self._save_config()
+
+    def get_realtime_training_graphs(self) -> bool:
+        """Whether real-time training graphs are enabled (default: False).
+
+        Note: Training remains headless; this only affects whether the UI auto-updates/auto-shows graphs.
+        """
+        return self._config.get("realtime_training_graphs", False)
+
+    def set_realtime_training_graphs(self, value: bool) -> None:
+        self._config["realtime_training_graphs"] = bool(value)
         self._save_config()

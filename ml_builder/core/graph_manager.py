@@ -72,7 +72,7 @@ class GraphManager:
         graph_id: Optional[str] = None,
         auto_open: bool = True,
     ) -> str:
-        """Add a C++ rendered widget to the manager and return its ID.
+        """Add a widget to the manager and return its ID.
         
         Args:
             auto_open: If True, automatically open the visualization window (default: True)
@@ -235,9 +235,8 @@ class GraphManager:
         return graph_id
     
     def get_graph(self, graph_id: str) -> Optional[str]:
-        """Retrieve a graph JSON by ID (legacy Plotly - deprecated, all graphs now use C++ widgets)."""
-        # This method is kept for backward compatibility but should not be used
-        # All new graphs should use C++ widgets via get_widget()
+        """Retrieve a graph JSON by ID (legacy Plotly; use get_widget() for chart widgets)."""
+        # Kept for backward compatibility; use get_widget() for chart display
         if graph_id in self._is_widget and not self._is_widget[graph_id]:
             return self._graphs.get(graph_id)
         return None
@@ -278,195 +277,12 @@ class GraphManager:
     def _create_widget_from_data(self, graph_id: str, parent: Optional[Any] = None) -> Optional[Any]:
         """Create widget from stored data (must be called in main thread).
         
-        Args:
-            graph_id: The graph ID
-            parent: Optional parent widget to keep the widget alive
+        Charts are not implemented in this build; will be reimplemented in Python later.
         """
         if graph_id not in self._widget_data:
             return None
-        
-        data = self._widget_data[graph_id]
-        widget_type = data.get("type")
-        
-        try:
-            from .cpp_viz_bindings import CppVizEngine, CPP_VIZ_AVAILABLE
-            from ..ui.cpp_viz_widget import CppVizWidget
-            
-            if not CPP_VIZ_AVAILABLE:
-                print(f"Warning: C++ visualization not available for graph {graph_id}")
-                return None
-            
-            engine = CppVizEngine()
-            cpp_widget = None
-            
-            # Get properties - ensure it's a dict
-            props = data.get("properties", {})
-            if not isinstance(props, dict):
-                props = {}
-            
-            # Enable modern renderer by default for scatter plots (can be overridden)
-            # Default to False (Legacy) because Modern renderer is experimental and lacks 3D support
-            if "use_modern_renderer" not in props:
-                 # Check if 3D - Modern renderer does not support 3D yet
-                 is_3d = data.get("is_3d", False)
-                 
-                 # Only enable modern renderer if explicitly requested via animation
-                 # and not 3D. Otherwise default to legacy for stability.
-                 if "animation_enabled" in props and not is_3d:
-                     props["use_modern_renderer"] = True
-                 else:
-                     props["use_modern_renderer"] = False
-            
-            if widget_type == "scatter_plot":
-                cpp_widget = engine.create_scatter_plot(
-                    data["x"], data["y"],
-                    z=data.get("z"),
-                    colors=data.get("colors"),
-                    is_3d=data.get("is_3d", False),
-                    title=data.get("title", props.get("title", "Scatter Plot")),
-                    properties=props  # Pass all properties for customization
-                )
-            elif widget_type == "plotly":
-                # Legacy Plotly JSON - convert to error message widget
-                # All graphs should now use C++ backend
-                print(f"Warning: Graph {graph_id} uses legacy Plotly format. Please regenerate this graph.")
-                # Return None to indicate this graph cannot be displayed
-                return None
-            elif widget_type == "roc_curve":
-                # Ensure props is a dict
-                if not isinstance(props, dict):
-                    props = {}
-                cpp_widget = engine.create_roc_curve(
-                    data["fpr"], data["tpr"],
-                    data["auc"],
-                    title=data.get("title", props.get("title", "ROC Curve")),
-                    properties=props
-                )
-            elif widget_type == "pr_curve":
-                if not isinstance(props, dict):
-                    props = {}
-                cpp_widget = engine.create_pr_curve(
-                    data["precision"], data["recall"],
-                    data["ap"],
-                    title=data.get("title", props.get("title", "Precision-Recall Curve")),
-                    properties=props
-                )
-            elif widget_type == "confusion_matrix":
-                if not isinstance(props, dict):
-                    props = {}
-                cpp_widget = engine.create_confusion_matrix(
-                    data["matrix"],
-                    labels=data.get("labels"),
-                    title=data.get("title", props.get("title", "Confusion Matrix")),
-                    properties=props
-                )
-            elif widget_type == "feature_distribution":
-                if not isinstance(props, dict):
-                    props = {}
-                bins = int(props.get("bins", data.get("bins", 30)))
-                cpp_widget = engine.create_feature_distribution(
-                    data["data"],
-                    bins=bins,
-                    title=data.get("title", props.get("title", "Feature Distribution")),
-                    properties=props
-                )
-            elif widget_type == "correlation_heatmap":
-                if not isinstance(props, dict):
-                    props = {}
-                cpp_widget = engine.create_correlation_heatmap(
-                    data["matrix"],
-                    labels=data.get("labels"),
-                    title=data.get("title", props.get("title", "Correlation Heatmap")),
-                    properties=props
-                )
-            elif widget_type == "loss_curve":
-                if not isinstance(props, dict):
-                    props = {}
-                cpp_widget = engine.create_loss_curve(
-                    data["epochs"],
-                    data["train_loss"],
-                    val_loss=data.get("val_loss"),
-                    title=data.get("title", props.get("title", "Loss Curve")),
-                    properties=props
-                )
-            elif widget_type == "shap_plot":
-                # SHAP plot uses scatter plot for horizontal bar chart
-                if not isinstance(props, dict):
-                    props = {}
-                cpp_widget = engine.create_scatter_plot(
-                    data["x"], data["y"],
-                    z=None,
-                    colors=None,
-                    is_3d=False,
-                    title=data.get("title", props.get("title", "SHAP Feature Importance")),
-                    properties=props
-                )
-            elif widget_type == "plotly":
-                # Legacy Plotly JSON - all graphs should now use C++ backend
-                print(f"Warning: Graph {graph_id} uses legacy Plotly format. Please regenerate this graph.")
-                return None
-            
-            if cpp_widget:
-                try:
-                    # Verify C++ widget is valid before wrapping
-                    try:
-                        _ = cpp_widget.isVisible()  # Test if C++ widget is valid
-                    except RuntimeError:
-                        print(f"Warning: C++ widget for {graph_id} is already deleted")
-                        return None
-                    
-                    # CRITICAL: Set parent on C++ widget BEFORE wrapping to prevent popup windows
-                    # If the C++ widget doesn't have a parent, it will appear as a top-level window
-                    if parent and cpp_widget.parent() is None:
-                        # Create a temporary parent widget if needed
-                        # The CppVizWidget will reparent it properly
-                        cpp_widget.setParent(parent)
-                        # Hide immediately to prevent any flash
-                        cpp_widget.setVisible(False)
-                        cpp_widget.hide()
-                    
-                    # Create widget with parent if provided to prevent deletion
-                    viz_widget = CppVizWidget(cpp_widget, parent=parent)
-                    
-                    # Verify the wrapper widget is valid
-                    if not viz_widget:
-                        print(f"Warning: Failed to create CppVizWidget wrapper for {graph_id}")
-                        return None
-                    
-                    # Store reference to prevent garbage collection
-                    self._graphs[graph_id] = viz_widget
-                    # Keep data for potential recreation
-                    # Ensure widget stays alive by keeping a reference
-                    if Qt is not None:
-                        try:
-                            viz_widget.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
-                        except AttributeError:
-                            pass  # Attribute might not be available
-                    
-                    return viz_widget
-                except Exception as e:
-                    import traceback
-                    print(f"Error creating CppVizWidget for {graph_id}: {e}")
-                    traceback.print_exc()
-                    return None
-            else:
-                print(f"Warning: C++ engine returned None widget for {graph_id} (type: {widget_type})")
-                return None
-        except TypeError as e:
-            # This usually means the C++ library doesn't have the properties parameter
-            # User needs to rebuild the C++ library
-            import traceback
-            print(f"TypeError creating widget for {graph_id}: {e}")
-            print("This usually means the C++ library needs to be rebuilt.")
-            print("Please close the app and run: cd cpp_viz && build.bat")
-            traceback.print_exc()
-            return None
-        except Exception as e:
-            import traceback
-            print(f"Error creating widget from data for {graph_id}: {e}")
-            traceback.print_exc()
-            return None
-    
+        return None
+
     def is_widget(self, graph_id: str) -> bool:
         """Check if a graph ID refers to a widget or JSON."""
         return self._is_widget.get(graph_id, False)

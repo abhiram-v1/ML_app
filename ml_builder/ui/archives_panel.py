@@ -101,7 +101,8 @@ class ArchivedDatasetPanel(QWidget):
             pass
             
         for ref in datasets:
-            item = QListWidgetItem(f"{ref.name} ({ref.shape_text})")
+            suffix = f" · {ref.intent_label}" if getattr(ref, "intent_label", None) else ""
+            item = QListWidgetItem(f"{ref.name}{suffix} ({ref.shape_text})")
             item.setIcon(dataset_icon)
             item.setData(Qt.UserRole, ref.dataset_id)
             item.setToolTip(f"Source: {ref.source_path}")

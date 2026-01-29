@@ -113,3 +113,38 @@ class Dropdown:
     def __repr__(self) -> str:
         return f"Dropdown(options={self.options!r}, default={self.default!r}, label={self.label!r})"
 
+
+class TextArea:
+    """
+    Defines a multi-line text area control for longer text input.
+    
+    Args:
+        default: Default text value (default: "")
+        label: Optional display label (defaults to attribute name)
+        placeholder: Optional placeholder text
+        rows: Number of visible rows (default: 5)
+    
+    Example:
+        class MyNode(Node):
+            code = TextArea(
+                default="# Your code here",
+                placeholder="Enter Python code...",
+                rows=10
+            )
+    """
+    
+    def __init__(
+        self,
+        default: str = "",
+        label: Optional[str] = None,
+        placeholder: Optional[str] = None,
+        rows: int = 5
+    ) -> None:
+        self.default = str(default)
+        self.label = label
+        self.placeholder = placeholder
+        self.rows = max(1, int(rows))
+    
+    def __repr__(self) -> str:
+        return f"TextArea(default={self.default!r}, label={self.label!r}, placeholder={self.placeholder!r}, rows={self.rows})"
+

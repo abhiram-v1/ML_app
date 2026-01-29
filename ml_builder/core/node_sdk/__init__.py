@@ -8,7 +8,7 @@ generates UI, ports, validates connections, and executes logic.
 
 from .base import Node, node
 from .ports import Input, Output
-from .controls import Slider, Checkbox, Dropdown
+from .controls import Slider, Checkbox, Dropdown, TextArea
 from .exceptions import (
     NodeSDKError,
     NodeValidationError,
@@ -47,6 +47,7 @@ __all__ = [
     "Slider",
     "Checkbox",
     "Dropdown",
+    "TextArea",
     "NodeSDKError",
     "NodeValidationError",
     "NodeExecutionError",
