@@ -136,8 +136,7 @@ You can modify and use this code independently.
             imports.add("from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score")
             imports.add("from sklearn.metrics import roc_curve, auc, precision_recall_curve, average_precision_score")
         
-        if any(nt in ["scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot", 
-                      "feature_distribution", "correlation_heatmap", "loss_curve"] for nt in node_types):
+        if any(nt in ["histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot"] for nt in node_types):
             imports.add("import matplotlib.pyplot as plt")
             imports.add("import seaborn as sns")
         

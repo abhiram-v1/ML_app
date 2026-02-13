@@ -224,11 +224,20 @@ class MainWindow(QMainWindow):
         self.model_store = ModelStore(Path(__file__).resolve().parents[2] / "saved_models")
         self.graph_manager = GraphManager()
         
+        # --- Memory Cache Layer: trades RAM for performance ---
+        from ..core.memory_cache import MemoryCacheLayer, set_global_memory_cache
+        self._memory_cache = MemoryCacheLayer(budget_mb=2048)
+        set_global_memory_cache(self._memory_cache)
+        self._memory_cache.warm_up()  # Background import warming
+        
         self.data_inspector = DataInspector()
         
         # Track pipeline tabs (they'll be added directly to the main tab widget)
         self._pipeline_tabs: list = []
         self._dl_tabs: list = []
+        # Chart Renderer tab (created only when a Renderer Node is in the graph)
+        self._chart_renderer_tab: Optional[QWidget] = None
+        self._chart_renderer_tab_index: int = -1
 
         # App-level undo (tab add/remove/rename); graph undo is per-tab
         from .undo_manager import AppUndoManager
@@ -826,21 +835,30 @@ class MainWindow(QMainWindow):
         
     # ------------------------------------------------------------------ Pipeline Tab Management
     def _build_pipeline_tab(self) -> 'PipelineTab':
-        """Create and initialize a PipelineTab without inserting it into tabs."""
+        """Create a PipelineTab without inserting it into tabs.
+        
+        The tab starts in UNINITIALIZED state. Heavy objects are created
+        lazily when the tab becomes active via _on_tab_changed.
+        """
         from .pipeline_tab import PipelineTab
         
         tab = PipelineTab(self.registry, self.dataset_manager, self.model_store)
-        tab.initialize(self.data_inspector)
+        # DO NOT call tab.initialize() here — it activates on first switch-to
         
-        # Connect signals
+        # Connect signals that don't depend on scene/view existing
         tab.save_model_requested.connect(self._update_save_model_action)
         tab.status_message.connect(self._update_training_status)
         tab.training_started.connect(self._on_training_started_for_gpu_status)
         tab.training_finished.connect(self._on_training_finished_for_gpu_status)
-        tab.training_finished.connect(self._refresh_dataset_views)  # Refresh datasets after pipeline runs
-        tab.node_view.right_clicked.connect(self._show_popup_palette)
-        tab.node_view.node_drop_requested.connect(self._on_node_drop)
-        tab.state_changed.connect(self._update_undo_redo_actions)  # Update undo/redo UI when state changes
+        tab.training_finished.connect(self._refresh_dataset_views)
+        tab.pipeline_failed.connect(lambda msg: self._show_copyable_error("Pipeline Failed", msg))
+        tab.state_changed.connect(self._update_undo_redo_actions)
+        tab.state_changed.connect(self._ensure_chart_renderer_tab_if_needed)
+        tab.charts_ready.connect(self._on_charts_ready)
+        
+        # Use proxy signals — these forward from node_view when active
+        tab.view_right_clicked.connect(self._show_popup_palette)
+        tab.view_node_drop_requested.connect(self._on_node_drop)
         
         return tab
 
@@ -889,6 +907,9 @@ class MainWindow(QMainWindow):
         self._pipeline_tabs.append(tab)
         
         index = self._insert_tab_before_data_inspector(tab, name)
+        
+        # Activate the tab now since we're switching to it
+        tab.activate(self.data_inspector)
         self.tab_widget.setCurrentIndex(index)
         
         # Update close buttons (may need to show if now >1 pipeline)
@@ -901,8 +922,14 @@ class MainWindow(QMainWindow):
         from .dl_pipeline_tab import DLPipelineTab
 
         tab = DLPipelineTab(self.dataset_manager, self.data_inspector, parent=self)
-        tab.node_view.right_clicked.connect(self._show_popup_palette)
-        tab.node_view.node_drop_requested.connect(self._on_node_drop)
+        # Use proxy signals for view-dependent connections
+        if hasattr(tab, 'view_right_clicked'):
+            tab.view_right_clicked.connect(self._show_popup_palette)
+            tab.view_node_drop_requested.connect(self._on_node_drop)
+        else:
+            # Fallback for DLPipelineTab until it gets proxy signals
+            tab.node_view.right_clicked.connect(self._show_popup_palette)
+            tab.node_view.node_drop_requested.connect(self._on_node_drop)
         tab.status_message.connect(self._update_training_status)
         tab.training_started.connect(self._on_training_started_for_gpu_status)
         tab.training_finished.connect(self._on_training_finished_for_gpu_status)
@@ -940,7 +967,7 @@ class MainWindow(QMainWindow):
 
     def _app_push_tab_added(self, tab: QWidget, name: str, is_dl: bool) -> None:
         """Record 'tab added' for app-level undo. Undo = remove tab; Redo = recreate."""
-        graph_dict = tab.node_scene.graph_model.to_dict()
+        graph_dict = tab.get_graph_dict() if hasattr(tab, 'get_graph_dict') else tab.node_scene.graph_model.to_dict()
 
         def undo() -> None:
             idx = self.tab_widget.indexOf(tab)
@@ -1644,8 +1671,7 @@ class MainWindow(QMainWindow):
         
         # Check if it's a visualization node
         viz_node_types = [
-            "scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot",
-            "feature_distribution", "correlation_heatmap", "loss_curve"
+            "histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot"
         ]
         if node.definition.type_name not in viz_node_types:
             QMessageBox.warning(self, "Error", "This node does not generate graphs")
@@ -1768,9 +1794,13 @@ class MainWindow(QMainWindow):
                             dl_tab = DLPipelineTab(self.dataset_manager, self.data_inspector, self)
                             self._dl_tabs.append(dl_tab)
                             
-                            # Connect signals
-                            dl_tab.node_view.right_clicked.connect(self._show_popup_palette)
-                            dl_tab.node_view.node_drop_requested.connect(self._on_node_drop)
+                            # Connect signals via proxy if available
+                            if hasattr(dl_tab, 'view_right_clicked'):
+                                dl_tab.view_right_clicked.connect(self._show_popup_palette)
+                                dl_tab.view_node_drop_requested.connect(self._on_node_drop)
+                            else:
+                                dl_tab.node_view.right_clicked.connect(self._show_popup_palette)
+                                dl_tab.node_view.node_drop_requested.connect(self._on_node_drop)
                             dl_tab.status_message.connect(self._update_training_status)
                             dl_tab.training_started.connect(self._on_training_started_for_gpu_status)
                             dl_tab.training_finished.connect(self._on_training_finished_for_gpu_status)
@@ -1827,12 +1857,14 @@ class MainWindow(QMainWindow):
                 # Clear undo history and save initial state for all loaded ML tabs
                 for tab in self._pipeline_tabs:
                     tab.undo_manager.clear()
-                    tab.undo_manager.save_initial_state(tab.node_scene.graph_model, tab.registry)
+                    gm = tab.get_graph_model() if hasattr(tab, 'get_graph_model') else tab.node_scene.graph_model
+                    tab.undo_manager.save_initial_state(gm, tab.registry)
                 
                 # Clear undo history and save initial state for all loaded DL tabs
                 for tab in self._dl_tabs:
                     tab.undo_manager.clear()
-                    tab.undo_manager.save_initial_state(tab.node_scene.graph_model, tab.registry)
+                    gm = tab.get_graph_model() if hasattr(tab, 'get_graph_model') else tab.node_scene.graph_model
+                    tab.undo_manager.save_initial_state(gm, tab.registry)
                 
                 self._update_undo_redo_actions()
                 
@@ -1864,28 +1896,37 @@ class MainWindow(QMainWindow):
         try:
             pipeline_file = self._current_project_path / "pipeline.json"
             
-            # Serialize all ML pipelines
+            # Serialize all ML pipelines (use graph_model so dormant tabs are supported)
             pipelines_data = []
             for tab in self._pipeline_tabs:
                 idx = self.tab_widget.indexOf(tab)
                 name = self.tab_widget.tabText(idx) if idx >= 0 else "Pipeline"
-                graph_dict = tab.node_scene.graph_model.to_dict()
-                pipelines_data.append({
-                    "name": name,
-                    "type": "ml",
-                    "graph": graph_dict
-                })
+                gm = getattr(tab, "graph_model", None) or getattr(getattr(tab, "node_scene", None), "graph_model", None)
+                if not gm:
+                    continue
+                graph_dict = gm.to_dict()
+                pipelines_data.append(
+                    {
+                        "name": name,
+                        "type": "ml",
+                        "graph": graph_dict,
+                    }
+                )
             
             # Serialize all DL pipelines
             for tab in self._dl_tabs:
                 idx = self.tab_widget.indexOf(tab)
                 name = self.tab_widget.tabText(idx) if idx >= 0 else "DL Pipeline"
+                if not getattr(tab, "node_scene", None):
+                    continue
                 graph_dict = tab.node_scene.graph_model.to_dict()
-                pipelines_data.append({
-                    "name": name,
-                    "type": "dl",
-                    "graph": graph_dict
-                })
+                pipelines_data.append(
+                    {
+                        "name": name,
+                        "type": "dl",
+                        "graph": graph_dict,
+                    }
+                )
             
             data = {"pipelines": pipelines_data}
             
@@ -2432,12 +2473,21 @@ class MainWindow(QMainWindow):
             elif widget == self.archives_panel:
                 should_show = True
 
+            # Chart Renderer tab - closable (recreated when Renderer Node is used again)
+            elif widget == self._chart_renderer_tab:
+                should_show = True
+
             # Use our custom method to set closable state
             self.tab_widget.set_tab_closable(i, should_show)
     
     def _on_tab_changed(self, index: int) -> None:
-        """Handle tab change - hide Datasets and Saved Models panels when Data Inspector is active."""
+        """Handle tab change — manages lifecycle (activate/deactivate) for pipeline tabs."""
         current_widget = self.tab_widget.widget(index)
+        
+        # --- Deactivate all other editor tabs ---
+        for tab in self._pipeline_tabs + self._dl_tabs:
+            if tab != current_widget and hasattr(tab, 'is_active') and tab.is_active():
+                tab.deactivate()
         
         if current_widget == self.data_inspector:
             # Hide the dock widgets
@@ -2452,21 +2502,101 @@ class MainWindow(QMainWindow):
             if hasattr(self, 'models_dock'):
                 self.models_dock.show()
         
+        # --- Activate current editor tab ---
+        if current_widget in self._pipeline_tabs or current_widget in self._dl_tabs:
+            if hasattr(current_widget, 'activate'):
+                current_widget.activate(self.data_inspector)
+            
+            # Ensure the view receives focus (after activation finishes)
+            QTimer.singleShot(50, lambda: (
+                current_widget.node_view.setFocus()
+                if hasattr(current_widget, 'node_view') and current_widget.node_view
+                else None
+            ))
+        
         # Update actions if pipeline tab changed
         if current_widget in self._pipeline_tabs:
             self._update_undo_redo_actions()
             self._update_save_model_action()
-
-        if current_widget in self._pipeline_tabs or current_widget in self._dl_tabs:
-            # Ensure the view in the new tab receives focus and can handle mouse events
-            QTimer.singleShot(50, lambda: current_widget.node_view.setFocus() if hasattr(current_widget, 'node_view') else None)
+        
+        # Ensure Chart Renderer tab exists when any graph contains a Renderer Node
+        self._ensure_chart_renderer_tab_if_needed()
     
+    def _graph_has_render_plot(self, tab: QWidget) -> bool:
+        """Return True if the given editor tab's graph contains a node with type_name 'render_plot'."""
+        gm = None
+        if hasattr(tab, "get_graph_model"):
+            gm = tab.get_graph_model()
+        elif hasattr(tab, "node_scene") and getattr(tab.node_scene, "graph_model", None):
+            gm = tab.node_scene.graph_model
+        if not gm or not getattr(gm, "nodes", None):
+            return False
+        for node in gm.nodes.values():
+            if getattr(node, "definition", None) and getattr(node.definition, "type_name", None) == "render_plot":
+                return True
+        return False
+    
+    def _ensure_chart_renderer_tab_if_needed(self) -> None:
+        """Create and add the Chart Renderer tab if any editor tab's graph contains a Renderer Node."""
+        if self._chart_renderer_tab is not None:
+            return
+        for tab in self._pipeline_tabs + self._dl_tabs:
+            if self._graph_has_render_plot(tab):
+                from .chart_renderer_tab import ChartRendererTab
+                self._chart_renderer_tab = ChartRendererTab()
+                self._chart_renderer_tab.set_charts([])
+                editor = self.current_editor_tab()
+                if editor and getattr(editor, "graph_manager", None):
+                    self._chart_renderer_tab.set_graph_manager(editor.graph_manager)
+                self._chart_renderer_tab_index = self._insert_tab_before_data_inspector(
+                    self._chart_renderer_tab, "Chart Renderer"
+                )
+                QTimer.singleShot(0, self._update_tab_close_buttons)
+                break
+    
+    def focus_chart_renderer_tab(self) -> None:
+        """Switch to the Chart Renderer tab and give it focus (call after Render Node finishes in Phase 2)."""
+        if self._chart_renderer_tab is None:
+            return
+        idx = self.tab_widget.indexOf(self._chart_renderer_tab)
+        if idx >= 0:
+            self._chart_renderer_tab_index = idx
+            self.tab_widget.setCurrentIndex(idx)
+            self._chart_renderer_tab.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_charts_ready(self, graph_ids: list) -> None:
+        """Update Chart Renderer tab with new chart IDs and focus it (called when Render Node finishes)."""
+        if not graph_ids:
+            return
+        self._ensure_chart_renderer_tab_if_needed()
+        if self._chart_renderer_tab is None:
+            return
+        # Use sender() to get the pipeline tab that emitted (same tab that ran and has the graph_manager)
+        tab = self.sender()
+        if tab is not None and hasattr(tab, "graph_manager") and getattr(tab, "graph_manager", None) is not None:
+            self._chart_renderer_tab.set_graph_manager(tab.graph_manager)
+        else:
+            # Fallback: use current editor tab's graph_manager (e.g. if signal was queued and sender is unclear)
+            editor = self.current_editor_tab()
+            if editor is not None and getattr(editor, "graph_manager", None) is not None:
+                self._chart_renderer_tab.set_graph_manager(editor.graph_manager)
+        self._chart_renderer_tab.set_charts(list(graph_ids))
+        self.focus_chart_renderer_tab()
+
     def _on_tab_close_requested(self, index: int) -> None:
         """Handle tab close request - allow closing pipeline tabs (if more than one) and Settings/Archives tabs."""
         widget = self.tab_widget.widget(index)
         
         # Don't close the Data Inspector
         if widget == self.data_inspector:
+            return
+        
+        # Chart Renderer tab - allow closing; clear refs so it can be recreated when needed
+        if widget == self._chart_renderer_tab:
+            self.tab_widget.removeTab(index)
+            self._chart_renderer_tab = None
+            self._chart_renderer_tab_index = -1
+            QTimer.singleShot(0, self._update_tab_close_buttons)
             return
         
         # Pipeline/DL tabs - allow closing if more than one editor tab exists
@@ -2477,7 +2607,7 @@ class MainWindow(QMainWindow):
 
             name = self.tab_widget.tabText(index)
             is_dl = widget in self._dl_tabs
-            graph_dict = widget.node_scene.graph_model.to_dict()
+            graph_dict = widget.get_graph_dict() if hasattr(widget, 'get_graph_dict') else widget.node_scene.graph_model.to_dict()
             self._app_push_tab_removed(name, is_dl, graph_dict)
             
             if widget in self._pipeline_tabs:
@@ -2551,18 +2681,13 @@ class MainWindow(QMainWindow):
         widget = self.tab_widget.widget(index)
         if widget is None or (widget not in self._pipeline_tabs and widget not in self._dl_tabs):
             return
-        graph_dict = widget.node_scene.graph_model.to_dict()
+        graph_dict = widget.get_graph_dict() if hasattr(widget, 'get_graph_dict') else widget.node_scene.graph_model.to_dict()
         name = self._next_unique_tab_name("Pipeline")
 
         if is_dl:
             tab = self._build_dl_tab()
             self._dl_tabs.append(tab)
-            tab.node_view.right_clicked.connect(self._show_popup_palette)
-            tab.node_view.node_drop_requested.connect(self._on_node_drop)
-            tab.status_message.connect(self._update_training_status)
-            tab.training_started.connect(self._on_training_started_for_gpu_status)
-            tab.training_finished.connect(self._on_training_finished_for_gpu_status)
-            tab.training_finished.connect(self._refresh_dataset_views)
+            # Signals already connected by _build_dl_tab
             self._insert_tab_before_data_inspector(tab, name)
             from ..core.pipeline import GraphModel
             from ..core.dl_registry import build_dl_registry

@@ -35,6 +35,7 @@ class GraphManager:
         self._metadata: Dict[str, GraphMetadata] = {}
         self._is_widget: Dict[str, bool] = {}  # Track if stored item is widget or JSON
         self._widget_data: Dict[str, Dict[str, Any]] = {}  # Store data for lazy widget creation
+        self._last_render_graph_ids: List[str] = []  # Graph IDs from last Render Node run (for Chart Renderer tab)
 
     def add_graph(
         self,
@@ -155,21 +156,20 @@ class GraphManager:
         Args:
             auto_open: If True, automatically open the visualization window (default: True)
         
-        Note: If a graph already exists for this node_id, the old one will be removed
-        to prevent duplicates (only the latest graph per node is kept).
+        Note: If a graph already exists for this node_id and plot_type, the old one is removed
+        (only for non-plot_spec payloads). For plot_spec payloads from the Render Node we add
+        multiple charts per run and do not remove by node_id+plot_type.
         """
-        # Check for existing graph from the same node with same plot type and remove it to prevent duplicates
-        # This ensures each node only has one graph of each type (latest wins)
-        existing_graph_id = None
-        for gid, meta in self._metadata.items():
-            if meta.node_id == node_id and meta.plot_type == plot_type:
-                existing_graph_id = gid
-                break
-        
-        # Remove old graph if found (prevents duplicate graphs from same node)
-        if existing_graph_id:
-            print(f"Removing duplicate graph {existing_graph_id[:8]}... (node: {node_id[:8]}, type: {plot_type})")
-            self.remove_graph(existing_graph_id)
+        # Only remove duplicate (same node_id + plot_type) when not adding a plot_spec from Render Node
+        is_plot_spec = isinstance(widget_data, dict) and "plot_type" in widget_data
+        if not is_plot_spec:
+            existing_graph_id = None
+            for gid, meta in self._metadata.items():
+                if meta.node_id == node_id and meta.plot_type == plot_type:
+                    existing_graph_id = gid
+                    break
+            if existing_graph_id:
+                self.remove_graph(existing_graph_id)
         
         if graph_id is None:
             graph_id = uuid.uuid4().hex
@@ -277,11 +277,24 @@ class GraphManager:
     def _create_widget_from_data(self, graph_id: str, parent: Optional[Any] = None) -> Optional[Any]:
         """Create widget from stored data (must be called in main thread).
         
-        Charts are not implemented in this build; will be reimplemented in Python later.
+        If widget_data has 'plot_type', it is a plot_spec and we build via plot_builders.
         """
         if graph_id not in self._widget_data:
             return None
-        return None
+        payload = self._widget_data[graph_id]
+        if not isinstance(payload, dict) or "plot_type" not in payload:
+            return None
+        try:
+            from ..ui.plot_builders import build_widget_from_spec
+            widget = build_widget_from_spec(payload, parent)
+            if widget is not None:
+                self._graphs[graph_id] = widget
+            return widget
+        except Exception as e:
+            import traceback
+            print(f"Warning: Failed to create widget from plot_spec: {e}")
+            traceback.print_exc()
+            return None
 
     def is_widget(self, graph_id: str) -> bool:
         """Check if a graph ID refers to a widget or JSON."""
@@ -302,6 +315,16 @@ class GraphManager:
         self._graphs.clear()
         self._metadata.clear()
         self._is_widget.clear()
+        self._widget_data.clear()
+        self._last_render_graph_ids.clear()
+
+    def set_last_render_graph_ids(self, graph_ids: List[str]) -> None:
+        """Set the list of graph IDs from the last Render Node execution (for Chart Renderer tab)."""
+        self._last_render_graph_ids = list(graph_ids) if graph_ids else []
+
+    def get_last_render_graph_ids(self) -> List[str]:
+        """Get the list of graph IDs from the last Render Node execution."""
+        return list(self._last_render_graph_ids)
 
     def remove_graph(self, graph_id: str) -> None:
         """Remove a specific graph."""

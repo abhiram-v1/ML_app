@@ -1222,7 +1222,7 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_grid_color(self) -> None:
         """Open color dialog for grid color."""
-        color = QColorDialog.getColor(QColor(self._grid_color), self, "Choose Grid Color")
+        color = QColorDialog.getColor(QColor(self._grid_color), None, "Choose Grid Color")
         if color.isValid():
             self._grid_color = color.name()
             self.grid_color_btn.setText(color.name())
@@ -1231,7 +1231,7 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_bg_color(self) -> None:
         """Open color dialog for background color."""
-        color = QColorDialog.getColor(QColor(self._bg_color), self, "Choose Background Color")
+        color = QColorDialog.getColor(QColor(self._bg_color), None, "Choose Background Color")
         if color.isValid():
             self._bg_color = color.name()
             self.bg_color_btn.setText(color.name())
@@ -1240,7 +1240,7 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_plot_color(self) -> None:
         """Open color dialog for plot color."""
-        color = QColorDialog.getColor(QColor(self._plot_color), self, "Choose Plot Color")
+        color = QColorDialog.getColor(QColor(self._plot_color), None, "Choose Plot Color")
         if color.isValid():
             self._plot_color = color.name()
             self.plot_color_btn.setText(color.name())

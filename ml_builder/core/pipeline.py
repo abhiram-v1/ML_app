@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import re
 import numpy as np
 import pandas as pd
-from imblearn.over_sampling import SMOTE, RandomOverSampler, ADASYN, BorderlineSMOTE
-from imblearn.under_sampling import RandomUnderSampler, EditedNearestNeighbours, TomekLinks
-from imblearn.combine import SMOTETomek, SMOTEENN
 from sklearn.cluster import KMeans
 from sklearn.ensemble import AdaBoostClassifier, GradientBoostingClassifier, GradientBoostingRegressor, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression, LinearRegression, SGDRegressor, Ridge, Lasso, ElasticNet
@@ -38,7 +37,6 @@ from sklearn.model_selection import (
     cross_val_score,
 )
 from sklearn.preprocessing import PolynomialFeatures, StandardScaler
-from sklearn.svm import SVC, SVR
 from sklearn.feature_selection import (
     SelectKBest,
     f_classif,
@@ -251,6 +249,161 @@ class PipelineExecutor:
         self._resume_requested = False
         # Cancellation state (used for long-running training loops)
         self._cancel_requested = False
+        # Executor dispatch map: type_name -> callable(instance, inputs, graph)
+        # This replaces the large if-chain in _execute_node with an O(1) lookup
+        # while preserving existing behavior via small wrapper lambdas.
+        self._executors: Dict[
+            str,
+            Callable[[NodeInstance, Dict[str, Any], GraphModel], NodeExecutionResult | None],
+        ] = {}
+        self._register_builtin_executors()
+
+    def _register_builtin_executors(self) -> None:
+        """Initialize executor dispatch table for built-in node types.
+
+        Each entry maps definition.type_name to a callable with signature
+        (instance, inputs, graph) -> NodeExecutionResult | None.
+        """
+        execs: Dict[
+            str,
+            Callable[[NodeInstance, Dict[str, Any], GraphModel], NodeExecutionResult | None],
+        ] = {}
+
+        # Data & preprocessing nodes
+        execs["dataset"] = lambda inst, inputs, graph: self._exec_dataset(inst)
+        execs["builtin_dataset"] = lambda inst, inputs, graph: self._exec_builtin_dataset(inst)
+        execs["builtin_dataset_dl"] = lambda inst, inputs, graph: self._exec_builtin_dataset(inst)
+        execs["test_dataset"] = lambda inst, inputs, graph: self._exec_test_dataset(inst)
+        execs["saved_model_ref"] = lambda inst, inputs, graph: self._exec_saved_model_ref(inst, inputs)
+        execs["predict"] = lambda inst, inputs, graph: self._exec_predict(inputs, inst)
+        execs["prediction_results"] = lambda inst, inputs, graph: self._exec_prediction_results(inputs, inst, graph)
+        execs["save_dataset"] = lambda inst, inputs, graph: self._exec_save_dataset(inputs, inst)
+        execs["data_cleaner"] = lambda inst, inputs, graph: self._exec_cleaner(inputs, inst)
+        execs["outlier_treatment"] = lambda inst, inputs, graph: self._exec_outlier_treatment(inputs, inst)
+        execs["distribution_transform"] = lambda inst, inputs, graph: self._exec_distribution_transform(inputs, inst)
+        execs["categorical_normalize"] = lambda inst, inputs, graph: self._exec_categorical_normalize(inputs, inst)
+        execs["rare_category_consolidation"] = lambda inst, inputs, graph: self._exec_rare_category_consolidation(inputs, inst)
+        execs["categorical_encoding"] = lambda inst, inputs, graph: self._exec_categorical_encoding(inputs, inst)
+        execs["feature_scaling"] = lambda inst, inputs, graph: self._exec_feature_scaling(inputs, inst)
+        execs["drop_columns"] = lambda inst, inputs, graph: self._exec_drop_columns(inst, inputs)
+        execs["select_columns"] = lambda inst, inputs, graph: self._exec_select_columns(inst, inputs)
+        execs["train_test_split"] = lambda inst, inputs, graph: self._exec_split(inst, inputs)
+        execs["data_split"] = lambda inst, inputs, graph: self._exec_data_split(inst, inputs)
+        execs["combine_models"] = lambda inst, inputs, graph: self._exec_combine_models(inst, inputs)
+        execs["combine_datasets"] = lambda inst, inputs, graph: self._exec_combine_datasets(inst, inputs)
+        execs["standard_scaler"] = lambda inst, inputs, graph: self._exec_scaler(inputs)
+        execs["data_balancer"] = lambda inst, inputs, graph: self._exec_balancer(inst, inputs)
+        execs["data_profiler"] = lambda inst, inputs, graph: self._exec_data_profiler(inst, inputs)
+        execs["feature_router"] = lambda inst, inputs, graph: self._exec_feature_router(inst, inputs)
+        execs["console"] = lambda inst, inputs, graph: self._exec_console(inst, inputs)
+
+        # Deep learning config nodes
+        execs["dl_architecture"] = lambda inst, inputs, graph: self._exec_dl_architecture(inst)
+        execs["dl_cnn_architecture"] = lambda inst, inputs, graph: self._exec_dl_cnn_architecture(inst)
+        execs["image_dataset"] = lambda inst, inputs, graph: self._exec_image_dataset(inst)
+        execs["dl_activation_config"] = lambda inst, inputs, graph: self._exec_dl_activation_config(inst, inputs)
+        execs["dl_init_regularization"] = lambda inst, inputs, graph: self._exec_dl_init_regularization(inst, inputs)
+        execs["dl_training_strategy"] = lambda inst, inputs, graph: self._exec_dl_training_strategy(inst, inputs)
+        execs["dl_evaluation_inference"] = lambda inst, inputs, graph: self._exec_dl_evaluation_inference(inst, inputs)
+
+        # Deep learning visualization nodes (no-op executors - they enable metric emission, no data processing)
+        execs["dl_training_loss_graph"] = lambda inst, inputs, graph: NodeExecutionResult(outputs={})
+        execs["dl_validation_loss_graph"] = lambda inst, inputs, graph: NodeExecutionResult(outputs={})
+        execs["dl_gradient_norm_graph"] = lambda inst, inputs, graph: NodeExecutionResult(outputs={})
+
+        # Classic ML models
+        execs["random_forest"] = lambda inst, inputs, graph: self._exec_random_forest(inst, inputs)
+        execs["polynomial_regression"] = lambda inst, inputs, graph: self._exec_polynomial_regression_compat(inst, inputs)
+        execs["svm"] = lambda inst, inputs, graph: self._exec_svm(inst, inputs)
+        execs["logistic_regression"] = lambda inst, inputs, graph: self._exec_logistic_regression(inst, inputs)
+        execs["linear_regression"] = lambda inst, inputs, graph: self._exec_linear_regression(inst, inputs)
+        execs["gradient_boosting"] = lambda inst, inputs, graph: self._exec_gradient_boosting(inst, inputs)
+        execs["adaboost"] = lambda inst, inputs, graph: self._exec_adaboost(inst, inputs)
+        execs["knn"] = lambda inst, inputs, graph: self._exec_knn(inst, inputs)
+        execs["naive_bayes"] = lambda inst, inputs, graph: self._exec_naive_bayes(inst, inputs)
+        execs["neural_network"] = lambda inst, inputs, graph: self._exec_neural_network(inst, inputs)
+        execs["kmeans"] = lambda inst, inputs, graph: self._exec_kmeans(inst, inputs)
+
+        # Metrics / comparison
+        execs["metrics"] = lambda inst, inputs, graph: self._exec_metrics(inputs, inst, graph)
+        execs["model_comparison"] = lambda inst, inputs, graph: self._exec_model_comparison(inst, inputs, graph)
+
+        # Chart Renderer: collects plot_specs and registers with GraphManager
+        execs["render_plot"] = lambda inst, inputs, graph: self._exec_render_plot(inst, inputs)
+        # Histogram: outputs plot_spec
+        execs["histogram"] = lambda inst, inputs, graph: self._exec_histogram(inst, inputs)
+        # Visualization nodes (currently no-op)
+        execs["scatter_plot"] = lambda inst, inputs, graph: self._exec_scatter_plot(inst, inputs)
+        execs["feature_distribution"] = lambda inst, inputs, graph: self._exec_feature_distribution(inst, inputs)
+        execs["correlation_heatmap"] = lambda inst, inputs, graph: self._exec_correlation_heatmap(inst, inputs)
+        execs["box_plot"] = lambda inst, inputs, graph: self._exec_box_plot(inst, inputs)
+        execs["line_plot"] = lambda inst, inputs, graph: self._exec_line_plot(inst, inputs)
+
+        # Variables / logic
+        execs["get_variable"] = lambda inst, inputs, graph: self._exec_get_variable(inst, inputs)
+        execs["set_variable"] = lambda inst, inputs, graph: self._exec_set_variable(inst, inputs)
+        execs["increment_variable"] = lambda inst, inputs, graph: self._exec_increment_variable(inst, inputs)
+        execs["expression"] = lambda inst, inputs, graph: self._exec_expression(inst, inputs)
+        execs["python_code"] = lambda inst, inputs, graph: self._exec_python_code(inst, inputs)
+        execs["filter_rows"] = lambda inst, inputs, graph: self._exec_filter_rows(inst, inputs)
+        execs["branch"] = lambda inst, inputs, graph: self._exec_branch(inst, inputs)
+        execs["for_loop"] = lambda inst, inputs, graph: self._exec_for_loop(inst, inputs)
+
+        # Data transformation / table ops
+        execs["group_by"] = lambda inst, inputs, graph: self._exec_group_by(inst, inputs)
+        execs["aggregate"] = lambda inst, inputs, graph: self._exec_aggregate(inst, inputs)
+        execs["create_column"] = lambda inst, inputs, graph: self._exec_create_column(inst, inputs)
+        execs["derived_expression"] = lambda inst, inputs, graph: self._exec_derived_expression(inst, inputs)
+        execs["rename_columns"] = lambda inst, inputs, graph: self._exec_rename_columns(inst, inputs)
+        execs["sort"] = lambda inst, inputs, graph: self._exec_sort(inst, inputs)
+        execs["join_merge"] = lambda inst, inputs, graph: self._exec_join_merge(inst, inputs)
+        execs["pivot"] = lambda inst, inputs, graph: self._exec_pivot(inst, inputs)
+
+        # Hyperparameter search / CV
+        execs["grid_search"] = lambda inst, inputs, graph: self._exec_grid_search(inst, inputs)
+        execs["random_search"] = lambda inst, inputs, graph: self._exec_random_search(inst, inputs)
+        execs["cross_validation"] = lambda inst, inputs, graph: self._exec_cross_validation(inst, inputs)
+        execs["stratified_cv"] = lambda inst, inputs, graph: self._exec_stratified_cv(inst, inputs)
+        execs["ensemble"] = lambda inst, inputs, graph: self._exec_ensemble(inst, inputs)
+
+        # Advanced / proposed nodes
+        execs["feature_encoder"] = lambda inst, inputs, graph: self._exec_feature_encoder(inst, inputs)
+        execs["feature_selector"] = lambda inst, inputs, graph: self._exec_feature_selector(inst, inputs)
+        execs["base_model_selector"] = lambda inst, inputs, graph: self._exec_base_model_selector(inst, inputs)
+        execs["hyperparameter_tuner"] = lambda inst, inputs, graph: self._exec_hyperparameter_tuner(inst, inputs)
+        execs["cross_validator"] = lambda inst, inputs, graph: self._exec_cross_validator(inst, inputs)
+        execs["xgboost"] = lambda inst, inputs, graph: self._exec_xgboost(inst, inputs)
+        execs["lightgbm"] = lambda inst, inputs, graph: self._exec_lightgbm(inst, inputs)
+        execs["catboost"] = lambda inst, inputs, graph: self._exec_catboost(inst, inputs)
+        execs["shap_explainer"] = lambda inst, inputs, graph: self._exec_shap_explainer(inst, inputs)
+        execs["data_validator"] = lambda inst, inputs, graph: self._exec_data_validator(inst, inputs)
+        execs["feature_selection"] = lambda inst, inputs, graph: self._exec_feature_selection(inst, inputs)
+
+        # Production / control-flow nodes
+        execs["try_catch"] = lambda inst, inputs, graph: self._exec_try_catch(inst, inputs)
+        execs["retry"] = lambda inst, inputs, graph: self._exec_retry(inst, inputs)
+        execs["validate"] = lambda inst, inputs, graph: self._exec_validate(inst, inputs)
+        execs["log"] = lambda inst, inputs, graph: self._exec_log(inst, inputs)
+        execs["inspect"] = lambda inst, inputs, graph: self._exec_inspect(inst, inputs)
+        execs["statistics"] = lambda inst, inputs, graph: self._exec_statistics(inst, inputs)
+        execs["breakpoint"] = lambda inst, inputs, graph: self._exec_breakpoint(inst, inputs)
+        execs["extract"] = lambda inst, inputs, graph: self._exec_extract(inst, inputs)
+        execs["file_io"] = lambda inst, inputs, graph: self._exec_file_io(inst, inputs)
+        execs["database"] = lambda inst, inputs, graph: self._exec_database(inst, inputs)
+        execs["api_call"] = lambda inst, inputs, graph: self._exec_api_call(inst, inputs)
+
+        self._executors = execs
+
+    def _exec_polynomial_regression_compat(
+        self, instance: NodeInstance, inputs: Dict[str, Any]
+    ) -> NodeExecutionResult:
+        """Backward-compatibility wrapper for 'polynomial_regression' nodes.
+
+        Historically these map to linear_regression with default degree 2.
+        """
+        if "degree" not in instance.properties:
+            instance.properties["degree"] = "2"
+        return self._exec_linear_regression(instance, inputs)
 
     def request_cancel(self) -> None:
         """Request cancellation of any currently running long operation (best-effort)."""
@@ -440,7 +593,10 @@ class PipelineExecutor:
             except Exception as exc:
                 if node_finish_callback:
                     node_finish_callback(node_id, False)
-                return ExecutionOutcome(False, f"Error in node '{instance.definition.display_name}': {str(exc)}")
+                exc_type = type(exc).__name__
+                exc_msg = str(exc)
+                detail = f"{exc_type}: {exc_msg}" if exc_msg else exc_type
+                return ExecutionOutcome(False, f"Error in node '{instance.definition.display_name}': {detail}")
 
             model_types = {
                 "random_forest", "linear_regression", "svm", "logistic_regression",
@@ -546,8 +702,7 @@ class PipelineExecutor:
         
         # Auto-generate graphs for graph nodes connected to models
         graph_node_types = {
-            "scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot",
-            "feature_distribution", "correlation_heatmap", "model_comparison", "loss_curve"
+            "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot"
         }
         for node_id in ordered_nodes:
             instance = graph.nodes[node_id]
@@ -720,6 +875,19 @@ class PipelineExecutor:
                 inputs["models"] = model_inputs
             if test_data:
                 inputs["test_data"] = test_data
+        elif instance and instance.definition.type_name == "render_plot":
+            # Collect all plot_spec inputs into a list (multiple viz nodes can connect)
+            plot_specs = []
+            for connection in graph.connections:
+                if connection.target_node != node_id or connection.target_port != "plot_spec":
+                    continue
+                key = (connection.source_node, connection.source_port)
+                if key in port_values:
+                    value = port_values[key]
+                    if value is not None and isinstance(value, dict) and value.get("plot_type"):
+                        plot_specs.append(value)
+            if plot_specs:
+                inputs["plot_spec"] = plot_specs
         else:
             # Standard input collection - support multiple connections to same port (Blender-style)
             # First pass: collect all values for each port
@@ -740,8 +908,14 @@ class PipelineExecutor:
                     # Single connection - use value directly
                     inputs[port_name] = values[0]
                 else:
-                    # Multiple connections - merge/combine values
-                    inputs[port_name] = self._merge_multi_inputs(values, port_name)
+                    # For specific nodes, keep raw list (custom merge logic)
+                    if instance and instance.definition.type_name == "data_split" and instance.properties.get("merge_mode", "false") == "true":
+                        inputs[port_name] = values
+                    elif instance and instance.definition.type_name == "combine_datasets":
+                        inputs[port_name] = values
+                    else:
+                        # Multiple connections - merge/combine values
+                        inputs[port_name] = self._merge_multi_inputs(values, port_name)
         return inputs
     
     def _merge_multi_inputs(self, values: list, port_name: str) -> Any:
@@ -803,205 +977,17 @@ class PipelineExecutor:
         return ordered
 
     def _execute_node(self, instance: NodeInstance, inputs: Dict[str, Any], graph: GraphModel) -> NodeExecutionResult | None:
-        # First check if it's an SDK node
-        if is_sdk_node(instance.definition):
-            return self._exec_sdk_node(instance, inputs)
-            
+        # First check if it's an SDK node (Node SDK) or sdk_* type
         type_name = instance.definition.type_name
-        if type_name == "dataset":
-            return self._exec_dataset(instance)
-        if type_name == "test_dataset":
-            return self._exec_test_dataset(instance)
-        if type_name == "saved_model_ref":
-            return self._exec_saved_model_ref(instance, inputs)
-        if type_name == "predict":
-            return self._exec_predict(inputs, instance)
-        if type_name == "prediction_results":
-            return self._exec_prediction_results(inputs, instance, graph)
-        if type_name == "save_dataset":
-            return self._exec_save_dataset(inputs, instance)
-        if type_name == "data_cleaner":
-            return self._exec_cleaner(inputs, instance)
-        if type_name == "outlier_treatment":
-            return self._exec_outlier_treatment(inputs, instance)
-        if type_name == "distribution_transform":
-            return self._exec_distribution_transform(inputs, instance)
-        if type_name == "categorical_normalize":
-            return self._exec_categorical_normalize(inputs, instance)
-        if type_name == "rare_category_consolidation":
-            return self._exec_rare_category_consolidation(inputs, instance)
-        if type_name == "categorical_encoding":
-            return self._exec_categorical_encoding(inputs, instance)
-        if type_name == "feature_scaling":
-            return self._exec_feature_scaling(inputs, instance)
-        if type_name == "drop_columns":
-            return self._exec_drop_columns(instance, inputs)
-        if type_name == "select_columns":
-            return self._exec_select_columns(instance, inputs)
-        if type_name == "train_test_split":
-            return self._exec_split(instance, inputs)
-        if type_name == "data_split":
-            return self._exec_data_split(instance, inputs)
-        if type_name == "combine_models":
-            return self._exec_combine_models(instance, inputs)
-        if type_name == "standard_scaler":
-            return self._exec_scaler(inputs)
-        if type_name == "data_balancer":
-            return self._exec_balancer(instance, inputs)
-        if type_name == "data_profiler":
-            return self._exec_data_profiler(instance, inputs)
-        if type_name == "console":
-            return self._exec_console(instance, inputs)
-        if type_name == "dl_architecture":
-            return self._exec_dl_architecture(instance)
-        if type_name == "dl_activation_config":
-            return self._exec_dl_activation_config(instance, inputs)
-        if type_name == "dl_init_regularization":
-            return self._exec_dl_init_regularization(instance, inputs)
-        if type_name == "dl_training_strategy":
-            return self._exec_dl_training_strategy(instance, inputs)
-        if type_name == "dl_evaluation_inference":
-            return self._exec_dl_evaluation_inference(instance, inputs)
-        if type_name == "random_forest":
-            return self._exec_random_forest(instance, inputs)
-        # Backward compatibility: redirect polynomial_regression to linear_regression
-        if type_name == "polynomial_regression":
-            # Set default degree to 2 if not set
-            if "degree" not in instance.properties:
-                instance.properties["degree"] = "2"
-            return self._exec_linear_regression(instance, inputs)
-        if type_name == "svm":
-            return self._exec_svm(instance, inputs)
-        if type_name == "logistic_regression":
-            return self._exec_logistic_regression(instance, inputs)
-        if type_name == "linear_regression":
-            return self._exec_linear_regression(instance, inputs)
-        if type_name == "gradient_boosting":
-            return self._exec_gradient_boosting(instance, inputs)
-        if type_name == "adaboost":
-            return self._exec_adaboost(instance, inputs)
-        if type_name == "knn":
-            return self._exec_knn(instance, inputs)
-        if type_name == "naive_bayes":
-            return self._exec_naive_bayes(instance, inputs)
-        if type_name == "neural_network":
-            return self._exec_neural_network(instance, inputs)
-        if type_name == "kmeans":
-            return self._exec_kmeans(instance, inputs)
-        if type_name == "metrics":
-            return self._exec_metrics(inputs, instance, graph)
-        if type_name == "model_comparison":
-            return self._exec_model_comparison(instance, inputs, graph)
-        if type_name == "scatter_plot":
-            return self._exec_scatter_plot(instance, inputs)
-        if type_name == "roc_curve":
-            return self._exec_roc_curve(instance, inputs)
-        if type_name == "pr_curve":
-            return self._exec_pr_curve(instance, inputs)
-        if type_name == "confusion_matrix_plot":
-            return self._exec_confusion_matrix_plot(instance, inputs)
-        if type_name == "feature_distribution":
-            return self._exec_feature_distribution(instance, inputs)
-        if type_name == "correlation_heatmap":
-            return self._exec_correlation_heatmap(instance, inputs)
-        if type_name == "loss_curve":
-            return self._exec_loss_curve(instance, inputs)
-        if type_name == "get_variable":
-            return self._exec_get_variable(instance, inputs)
-        if type_name == "set_variable":
-            return self._exec_set_variable(instance, inputs)
-        if type_name == "increment_variable":
-            return self._exec_increment_variable(instance, inputs)
-        if type_name == "expression":
-            return self._exec_expression(instance, inputs)
-        if type_name == "python_code":
-            return self._exec_python_code(instance, inputs)
-        if type_name == "filter_rows":
-            return self._exec_filter_rows(instance, inputs)
-        if type_name == "branch":
-            return self._exec_branch(instance, inputs)
-        if type_name == "for_loop":
-            return self._exec_for_loop(instance, inputs)
-        if type_name == "select_columns":
-            return self._exec_select_columns(instance, inputs)
-        if type_name == "drop_columns":
-            return self._exec_drop_columns(instance, inputs)
-        if type_name == "group_by":
-            return self._exec_group_by(instance, inputs)
-        if type_name == "aggregate":
-            return self._exec_aggregate(instance, inputs)
-        if type_name == "create_column":
-            return self._exec_create_column(instance, inputs)
-        if type_name == "rename_columns":
-            return self._exec_rename_columns(instance, inputs)
-        if type_name == "sort":
-            return self._exec_sort(instance, inputs)
-        if type_name == "join_merge":
-            return self._exec_join_merge(instance, inputs)
-        if type_name == "pivot":
-            return self._exec_pivot(instance, inputs)
-        if type_name == "grid_search":
-            return self._exec_grid_search(instance, inputs)
-        if type_name == "random_search":
-            return self._exec_random_search(instance, inputs)
-        if type_name == "cross_validation":
-            return self._exec_cross_validation(instance, inputs)
-        if type_name == "stratified_cv":
-            return self._exec_stratified_cv(instance, inputs)
-        if type_name == "ensemble":
-            return self._exec_ensemble(instance, inputs)
-            
-
-        if type_name == "feature_encoder":
-            return self._exec_feature_encoder(instance, inputs)
-        if type_name == "feature_selector":
-            return self._exec_feature_selector(instance, inputs)
-        if type_name == "base_model_selector":
-            return self._exec_base_model_selector(instance, inputs)
-        if type_name == "hyperparameter_tuner":
-            return self._exec_hyperparameter_tuner(instance, inputs)
-        if type_name == "cross_validator":
-            return self._exec_cross_validator(instance, inputs)
-        if type_name == "xgboost":
-            return self._exec_xgboost(instance, inputs)
-        if type_name == "lightgbm":
-            return self._exec_lightgbm(instance, inputs)
-        if type_name == "catboost":
-            return self._exec_catboost(instance, inputs)
-        if type_name == "shap_explainer":
-            return self._exec_shap_explainer(instance, inputs)
-        if type_name == "data_validator":
-            return self._exec_data_validator(instance, inputs)
-        if type_name == "feature_selection":
-            return self._exec_feature_selection(instance, inputs)
-        # Phase 5: Production Features
-        if type_name == "try_catch":
-            return self._exec_try_catch(instance, inputs)
-        if type_name == "retry":
-            return self._exec_retry(instance, inputs)
-        if type_name == "validate":
-            return self._exec_validate(instance, inputs)
-        if type_name == "log":
-            return self._exec_log(instance, inputs)
-        if type_name == "inspect":
-            return self._exec_inspect(instance, inputs)
-        if type_name == "statistics":
-            return self._exec_statistics(instance, inputs)
-        if type_name == "breakpoint":
-            return self._exec_breakpoint(instance, inputs)
-        if type_name == "extract":
-            return self._exec_extract(instance, inputs)
-        if type_name == "file_io":
-            return self._exec_file_io(instance, inputs)
-        if type_name == "database":
-            return self._exec_database(instance, inputs)
-        if type_name == "api_call":
-            return self._exec_api_call(instance, inputs)
-        
-        # Check for SDK nodes (custom nodes defined via Node SDK)
-        if type_name.startswith("sdk_"):
+        if is_sdk_node(instance.definition) or type_name.startswith("sdk_"):
             return self._exec_sdk_node(instance, inputs)
-        
+
+        # Fast-path dispatch via executor map
+        executor = self._executors.get(type_name)
+        if executor is not None:
+            return executor(instance, inputs, graph)
+
+        # Unknown node type
         return None
 
     # Node executors -----------------------------------------------------
@@ -1025,14 +1011,23 @@ class PipelineExecutor:
         if ref is None:
             raise ValueError("Dataset not found")
         
+        # Apply row_limit: 0 = all rows; otherwise truncate to at most that many rows
+        row_limit = int(instance.properties.get("row_limit", "0") or 0)
+        if row_limit > 0:
+            n_rows = len(ref.dataframe)
+            n_take = min(row_limit, n_rows)
+            df_out = ref.dataframe.iloc[:n_take].copy()
+        else:
+            df_out = ref.dataframe.copy()
+        
         # No auto-inference of target - only use explicitly set target column
         target_column = instance.properties.get("target_column") or None
         
         # If target is present, drop it from feature frame for schema
-        if target_column and target_column in ref.dataframe.columns:
-            feature_frame = ref.dataframe.drop(columns=[target_column], errors="ignore").copy()
+        if target_column and target_column in df_out.columns:
+            feature_frame = df_out.drop(columns=[target_column], errors="ignore").copy()
         else:
-            feature_frame = ref.dataframe.copy()
+            feature_frame = df_out.copy()
             
         raw_schema = []
         for column in feature_frame.columns:
@@ -1049,7 +1044,7 @@ class PipelineExecutor:
         return NodeExecutionResult(
             outputs={
                 "dataframe": {
-                    "data": ref.dataframe.copy(),
+                    "data": df_out,
                     "target": target_column,
                     "problem_type": ref.problem_type,
                     "dataset_id": dataset_id,
@@ -1060,12 +1055,104 @@ class PipelineExecutor:
             }
         )
 
+    # Tabular-only in ML; DL tab gets tabular + mnist (and future image datasets) via builtin_dataset_dl
+    _BUILTIN_DATASETS_TABULAR = ("iris", "wine", "breast_cancer", "digits")
+    _BUILTIN_DATASETS_DL_EXTRA = ("mnist",)  # DL-only: MNIST (flattened); add mnist_images later for CNN
+
+    def _exec_builtin_dataset(self, instance: NodeInstance) -> NodeExecutionResult:
+        """Load a preloaded (built-in) dataset. ML: tabular only. DL (builtin_dataset_dl): tabular + MNIST."""
+        from sklearn import datasets as sk_datasets
+
+        dataset_name = (instance.properties.get("dataset_name") or "iris").strip().lower()
+        is_dl = instance.definition.type_name == "builtin_dataset_dl"
+        allowed = set(self._BUILTIN_DATASETS_TABULAR) | set(self._BUILTIN_DATASETS_DL_EXTRA)
+        if dataset_name not in allowed:
+            raise ValueError(
+                f"Unknown or unsupported built-in dataset '{dataset_name}'. "
+                f"Allowed: {sorted(allowed)}."
+            )
+
+        if dataset_name == "iris":
+            bunch = sk_datasets.load_iris()
+        elif dataset_name == "wine":
+            bunch = sk_datasets.load_wine()
+        elif dataset_name == "breast_cancer":
+            bunch = sk_datasets.load_breast_cancer()
+        elif dataset_name == "digits":
+            bunch = sk_datasets.load_digits()
+        elif dataset_name == "mnist":
+            # DL tab only: MNIST 784 (flattened); first run may download via sklearn
+            try:
+                bunch = sk_datasets.fetch_openml("mnist_784", version=1, as_frame=False)
+            except Exception as e:
+                raise ValueError(
+                    "MNIST download failed (requires internet first time). "
+                    "If offline, use another dataset or ensure scikit-learn can reach OpenML."
+                ) from e
+            data = np.array(bunch.data)
+            target = np.array(bunch.target).astype(int)
+            X = pd.DataFrame(data, columns=[f"pixel_{i}" for i in range(data.shape[1])])
+            y = pd.Series(target, name="target")
+            df = pd.concat([X, y], axis=1)
+            raw_schema = [{"name": c, "kind": "numeric", "dtype": str(df[c].dtype)} for c in df.columns]
+            return NodeExecutionResult(
+                outputs={
+                    "dataframe": {
+                        "data": df,
+                        "target": "target",
+                        "problem_type": "classification",
+                        "dataset_id": "builtin:mnist",
+                        "dataset_name": "mnist",
+                        "raw_schema": raw_schema,
+                        "preprocessors": [],
+                        "image_mode": True,
+                        "image_size": (28, 28),
+                        "channels": 1,
+                    }
+                }
+            )
+        else:
+            raise ValueError(f"Built-in dataset '{dataset_name}' not implemented yet.")
+
+        X = pd.DataFrame(bunch.data, columns=bunch.feature_names if hasattr(bunch, "feature_names") else [f"f{i}" for i in range(bunch.data.shape[1])])
+        y = pd.Series(bunch.target, name="target")
+        df = pd.concat([X, y], axis=1)
+
+        raw_schema = []
+        for col in X.columns:
+            raw_schema.append({
+                "name": col,
+                "kind": "numeric",
+                "dtype": str(X[col].dtype),
+            })
+        raw_schema.append({"name": "target", "kind": "categorical", "dtype": str(y.dtype)})
+
+        return NodeExecutionResult(
+            outputs={
+                "dataframe": {
+                    "data": df,
+                    "target": "target",
+                    "problem_type": "classification",
+                    "dataset_id": f"builtin:{dataset_name}",
+                    "dataset_name": dataset_name,
+                    "raw_schema": raw_schema,
+                    "preprocessors": [],
+                }
+            }
+        )
+
     # _infer_target removed as per user request for manual selection
 
     def _exec_cleaner(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
+        """Imputation/cleaning. Leakage-free when train and test are connected: fill values from train only, applied to both."""
+        train_payload = inputs.get("train")
+        test_payload = inputs.get("test")
+        if train_payload is not None and test_payload is not None:
+            return self._exec_cleaner_train_test(train_payload, test_payload, instance)
+
         payload = inputs.get("dataframe")
         if payload is None:
-            raise ValueError("Data Cleaner requires dataframe input")
+            raise ValueError("Data Cleaner requires dataframe input or train and test inputs")
         df: pd.DataFrame = payload["data"].copy()
         strategy = (instance.properties.get("strategy") or "auto").lower()
         fill_value = instance.properties.get("fill_value", "")
@@ -1103,6 +1190,11 @@ class PipelineExecutor:
             else:
                 raise ValueError(f"Unknown cleaning strategy: {strategy}")
 
+        logging.getLogger(__name__).warning(
+            "Data Cleaner received a single dataframe. Imputation (mean/median/mode) is learned from it. "
+            "If this data is later split into train/test, that causes data leakage. "
+            "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+        )
         return NodeExecutionResult(
             outputs={
                 "dataframe": {
@@ -1117,6 +1209,56 @@ class PipelineExecutor:
             }
         )
 
+    def _exec_cleaner_train_test(
+        self, train_payload: Dict[str, Any], test_payload: Dict[str, Any], instance: NodeInstance
+    ) -> NodeExecutionResult:
+        """Data Cleaner: compute fill values from train only, apply to both (no leakage)."""
+        X_train = train_payload["X"].copy()
+        X_test = test_payload["X"].copy()
+        strategy = (instance.properties.get("strategy") or "auto").lower()
+        fill_value = instance.properties.get("fill_value", "")
+
+        if strategy == "drop_rows":
+            X_train = X_train.dropna()
+            X_test = X_test.dropna()
+        else:
+            numeric_cols = X_train.select_dtypes(include=[np.number]).columns
+            non_numeric_cols = [col for col in X_train.columns if col not in numeric_cols]
+            fill_values = {}
+
+            if strategy in ("auto", "mean"):
+                if len(numeric_cols):
+                    fill_values.update(X_train[numeric_cols].mean().to_dict())
+                if strategy == "auto":
+                    for col in non_numeric_cols:
+                        if X_train[col].isna().any():
+                            mode = X_train[col].mode(dropna=True)
+                            fill_values[col] = mode.iloc[0] if not mode.empty else ""
+            elif strategy == "median":
+                if len(numeric_cols):
+                    fill_values.update(X_train[numeric_cols].median().to_dict())
+            elif strategy == "mode":
+                for col in X_train.columns:
+                    mode = X_train[col].mode(dropna=True)
+                    fill_values[col] = mode.iloc[0] if not mode.empty else ""
+            elif strategy == "constant":
+                fill_values = {col: fill_value for col in X_train.columns}
+            else:
+                raise ValueError(f"Unknown cleaning strategy: {strategy}")
+
+            if fill_values:
+                X_train = X_train.fillna(fill_values)
+                X_test = X_test.fillna(fill_values)
+
+        base_train = {k: v for k, v in train_payload.items() if k != "X"}
+        base_test = {k: v for k, v in test_payload.items() if k != "X"}
+        return NodeExecutionResult(
+            outputs={
+                "train": {"X": X_train, **base_train},
+                "test": {"X": X_test, **base_test},
+            }
+        )
+
     def _exec_console(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute console node - universal output display for any connected node type.
         
@@ -1128,15 +1270,6 @@ class PipelineExecutor:
         - Any other data: String representation
         """
         data_input = inputs.get("input")
-        
-        # Debug: Print what console receives
-        print(f"[DEBUG] Console - inputs keys: {list(inputs.keys())}")
-        print(f"[DEBUG] Console - data_input type: {type(data_input)}")
-        if isinstance(data_input, list):
-            for i, item in enumerate(data_input):
-                print(f"[DEBUG] Console - Item {i}: type={type(item)}, value={str(item)[:200]}")
-        elif isinstance(data_input, dict):
-            print(f"[DEBUG] Console - dict keys: {list(data_input.keys())[:20]}")
         
         if data_input is None:
             console_text = ">>> No input connected"
@@ -1173,9 +1306,7 @@ class PipelineExecutor:
         # Single item - format it
         lines = self._format_console_item(data_input, timestamp)
         console_text = "\n".join(lines)
-        
-        print(f"[DEBUG] Console output ({len(lines)} lines):\n{console_text[:500]}")
-        
+
         # Store console output and pass through the input
         return NodeExecutionResult(
             outputs={
@@ -1195,13 +1326,17 @@ class PipelineExecutor:
             if "_console_output" in data_input:
                 # Use the pre-formatted output directly
                 return data_input["_console_output"].split("\n")
-            
+
+            # === DATA VALIDATOR REPORT ===
+            # validation_report from Data Validator: full summary without truncation
+            if self._is_data_validator_report(data_input):
+                return self._format_data_validator_report(data_input, timestamp)
+
             # === MODEL OUTPUT ===
             # Check for estimator OR algorithm/problem_type which implies a model results dict
             has_estimator = "estimator" in data_input
             has_algo_and_type = "algorithm" in data_input and "problem_type" in data_input
-            print(f"[DEBUG] _format_console_item: has_estimator={has_estimator}, has_algo_and_type={has_algo_and_type}")
-            
+
             if has_estimator or has_algo_and_type:
                 algorithm = data_input.get("algorithm", "Unknown Model")
                 problem_type = data_input.get("problem_type", "unknown")
@@ -1217,9 +1352,6 @@ class PipelineExecutor:
                 y_pred = data_input.get("y_pred")
                 if y_pred is None:
                     y_pred = data_input.get("predictions")
-                
-                print(f"[DEBUG] y_true is not None: {y_true is not None}, y_pred is not None: {y_pred is not None}")
-                print(f"[DEBUG] problem_type: {problem_type}")
                 
                 if y_true is not None and y_pred is not None:
                     lines.append("")
@@ -1438,6 +1570,102 @@ class PipelineExecutor:
             lines.append(f">>> {str(data_input)}")
         
         return lines
+
+    def _is_data_validator_report(self, d: Dict[str, Any]) -> bool:
+        """True if dict looks like Data Validator validation_report output."""
+        if not d or not isinstance(d, dict):
+            return False
+        keys = set(d.keys())
+        validator_keys = {"missing_values", "duplicates", "outliers", "data_types", "ranges"}
+        return bool(keys & validator_keys)
+
+    def _format_data_validator_report(self, report: Dict[str, Any], timestamp: str) -> List[str]:
+        """Format Data Validator report as a full, readable console summary (no truncation)."""
+        lines = []
+        lines.append(f"[{timestamp}] Data Validator — Summary")
+        lines.append("=" * 60)
+
+        # Missing values
+        mv = report.get("missing_values")
+        if mv is not None:
+            lines.append("")
+            lines.append(">>> Missing values")
+            counts = mv.get("counts") if isinstance(mv, dict) else None
+            percentages = mv.get("percentages") if isinstance(mv, dict) else None
+            if isinstance(counts, dict) and counts:
+                for col in sorted(counts.keys()):
+                    cnt = counts[col]
+                    if isinstance(percentages, dict) and col in percentages:
+                        pct = percentages[col]
+                        lines.append(f"    {col}: {cnt} ({pct:.2f}%)")
+                    else:
+                        lines.append(f"    {col}: {cnt}")
+            else:
+                lines.append("    None")
+        elif "missing_values" in report:
+            lines.append("")
+            lines.append(">>> Missing values: (no missing)")
+
+        # Duplicates
+        dup = report.get("duplicates")
+        if dup is not None and isinstance(dup, dict):
+            lines.append("")
+            lines.append(">>> Duplicates")
+            c = dup.get("count", 0)
+            p = dup.get("percentage", 0)
+            lines.append(f"    Duplicate rows: {c} ({p:.2f}%)")
+
+        # Outliers (IQR-based)
+        out = report.get("outliers")
+        if out is not None and isinstance(out, dict) and out:
+            lines.append("")
+            lines.append(">>> Outliers (IQR method)")
+            for col in sorted(out.keys()):
+                v = out[col]
+                if isinstance(v, dict):
+                    cnt = v.get("count", 0)
+                    pct = v.get("percentage", 0)
+                    lines.append(f"    {col}: {cnt} ({pct:.2f}%)")
+                else:
+                    lines.append(f"    {col}: {v}")
+        elif out is not None and isinstance(out, dict):
+            lines.append("")
+            lines.append(">>> Outliers: (none)")
+
+        # Data types (show all; if very many columns, cap display)
+        dt = report.get("data_types")
+        if dt is not None and isinstance(dt, dict):
+            lines.append("")
+            lines.append(">>> Data types")
+            max_cols = 50
+            items = sorted(dt.items())
+            for col, dtype in items[:max_cols]:
+                lines.append(f"    {col}: {dtype}")
+            if len(items) > max_cols:
+                lines.append(f"    ... and {len(items) - max_cols} more columns")
+
+        # Ranges (min, max, mean, std per numeric column)
+        rng = report.get("ranges")
+        if rng is not None and isinstance(rng, dict):
+            lines.append("")
+            lines.append(">>> Numeric ranges (min, max, mean, std)")
+            max_cols = 50
+            items = sorted(rng.items())
+            for col, stats in items[:max_cols]:
+                if isinstance(stats, dict):
+                    mn = stats.get("min", "")
+                    mx = stats.get("max", "")
+                    mu = stats.get("mean", "")
+                    sd = stats.get("std", "")
+                    mu_f = f"{mu:.4f}" if isinstance(mu, (int, float)) and not (isinstance(mu, float) and np.isnan(mu)) else str(mu)
+                    sd_f = f"{sd:.4f}" if isinstance(sd, (int, float)) and not (isinstance(sd, float) and np.isnan(sd)) else str(sd)
+                    lines.append(f"    {col}: min={mn}, max={mx}, mean={mu_f}, std={sd_f}")
+                else:
+                    lines.append(f"    {col}: {stats}")
+            if len(items) > max_cols:
+                lines.append(f"    ... and {len(items) - max_cols} more columns")
+
+        return lines
     
     def _exec_data_profiler(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute data profiler node - analyzes dataset without modifying it."""
@@ -1558,77 +1786,177 @@ class PipelineExecutor:
         
         return NodeExecutionResult(outputs=outputs)
 
-    def _exec_outlier_treatment(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
-        """Execute Outlier Treatment node - handles extreme values in numerical features."""
+    def _infer_column_types(
+        self,
+        df: pd.DataFrame,
+        target_col: Optional[str],
+        insights_dict: Optional[Dict[str, Any]]
+    ) -> Dict[str, str]:
+        """Infer column types for Feature Router.
+        
+        Args:
+            df: The dataframe to analyze
+            target_col: Optional target column name to exclude from feature groups
+            insights_dict: Optional profiler findings dict with 'findings' list
+            
+        Returns:
+            Dict mapping column name to type: 'numerical', 'categorical', 'boolean', 'datetime', 'id_like'
+        """
+        column_types: Dict[str, str] = {}
+        
+        # First, extract ID-like columns from profiler findings if available
+        id_like_columns: set = set()
+        if insights_dict and "findings" in insights_dict:
+            for finding in insights_dict["findings"]:
+                if isinstance(finding, dict) and finding.get("issue_type") == "ID_LIKE_COLUMN":
+                    col_name = finding.get("column")
+                    if col_name:
+                        id_like_columns.add(col_name)
+        
+        # Analyze each column
+        for col in df.columns:
+            # Skip target column
+            if target_col and col == target_col:
+                continue
+            
+            # Check if ID-like from profiler findings (highest priority)
+            if col in id_like_columns:
+                column_types[col] = "id_like"
+                continue
+            
+            dtype = df[col].dtype
+            
+            # Boolean check
+            if pd.api.types.is_bool_dtype(dtype):
+                column_types[col] = "boolean"
+                continue
+            
+            # Datetime check
+            if pd.api.types.is_datetime64_any_dtype(dtype):
+                column_types[col] = "datetime"
+                continue
+            
+            # Numeric check
+            if pd.api.types.is_numeric_dtype(dtype):
+                # Check if it's actually a boolean encoded as int (only 0 and 1)
+                unique_vals = df[col].dropna().unique()
+                if len(unique_vals) <= 2 and set(unique_vals).issubset({0, 1, 0.0, 1.0}):
+                    column_types[col] = "boolean"
+                else:
+                    column_types[col] = "numerical"
+                continue
+            
+            # Categorical / object check
+            if pd.api.types.is_categorical_dtype(dtype) or dtype == object:
+                # Check cardinality for potential ID-like detection (if not already caught by profiler)
+                n_unique = df[col].nunique()
+                n_total = len(df[col].dropna())
+                if n_total > 50 and n_unique / n_total > 0.95:
+                    # Very high cardinality, likely ID-like
+                    column_types[col] = "id_like"
+                else:
+                    column_types[col] = "categorical"
+                continue
+            
+            # Default to categorical for unknown types
+            column_types[col] = "categorical"
+        
+        return column_types
+
+    def _exec_feature_router(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Execute Feature Router node - routes dataframe columns by type.
+        
+        Routes the dataframe into typed groups (numerical, categorical, boolean, datetime, id_like)
+        using dataframe dtypes plus optional profiler findings. No data mutation.
+        """
         payload = inputs.get("dataframe")
         if payload is None:
-            raise ValueError("Outlier Treatment requires dataframe input")
+            raise ValueError("Feature Router requires dataframe input")
         
+        df: pd.DataFrame = payload["data"]
+        target_col = payload.get("target")
+        
+        # Get optional profiler insights
+        insights = inputs.get("insights")
+        
+        # Infer column types
+        column_types = self._infer_column_types(df, target_col, insights)
+        
+        # Group columns by type
+        groups: Dict[str, list] = {
+            "numerical": [],
+            "categorical": [],
+            "boolean": [],
+            "datetime": [],
+            "id_like": [],
+        }
+        
+        for col, col_type in column_types.items():
+            if col_type in groups:
+                groups[col_type].append(col)
+        
+        # Store feature groups in node properties for dynamic port generation
+        import json
+        instance.properties["_feature_groups"] = json.dumps(groups)
+        
+        # Build outputs - only for non-empty groups (dynamic ports)
+        outputs: Dict[str, Any] = {}
+        schema_version = 1
+        
+        for group_name, columns in groups.items():
+            if columns:  # Only emit for non-empty groups
+                group_df = df[columns].copy()
+                outputs[group_name] = {
+                    "data": group_df,
+                    "columns": columns,
+                    "feature_type": group_name,
+                    "schema_version": schema_version,
+                    # Preserve metadata from original payload
+                    "target": target_col,
+                    "problem_type": payload.get("problem_type"),
+                    "dataset_id": payload.get("dataset_id"),
+                    "dataset_name": payload.get("dataset_name"),
+                }
+        
+        return NodeExecutionResult(outputs=outputs)
+
+    def _exec_outlier_treatment(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
+        """Execute Outlier Treatment node - handles extreme values in numerical features.
+        Leakage-free when train and test are connected: thresholds computed from train only, applied to both.
+        """
+        train_payload = inputs.get("train")
+        test_payload = inputs.get("test")
+        payload = inputs.get("dataframe")
+        if train_payload is not None and test_payload is not None:
+            return self._exec_outlier_treatment_train_test(train_payload, test_payload, instance)
+        if payload is not None:
+            logging.getLogger(__name__).warning(
+                "Outlier Treatment received a single dataframe. Thresholds (IQR/percentiles/mean/std) are learned from it. "
+                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+            )
+            return self._exec_outlier_treatment_single(payload, instance)
+        raise ValueError("Outlier Treatment requires either a single dataframe or both train and test inputs.")
+    
+    def _exec_outlier_treatment_single(self, payload: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
+        """Outlier treatment on a single dataframe (fit and apply on same data)."""
         df: pd.DataFrame = payload["data"].copy()
         strategy = (instance.properties.get("strategy") or "iqr").lower()
         columns_str = instance.properties.get("columns", "").strip()
-        
-        # Get numeric columns to process
         numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
         target_col = payload.get("target")
         if target_col and target_col in numeric_cols:
-            numeric_cols.remove(target_col)  # Exclude target column
-        
-        # If specific columns specified, filter to those
+            numeric_cols.remove(target_col)
         if columns_str:
             specified_cols = [col.strip() for col in columns_str.split(",") if col.strip()]
             numeric_cols = [col for col in numeric_cols if col in specified_cols]
-        
         if not numeric_cols:
-            # No numeric columns to process, return unchanged
             return NodeExecutionResult(outputs={"dataframe": payload})
-        
-        df_processed = df.copy()
-        
-        for col in numeric_cols:
-            values = df[col].dropna()
-            if len(values) < 3:  # Need at least 3 values for outlier detection
-                continue
-            
-            if strategy == "percentile":
-                lower_pct = float(instance.properties.get("lower_percentile", "1.0"))
-                upper_pct = float(instance.properties.get("upper_percentile", "99.0"))
-                lower_bound = np.percentile(values, lower_pct)
-                upper_bound = np.percentile(values, upper_pct)
-                df_processed[col] = df_processed[col].clip(lower=lower_bound, upper=upper_bound)
-            
-            elif strategy == "iqr":
-                Q1 = values.quantile(0.25)
-                Q3 = values.quantile(0.75)
-                IQR = Q3 - Q1
-                multiplier = float(instance.properties.get("iqr_multiplier", "1.5"))
-                lower_bound = Q1 - multiplier * IQR
-                upper_bound = Q3 + multiplier * IQR
-                df_processed[col] = df_processed[col].clip(lower=lower_bound, upper=upper_bound)
-            
-            elif strategy == "zscore":
-                threshold = float(instance.properties.get("zscore_threshold", "3.0"))
-                mean_val = values.mean()
-                std_val = values.std()
-                if std_val > 0:
-                    z_scores = np.abs((df_processed[col] - mean_val) / std_val)
-                    df_processed.loc[z_scores > threshold, col] = np.clip(
-                        df_processed.loc[z_scores > threshold, col],
-                        mean_val - threshold * std_val,
-                        mean_val + threshold * std_val
-                    )
-            
-            elif strategy == "winsorize":
-                if not SCIPY_AVAILABLE or mstats is None:
-                    raise ValueError("Winsorization requires scipy. Install with: pip install scipy")
-                limits = float(instance.properties.get("winsorize_limit", "0.05"))
-                df_processed[col] = mstats.winsorize(df_processed[col], limits=[limits, limits])
-        
+        df_processed = self._apply_outlier_bounds(df.copy(), df, numeric_cols, strategy, instance)
         return NodeExecutionResult(
             outputs={
                 "dataframe": {
                     "data": df_processed,
-                    "target": payload["target"],
+                    "target": payload.get("target"),
                     "problem_type": payload.get("problem_type"),
                     "dataset_id": payload.get("dataset_id"),
                     "dataset_name": payload.get("dataset_name"),
@@ -1637,33 +1965,126 @@ class PipelineExecutor:
                 }
             }
         )
+    
+    def _compute_outlier_bounds(
+        self, df: pd.DataFrame, numeric_cols: list, strategy: str, instance: NodeInstance
+    ) -> Dict[str, tuple]:
+        """Compute lower/upper bounds from dataframe (train only) for each column."""
+        bounds = {}
+        for col in numeric_cols:
+            if col not in df.columns:
+                continue
+            values = df[col].dropna()
+            if len(values) < 3:
+                continue
+            if strategy == "percentile":
+                lower_pct = float(instance.properties.get("lower_percentile", "1.0"))
+                upper_pct = float(instance.properties.get("upper_percentile", "99.0"))
+                bounds[col] = (np.percentile(values, lower_pct), np.percentile(values, upper_pct))
+            elif strategy == "iqr":
+                Q1 = values.quantile(0.25)
+                Q3 = values.quantile(0.75)
+                IQR = Q3 - Q1
+                multiplier = float(instance.properties.get("iqr_multiplier", "1.5"))
+                bounds[col] = (Q1 - multiplier * IQR, Q3 + multiplier * IQR)
+            elif strategy == "zscore":
+                threshold = float(instance.properties.get("zscore_threshold", "3.0"))
+                mean_val = values.mean()
+                std_val = values.std()
+                if std_val > 0:
+                    bounds[col] = (mean_val - threshold * std_val, mean_val + threshold * std_val)
+            elif strategy == "winsorize":
+                if not SCIPY_AVAILABLE or mstats is None:
+                    continue
+                limits = float(instance.properties.get("winsorize_limit", "0.05"))
+                w = mstats.winsorize(values, limits=[limits, limits])
+                bounds[col] = (float(np.min(w)), float(np.max(w)))
+        return bounds
+    
+    def _apply_outlier_bounds(
+        self,
+        df_processed: pd.DataFrame,
+        df_fit: pd.DataFrame,
+        numeric_cols: list,
+        strategy: str,
+        instance: NodeInstance,
+    ) -> pd.DataFrame:
+        """Apply outlier bounds: clip (percentile/iqr/zscore) or winsorize using bounds from df_fit."""
+        bounds = self._compute_outlier_bounds(df_fit, numeric_cols, strategy, instance)
+        for col, (lo, hi) in bounds.items():
+            if col not in df_processed.columns:
+                continue
+            if strategy == "winsorize":
+                df_processed[col] = df_processed[col].clip(lower=lo, upper=hi)
+            else:
+                df_processed[col] = df_processed[col].clip(lower=lo, upper=hi)
+        return df_processed
+    
+    def _exec_outlier_treatment_train_test(
+        self, train_payload: Dict[str, Any], test_payload: Dict[str, Any], instance: NodeInstance
+    ) -> NodeExecutionResult:
+        """Outlier treatment: compute thresholds from train only, apply to both (no leakage)."""
+        strategy = (instance.properties.get("strategy") or "iqr").lower()
+        columns_str = instance.properties.get("columns", "").strip()
+        X_train = train_payload["X"]
+        X_test = test_payload["X"]
+        if not isinstance(X_train, pd.DataFrame):
+            X_train = pd.DataFrame(X_train)
+        if not isinstance(X_test, pd.DataFrame):
+            X_test = pd.DataFrame(X_test)
+        numeric_cols = X_train.select_dtypes(include=[np.number]).columns.tolist()
+        if columns_str:
+            specified = [c.strip() for c in columns_str.split(",") if c.strip()]
+            numeric_cols = [c for c in numeric_cols if c in specified]
+        if not numeric_cols:
+            return NodeExecutionResult(outputs={"train": train_payload, "test": test_payload})
+        X_train_out = self._apply_outlier_bounds(X_train.copy(), X_train, numeric_cols, strategy, instance)
+        X_test_out = self._apply_outlier_bounds(X_test.copy(), X_train, numeric_cols, strategy, instance)
+        return NodeExecutionResult(
+            outputs={
+                "train": {
+                    **train_payload,
+                    "X": X_train_out,
+                },
+                "test": {
+                    **test_payload,
+                    "X": X_test_out,
+                },
+            }
+        )
 
     def _exec_distribution_transform(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
-        """Execute Distribution Transformation node - corrects skewed numerical feature distributions."""
+        """Execute Distribution Transformation node - corrects skewed numerical feature distributions.
+        Leakage-free when train and test are connected: fit on train only, transform both.
+        """
+        train_payload = inputs.get("train")
+        test_payload = inputs.get("test")
         payload = inputs.get("dataframe")
-        if payload is None:
-            raise ValueError("Distribution Transformation requires dataframe input")
-        
+        if train_payload is not None and test_payload is not None:
+            return self._exec_distribution_transform_train_test(train_payload, test_payload, instance)
+        if payload is not None:
+            logging.getLogger(__name__).warning(
+                "Distribution Transformation received a single dataframe. Parameters are learned from it. "
+                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+            )
+            return self._exec_distribution_transform_single(payload, instance)
+        raise ValueError("Distribution Transformation requires either a single dataframe or both train and test inputs.")
+    
+    def _exec_distribution_transform_single(self, payload: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
+        """Distribution transform on a single dataframe."""
         df: pd.DataFrame = payload["data"].copy()
         transform_type = (instance.properties.get("transform_type") or "log").lower()
         columns_str = instance.properties.get("columns", "").strip()
-        
-        # Get numeric columns to process
         numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
         target_col = payload.get("target")
         if target_col and target_col in numeric_cols:
-            numeric_cols.remove(target_col)  # Exclude target column
-        
-        # If specific columns specified, filter to those
+            numeric_cols.remove(target_col)
         if columns_str:
             specified_cols = [col.strip() for col in columns_str.split(",") if col.strip()]
             numeric_cols = [col for col in numeric_cols if col in specified_cols]
-        
         if not numeric_cols:
             return NodeExecutionResult(outputs={"dataframe": payload})
-        
         df_processed = df.copy()
-        
         for col in numeric_cols:
             values = df[col].dropna()
             if len(values) < 3:
@@ -1709,13 +2130,71 @@ class PipelineExecutor:
             outputs={
                 "dataframe": {
                     "data": df_processed,
-                    "target": payload["target"],
+                    "target": payload.get("target"),
                     "problem_type": payload.get("problem_type"),
                     "dataset_id": payload.get("dataset_id"),
                     "dataset_name": payload.get("dataset_name"),
                     "raw_schema": payload.get("raw_schema"),
                     "preprocessors": payload.get("preprocessors", []),
                 }
+            }
+        )
+    
+    def _exec_distribution_transform_train_test(
+        self, train_payload: Dict[str, Any], test_payload: Dict[str, Any], instance: NodeInstance
+    ) -> NodeExecutionResult:
+        """Distribution transform: fit on train only, transform both (no leakage)."""
+        transform_type = (instance.properties.get("transform_type") or "log").lower()
+        columns_str = instance.properties.get("columns", "").strip()
+        X_train = train_payload["X"]
+        X_test = test_payload["X"]
+        if not isinstance(X_train, pd.DataFrame):
+            X_train = pd.DataFrame(X_train)
+        if not isinstance(X_test, pd.DataFrame):
+            X_test = pd.DataFrame(X_test)
+        numeric_cols = X_train.select_dtypes(include=[np.number]).columns.tolist()
+        if columns_str:
+            specified = [c.strip() for c in columns_str.split(",") if c.strip()]
+            numeric_cols = [c for c in numeric_cols if c in specified]
+        if not numeric_cols:
+            return NodeExecutionResult(outputs={"train": train_payload, "test": test_payload})
+        X_train_out = X_train.copy()
+        X_test_out = X_test.copy()
+        for col in numeric_cols:
+            if col not in X_train.columns:
+                continue
+            train_vals = X_train[col].dropna()
+            if len(train_vals) < 3:
+                continue
+            if transform_type in ("log", "boxcox") and (train_vals <= 0).any():
+                continue
+            try:
+                if transform_type == "log":
+                    shift = float(X_train[col].min()) - 1
+                    X_train_out[col] = np.log1p(X_train[col] - shift)
+                    X_test_out[col] = np.log1p(X_test[col] - shift)
+                elif transform_type == "sqrt":
+                    min_val = float(X_train[col].min())
+                    X_train_out[col] = np.sqrt(X_train[col] - min_val) if min_val < 0 else np.sqrt(X_train[col])
+                    X_test_out[col] = np.sqrt(X_test[col] - min_val) if min_val < 0 else np.sqrt(X_test[col])
+                elif transform_type == "boxcox":
+                    if not SCIPY_AVAILABLE or boxcox is None:
+                        continue
+                    pos_train = X_train[col] - X_train[col].min() + 1
+                    _, lam = boxcox(pos_train)
+                    X_train_out[col] = boxcox(X_train[col] - X_train[col].min() + 1, lmbda=lam)
+                    X_test_out[col] = boxcox(X_test[col] - X_train[col].min() + 1, lmbda=lam)
+                elif transform_type == "yeojohnson":
+                    from sklearn.preprocessing import PowerTransformer
+                    pt = PowerTransformer(method='yeo-johnson', standardize=False)
+                    X_train_out[col] = pt.fit_transform(X_train[[col]]).flatten()
+                    X_test_out[col] = pt.transform(X_test[[col]]).flatten()
+            except Exception:
+                continue
+        return NodeExecutionResult(
+            outputs={
+                "train": {**train_payload, "X": X_train_out},
+                "test": {**test_payload, "X": X_test_out},
             }
         )
 
@@ -1781,10 +2260,15 @@ class PipelineExecutor:
         )
 
     def _exec_rare_category_consolidation(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
-        """Execute Rare Category Consolidation node - consolidates low-frequency categories."""
+        """Rare Category Consolidation. Leakage-free when train and test are connected: thresholds from train only."""
+        train_payload = inputs.get("train")
+        test_payload = inputs.get("test")
+        if train_payload is not None and test_payload is not None:
+            return self._exec_rare_category_consolidation_train_test(train_payload, test_payload, instance)
+
         payload = inputs.get("dataframe")
         if payload is None:
-            raise ValueError("Rare Category Consolidation requires dataframe input")
+            raise ValueError("Rare Category Consolidation requires dataframe input or train and test inputs")
         
         df: pd.DataFrame = payload["data"].copy()
         columns_str = instance.properties.get("columns", "").strip()
@@ -1792,13 +2276,10 @@ class PipelineExecutor:
         threshold_value = instance.properties.get("threshold_value", "5")
         fallback_label = instance.properties.get("fallback_label", "Other")
         
-        # Get categorical columns
         categorical_cols = df.select_dtypes(include=['object', 'category']).columns.tolist()
         target_col = payload.get("target")
         if target_col and target_col in categorical_cols:
-            categorical_cols.remove(target_col)  # Exclude target column
-        
-        # If specific columns specified, filter to those
+            categorical_cols.remove(target_col)
         if columns_str:
             specified_cols = [col.strip() for col in columns_str.split(",") if col.strip()]
             categorical_cols = [col for col in categorical_cols if col in specified_cols]
@@ -1807,11 +2288,9 @@ class PipelineExecutor:
             return NodeExecutionResult(outputs={"dataframe": payload})
         
         df_processed = df.copy()
-        
         for col in categorical_cols:
             value_counts = df_processed[col].value_counts()
             total_count = len(df_processed[col].dropna())
-            
             if threshold_type == "count":
                 threshold = int(threshold_value)
                 rare_categories = value_counts[value_counts < threshold].index.tolist()
@@ -1821,11 +2300,14 @@ class PipelineExecutor:
                 rare_categories = value_counts[value_counts < threshold].index.tolist()
             else:
                 raise ValueError(f"Unknown threshold type: {threshold_type}")
-            
             if rare_categories:
-                # Replace rare categories with fallback label
                 df_processed[col] = df_processed[col].replace(rare_categories, fallback_label)
-        
+
+        logging.getLogger(__name__).warning(
+            "Rare Category Consolidation received a single dataframe. Frequency thresholds are learned from it. "
+            "If this data is later split into train/test, that causes data leakage. "
+            "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+        )
         return NodeExecutionResult(
             outputs={
                 "dataframe": {
@@ -1840,16 +2322,73 @@ class PipelineExecutor:
             }
         )
 
+    def _exec_rare_category_consolidation_train_test(
+        self, train_payload: Dict[str, Any], test_payload: Dict[str, Any], instance: NodeInstance
+    ) -> NodeExecutionResult:
+        """Rare Category Consolidation: compute rare categories from train only, apply mapping to both (no leakage)."""
+        X_train = train_payload["X"].copy()
+        X_test = test_payload["X"].copy()
+        columns_str = instance.properties.get("columns", "").strip()
+        threshold_type = (instance.properties.get("threshold_type") or "count").lower()
+        threshold_value = instance.properties.get("threshold_value", "5")
+        fallback_label = instance.properties.get("fallback_label", "Other")
+
+        categorical_cols = X_train.select_dtypes(include=['object', 'category']).columns.tolist()
+        if columns_str:
+            specified_cols = [col.strip() for col in columns_str.split(",") if col.strip()]
+            categorical_cols = [col for col in categorical_cols if col in specified_cols]
+
+        if not categorical_cols:
+            return NodeExecutionResult(outputs={"train": train_payload, "test": test_payload})
+
+        replace_map = {}
+        for col in categorical_cols:
+            value_counts = X_train[col].value_counts()
+            total_count = len(X_train[col].dropna())
+            if threshold_type == "count":
+                threshold = int(threshold_value)
+                rare_categories = value_counts[value_counts < threshold].index.tolist()
+            elif threshold_type == "percentage":
+                threshold_pct = float(threshold_value) / 100.0
+                threshold = max(1, int(total_count * threshold_pct))
+                rare_categories = value_counts[value_counts < threshold].index.tolist()
+            else:
+                raise ValueError(f"Unknown threshold type: {threshold_type}")
+            if rare_categories:
+                replace_map[col] = {c: fallback_label for c in rare_categories}
+
+        for col, mapping in replace_map.items():
+            X_train[col] = X_train[col].replace(mapping)
+            X_test[col] = X_test[col].replace(mapping)
+
+        base_train = {k: v for k, v in train_payload.items() if k != "X"}
+        base_test = {k: v for k, v in test_payload.items() if k != "X"}
+        return NodeExecutionResult(
+            outputs={
+                "train": {"X": X_train, **base_train},
+                "test": {"X": X_test, **base_test},
+            }
+        )
+
     def _exec_categorical_encoding(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
         """Execute Categorical Feature Encoding node - converts categorical to numerical.
-        
-        Supports per-column encoding: each column can have a different encoding method
-        specified via the column_encodings property (JSON dict mapping column -> method).
+        Leakage-free when train and test are connected: fit on train only (vocabulary/frequency/target means), transform both.
         """
+        train_payload = inputs.get("train")
+        test_payload = inputs.get("test")
         payload = inputs.get("dataframe")
-        if payload is None:
-            raise ValueError("Categorical Feature Encoding requires dataframe input")
-        
+        if train_payload is not None and test_payload is not None:
+            return self._exec_categorical_encoding_train_test(train_payload, test_payload, instance)
+        if payload is not None:
+            logging.getLogger(__name__).warning(
+                "Categorical Encoding received a single dataframe. Encoders (vocabulary/frequency/target means) are learned from it. "
+                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+            )
+            return self._exec_categorical_encoding_single(payload, instance)
+        raise ValueError("Categorical Encoding requires either a single dataframe or both train and test inputs.")
+    
+    def _exec_categorical_encoding_single(self, payload: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
+        """Categorical encoding on a single dataframe (fit_transform)."""
         df: pd.DataFrame = payload["data"].copy()
         default_encoding = (instance.properties.get("encoding_method") or "one_hot").lower()
         columns_str = instance.properties.get("columns", "").strip()
@@ -1924,6 +2463,26 @@ class PipelineExecutor:
             elif method == "ordinal":
                 encoder = OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=-1)
                 df_processed[cols] = encoder.fit_transform(df_processed[cols])
+            elif method == "nominal":
+                # Nominal = label-style integer codes (unordered categories); same as ordinal
+                encoder = OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=-1)
+                df_processed[cols] = encoder.fit_transform(df_processed[cols])
+            elif method == "binary":
+                import math
+                for col in cols:
+                    s = df_processed[col].astype(str)
+                    uniques = s.unique().tolist()
+                    mapping = {u: i for i, u in enumerate(uniques)}
+                    n = max(len(uniques), 1)
+                    n_bits = max(1, math.ceil(math.log2(n)))
+                    def code_to_bits(c: int) -> List[int]:
+                        c = max(0, int(c))
+                        return [(c >> i) & 1 for i in range(n_bits)]
+                    rows = [code_to_bits(mapping.get(v, 0)) for v in s]
+                    new_col_names = [f"{col}_b{i}" for i in range(n_bits)]
+                    df_new = pd.DataFrame(rows, columns=new_col_names, index=df_processed.index)
+                    df_processed = df_processed.drop(columns=[col])
+                    df_processed = pd.concat([df_processed, df_new], axis=1)
             
             elif method == "frequency":
                 for col in cols:
@@ -1951,7 +2510,7 @@ class PipelineExecutor:
             outputs={
                 "dataframe": {
                     "data": df_processed,
-                    "target": payload["target"],
+                    "target": payload.get("target"),
                     "problem_type": payload.get("problem_type"),
                     "dataset_id": payload.get("dataset_id"),
                     "dataset_name": payload.get("dataset_name"),
@@ -1960,30 +2519,147 @@ class PipelineExecutor:
                 }
             }
         )
+    
+    def _exec_categorical_encoding_train_test(
+        self, train_payload: Dict[str, Any], test_payload: Dict[str, Any], instance: NodeInstance
+    ) -> NodeExecutionResult:
+        """Categorical encoding: fit on train only, transform both (no leakage)."""
+        default_encoding = (instance.properties.get("encoding_method") or "one_hot").lower()
+        columns_str = instance.properties.get("columns", "").strip()
+        handle_unknown = instance.properties.get("handle_unknown", "error")
+        column_encodings_str = instance.properties.get("column_encodings", "{}")
+        try:
+            column_encodings = json.loads(column_encodings_str)
+        except json.JSONDecodeError:
+            column_encodings = {}
+        n_hash_features = int(instance.properties.get("hash_features", "10"))
+        
+        X_train = train_payload["X"]
+        X_test = test_payload["X"]
+        if not isinstance(X_train, pd.DataFrame):
+            X_train = pd.DataFrame(X_train)
+        if not isinstance(X_test, pd.DataFrame):
+            X_test = pd.DataFrame(X_test)
+        
+        cat_cols = X_train.select_dtypes(include=['object', 'category']).columns.tolist()
+        if columns_str:
+            specified = [c.strip() for c in columns_str.split(",") if c.strip()]
+            cat_cols = [c for c in cat_cols if c in specified]
+        use_per_column = bool(columns_str)
+        if not cat_cols:
+            return NodeExecutionResult(outputs={"train": train_payload, "test": test_payload})
+        
+        X_train_out = X_train.copy()
+        X_test_out = X_test.copy()
+        target_col = train_payload.get("target") if isinstance(train_payload.get("target"), str) else None
+        if target_col and target_col in cat_cols:
+            cat_cols = [c for c in cat_cols if c != target_col]
+        y_train = train_payload.get("y")
+        
+        encoding_groups = {}
+        for col in cat_cols:
+            method = column_encodings.get(col, default_encoding).lower() if use_per_column else default_encoding
+            encoding_groups.setdefault(method, []).append(col)
+        
+        for method, cols in encoding_groups.items():
+            if method == "one_hot":
+                encoder = OneHotEncoder(sparse_output=False, handle_unknown=handle_unknown, drop='first')
+                enc_train = encoder.fit_transform(X_train_out[cols])
+                enc_test = encoder.transform(X_test_out[cols])
+                train_df = pd.DataFrame(enc_train, columns=encoder.get_feature_names_out(cols), index=X_train_out.index)
+                test_df = pd.DataFrame(enc_test, columns=encoder.get_feature_names_out(cols), index=X_test_out.index)
+                X_train_out = X_train_out.drop(columns=cols)
+                X_test_out = X_test_out.drop(columns=cols)
+                X_train_out = pd.concat([X_train_out, train_df], axis=1)
+                X_test_out = pd.concat([X_test_out, test_df], axis=1)
+            elif method == "ordinal":
+                encoder = OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=-1)
+                X_train_out[cols] = encoder.fit_transform(X_train_out[cols])
+                X_test_out[cols] = encoder.transform(X_test_out[cols])
+            elif method == "nominal":
+                encoder = OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=-1)
+                X_train_out[cols] = encoder.fit_transform(X_train_out[cols])
+                X_test_out[cols] = encoder.transform(X_test_out[cols])
+            elif method == "binary":
+                import math
+                for col in cols:
+                    s_train = X_train_out[col].astype(str)
+                    s_test = X_test_out[col].astype(str)
+                    uniques = s_train.unique().tolist()
+                    mapping = {u: i for i, u in enumerate(uniques)}
+                    n = max(len(uniques), 1)
+                    n_bits = max(1, math.ceil(math.log2(n)))
+                    train_rows = [[(mapping.get(v, 0) >> i) & 1 for i in range(n_bits)] for v in s_train]
+                    test_rows = [[(mapping.get(v, 0) >> i) & 1 for i in range(n_bits)] for v in s_test]
+                    new_col_names = [f"{col}_b{i}" for i in range(n_bits)]
+                    train_df = pd.DataFrame(train_rows, columns=new_col_names, index=X_train_out.index)
+                    test_df = pd.DataFrame(test_rows, columns=new_col_names, index=X_test_out.index)
+                    X_train_out = X_train_out.drop(columns=[col])
+                    X_test_out = X_test_out.drop(columns=[col])
+                    X_train_out = pd.concat([X_train_out, train_df], axis=1)
+                    X_test_out = pd.concat([X_test_out, test_df], axis=1)
+            elif method == "frequency":
+                for col in cols:
+                    freq_map = X_train_out[col].value_counts().to_dict()
+                    X_train_out[col] = X_train_out[col].map(freq_map).fillna(0)
+                    X_test_out[col] = X_test_out[col].map(freq_map).fillna(0)
+            elif method == "hashing":
+                for col in cols:
+                    X_train_out[col] = X_train_out[col].astype(str).apply(lambda x: hash(x) % n_hash_features)
+                    X_test_out[col] = X_test_out[col].astype(str).apply(lambda x: hash(x) % n_hash_features)
+            elif method == "target":
+                if not target_col or y_train is None:
+                    raise ValueError("Target encoding requires target column and labels in train payload.")
+                global_mean = float(pd.Series(y_train).mean())
+                for col in cols:
+                    train_means = pd.Series(y_train).groupby(X_train_out[col]).mean()
+                    X_train_out[col] = X_train_out[col].map(train_means).fillna(global_mean)
+                    X_test_out[col] = X_test_out[col].map(train_means).fillna(global_mean)
+            else:
+                raise ValueError(f"Unknown encoding method: {method}")
+        
+        return NodeExecutionResult(
+            outputs={
+                "train": {**train_payload, "X": X_train_out},
+                "test": {**test_payload, "X": X_test_out},
+            }
+        )
 
     def _exec_feature_scaling(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
-        """Execute Feature Scaling and Normalization node - normalizes feature magnitudes."""
+        """Execute Feature Scaling and Normalization node - normalizes feature magnitudes.
+        Leakage-free when train and test are connected: fit on train only, transform both.
+        """
+        train_payload = inputs.get("train")
+        test_payload = inputs.get("test")
         payload = inputs.get("dataframe")
-        if payload is None:
-            raise ValueError("Feature Scaling and Normalization requires dataframe input")
         
+        if train_payload is not None and test_payload is not None:
+            # Train/test path: fit on train only, transform both (no leakage)
+            return self._exec_feature_scaling_train_test(train_payload, test_payload, instance)
+        if payload is not None:
+            # Single dataframe path: fit_transform on full data (log leakage warning)
+            logging.getLogger(__name__).warning(
+                "Feature Scaling received a single dataframe. Statistics (mean/std/min/max) are learned from it. "
+                "If this data is later split into train/test, that causes data leakage. "
+                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+            )
+            return self._exec_feature_scaling_single(payload, instance)
+        raise ValueError("Feature Scaling requires either a single dataframe input or both train and test inputs.")
+    
+    def _exec_feature_scaling_single(self, payload: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
+        """Scale a single dataframe (fit_transform). Use when no train/test split available."""
         df: pd.DataFrame = payload["data"].copy()
         scaling_method = (instance.properties.get("scaling_method") or "standard").lower()
         columns_str = instance.properties.get("columns", "").strip()
         
-        # Get numeric columns to process
         numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
         target_col = payload.get("target")
         if target_col and target_col in numeric_cols:
-            numeric_cols.remove(target_col)  # Exclude target column
-        
-        # Exclude binary columns (0/1) if specified
+            numeric_cols.remove(target_col)
         exclude_binary = instance.properties.get("exclude_binary", "true").lower() == "true"
         if exclude_binary:
             binary_cols = [col for col in numeric_cols if df[col].nunique() == 2 and set(df[col].dropna().unique()).issubset({0, 1})]
             numeric_cols = [col for col in numeric_cols if col not in binary_cols]
-        
-        # If specific columns specified, filter to those
         if columns_str:
             specified_cols = [col.strip() for col in columns_str.split(",") if col.strip()]
             numeric_cols = [col for col in numeric_cols if col in specified_cols]
@@ -1992,23 +2668,18 @@ class PipelineExecutor:
             return NodeExecutionResult(outputs={"dataframe": payload})
         
         df_processed = df.copy()
-        
         if scaling_method == "standard":
             scaler = StandardScaler()
             df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        
         elif scaling_method == "minmax":
             scaler = MinMaxScaler()
             df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        
         elif scaling_method == "robust":
             scaler = RobustScaler()
             df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        
         elif scaling_method == "maxabs":
             scaler = MaxAbsScaler()
             df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        
         else:
             raise ValueError(f"Unknown scaling method: {scaling_method}")
         
@@ -2016,13 +2687,84 @@ class PipelineExecutor:
             outputs={
                 "dataframe": {
                     "data": df_processed,
-                    "target": payload["target"],
+                    "target": payload.get("target"),
                     "problem_type": payload.get("problem_type"),
                     "dataset_id": payload.get("dataset_id"),
                     "dataset_name": payload.get("dataset_name"),
                     "raw_schema": payload.get("raw_schema"),
                     "preprocessors": payload.get("preprocessors", []),
                 }
+            }
+        )
+    
+    def _exec_feature_scaling_train_test(
+        self, train_payload: Dict[str, Any], test_payload: Dict[str, Any], instance: NodeInstance
+    ) -> NodeExecutionResult:
+        """Scale train and test: fit on train only, transform both (no leakage)."""
+        scaling_method = (instance.properties.get("scaling_method") or "standard").lower()
+        columns_str = instance.properties.get("columns", "").strip()
+        
+        X_train = train_payload["X"]
+        X_test = test_payload["X"]
+        if not isinstance(X_train, pd.DataFrame):
+            X_train = pd.DataFrame(X_train)
+        if not isinstance(X_test, pd.DataFrame):
+            X_test = pd.DataFrame(X_test)
+        
+        numeric_cols = X_train.select_dtypes(include=[np.number]).columns.tolist()
+        if columns_str:
+            specified = [c.strip() for c in columns_str.split(",") if c.strip()]
+            numeric_cols = [c for c in numeric_cols if c in specified]
+        exclude_binary = instance.properties.get("exclude_binary", "true").lower() == "true"
+        if exclude_binary:
+            binary = [c for c in numeric_cols if X_train[c].nunique() == 2 and set(X_train[c].dropna().unique()).issubset({0, 1})]
+            numeric_cols = [c for c in numeric_cols if c not in binary]
+        
+        if not numeric_cols:
+            return NodeExecutionResult(outputs={"train": train_payload, "test": test_payload})
+        
+        if scaling_method == "standard":
+            scaler = StandardScaler()
+        elif scaling_method == "minmax":
+            scaler = MinMaxScaler()
+        elif scaling_method == "robust":
+            scaler = RobustScaler()
+        elif scaling_method == "maxabs":
+            scaler = MaxAbsScaler()
+        else:
+            raise ValueError(f"Unknown scaling method: {scaling_method}")
+        
+        X_train_scaled = X_train.copy()
+        X_test_scaled = X_test.copy()
+        X_train_scaled[numeric_cols] = scaler.fit_transform(X_train[numeric_cols])
+        X_test_scaled[numeric_cols] = scaler.transform(X_test[numeric_cols])
+        
+        encoded_columns = train_payload.get("encoded_columns") or list(X_train.columns)
+        preprocessors = list(train_payload.get("preprocessors", []))
+        preprocessors.append({"type": "feature_scaling", "method": scaling_method, "object": scaler})
+        
+        return NodeExecutionResult(
+            outputs={
+                "train": {
+                    "X": X_train_scaled,
+                    "y": train_payload.get("y"),
+                    "problem_type": train_payload.get("problem_type"),
+                    "dataset_id": train_payload.get("dataset_id"),
+                    "dataset_name": train_payload.get("dataset_name"),
+                    "raw_schema": train_payload.get("raw_schema"),
+                    "encoded_columns": encoded_columns,
+                    "preprocessors": preprocessors,
+                },
+                "test": {
+                    "X": X_test_scaled,
+                    "y": test_payload.get("y"),
+                    "problem_type": test_payload.get("problem_type"),
+                    "dataset_id": test_payload.get("dataset_id"),
+                    "dataset_name": test_payload.get("dataset_name"),
+                    "raw_schema": test_payload.get("raw_schema"),
+                    "encoded_columns": encoded_columns,
+                    "preprocessors": preprocessors,
+                },
             }
         )
 
@@ -2295,6 +3037,12 @@ class PipelineExecutor:
             "preprocessors": list(payload.get("preprocessors", [])),
             "target_column": target_column, # Pass target info if available
         }
+        if payload.get("image_mode") is True:
+            base_payload["image_mode"] = True
+            if payload.get("image_size") is not None:
+                base_payload["image_size"] = payload["image_size"]
+            if payload.get("channels") is not None:
+                base_payload["channels"] = payload["channels"]
         return NodeExecutionResult(
             outputs={
                 "train": {
@@ -2315,26 +3063,31 @@ class PipelineExecutor:
         merge_mode = instance.properties.get("merge_mode", "false") == "true"
         
         if merge_mode:
-            # MERGE MODE: Collect all inputs into a list and output as single "output"
+            # MERGE MODE: Merge multiple dataset inputs by column (aligned rows)
             effective_inputs = instance.get_effective_inputs()
             collected_data = []
-            
+
             for input_spec in effective_inputs:
-                if input_spec.direction == PortDirection.INPUT:
-                    data = inputs.get(input_spec.name)
-                    if data is not None:
-                        collected_data.append(data)
-            
+                if input_spec.direction != PortDirection.INPUT:
+                    continue
+                data = inputs.get(input_spec.name)
+                if data is None:
+                    continue
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict) and "data" in item:
+                            collected_data.append(item)
+                elif isinstance(data, dict) and "data" in data:
+                    collected_data.append(data)
+
             if not collected_data:
                 raise ValueError("Data Merge requires at least one connected input")
-            
-            # If only one input, just pass it through
+
             if len(collected_data) == 1:
                 merged_output = collected_data[0]
             else:
-                # Multiple inputs - pack them into a list
-                merged_output = collected_data
-            
+                merged_output = self._merge_dataset_payloads_by_columns(collected_data)
+
             return NodeExecutionResult(outputs={"output": merged_output})
         
         else:
@@ -2410,6 +3163,234 @@ class PipelineExecutor:
             }
         )
 
+    def _merge_dataset_payloads_by_columns(self, payloads: list[dict]) -> dict:
+        """Merge dataset payloads by column, aligned by row identifiers."""
+        if not payloads:
+            raise ValueError("No dataset inputs to merge")
+
+        base_payload = payloads[0]
+        base_df: pd.DataFrame = base_payload["data"]
+        base_target = base_payload.get("target")
+        if base_target and base_target not in base_df.columns:
+            raise ValueError(f"Target column '{base_target}' not found in base dataset")
+
+        # Determine alignment key: prefer index if identical, else common id column
+        use_index = True
+        base_index = base_df.index
+        for p in payloads[1:]:
+            df = p["data"]
+            if len(df) != len(base_df) or not df.index.equals(base_index):
+                use_index = False
+                break
+
+        key_column = None
+        if not use_index:
+            candidate_keys = ["id", "Id", "ID", "row_id", "RowID"]
+            common_cols = set(base_df.columns)
+            for p in payloads[1:]:
+                common_cols &= set(p["data"].columns)
+            for c in candidate_keys:
+                if c in common_cols:
+                    key_column = c
+                    break
+            if key_column is None:
+                raise ValueError("Data Merge requires matching row identifiers (aligned index or common id column)")
+
+        # Build merged dataframe by columns
+        merged = base_df.copy()
+        seen_columns = set(merged.columns)
+        base_key_values = merged.index if use_index else merged[key_column]
+
+        for idx, p in enumerate(payloads[1:], start=2):
+            df = p["data"]
+            target = p.get("target")
+            if base_target or target:
+                if base_target != target:
+                    raise ValueError("Data Merge requires the same target column in all inputs")
+                if target and target not in df.columns:
+                    raise ValueError(f"Target column '{target}' not found in dataset {idx}")
+
+            if use_index:
+                if len(df) != len(base_df) or not df.index.equals(base_index):
+                    raise ValueError("Data Merge requires aligned row indices across inputs")
+                aligned_df = df
+            else:
+                if key_column not in df.columns:
+                    raise ValueError(f"Data Merge requires key column '{key_column}' in dataset {idx}")
+                if not df[key_column].equals(base_key_values):
+                    # Align by key column
+                    aligned_df = df.set_index(key_column).reindex(base_key_values).reset_index()
+                    if aligned_df[key_column].isna().any():
+                        raise ValueError("Data Merge could not align rows by key column")
+                else:
+                    aligned_df = df
+
+            # Merge columns; drop duplicates if identical, error if conflicting
+            for col in aligned_df.columns:
+                if col == key_column and col not in merged.columns:
+                    merged[col] = aligned_df[col].values
+                    seen_columns.add(col)
+                    continue
+                if col in seen_columns:
+                    # Check for duplicate column values
+                    if merged[col].equals(aligned_df[col]):
+                        continue
+                    raise ValueError(f"Duplicate column '{col}' has conflicting values across inputs")
+                merged[col] = aligned_df[col].values
+                seen_columns.add(col)
+
+        # Preserve column order: base columns first, then new columns in insertion order
+        return {
+            "data": merged,
+            "target": base_target,
+            "problem_type": base_payload.get("problem_type"),
+            "dataset_id": None,
+            "dataset_name": "Merged(" + ", ".join([p.get("dataset_name", "Dataset") for p in payloads]) + ")",
+            "raw_schema": base_payload.get("raw_schema"),
+            "preprocessors": base_payload.get("preprocessors", []),
+        }
+
+    def _exec_combine_datasets(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Combine Datasets node: concatenate multiple datasets with schema checks and optional shuffle."""
+        # Collect dataset inputs
+        payloads: list[dict] = []
+        effective_inputs = instance.get_effective_inputs()
+        for input_spec in effective_inputs:
+            if input_spec.direction != PortDirection.INPUT:
+                continue
+            value = inputs.get(input_spec.name)
+            if value is None:
+                continue
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict) and "data" in item:
+                        payloads.append(item)
+            elif isinstance(value, dict) and "data" in value:
+                payloads.append(value)
+
+        # Fallback: scan all inputs if dynamic ports didn't match
+        if not payloads:
+            for value in inputs.values():
+                if isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, dict) and "data" in item:
+                            payloads.append(item)
+                elif isinstance(value, dict) and "data" in value:
+                    payloads.append(value)
+
+        if len(payloads) < 2:
+            raise ValueError("Combine Datasets requires at least two dataset inputs")
+
+        # Properties
+        shuffle = (instance.properties.get("shuffle", "false") or "false").lower() == "true"
+        try:
+            shuffle_strength = float(instance.properties.get("shuffle_strength", "1.0"))
+        except (ValueError, TypeError):
+            shuffle_strength = 1.0
+        shuffle_strength = max(0.0, min(1.0, shuffle_strength))
+        try:
+            random_seed = int(float(instance.properties.get("random_seed", "42")))
+        except (ValueError, TypeError):
+            random_seed = 42
+        drop_duplicates = (instance.properties.get("drop_duplicates", "false") or "false").lower() == "true"
+        reset_index = (instance.properties.get("reset_index", "true") or "true").lower() == "true"
+        keep_source = (instance.properties.get("keep_source", "false") or "false").lower() == "true"
+        source_column = (instance.properties.get("source_column", "_source") or "_source").strip()
+
+        # Validate schemas and align columns
+        base_payload = payloads[0]
+        base_df: pd.DataFrame = base_payload["data"]
+        base_target = base_payload.get("target")
+        if base_target and base_target not in base_df.columns:
+            raise ValueError(f"Target column '{base_target}' not found in base dataset")
+
+        # Determine feature columns order
+        if base_target and base_target in base_df.columns:
+            base_feature_cols = [c for c in base_df.columns if c != base_target]
+            ordered_cols = base_feature_cols + [base_target]
+        else:
+            base_feature_cols = list(base_df.columns)
+            ordered_cols = list(base_df.columns)
+
+        dfs: list[pd.DataFrame] = []
+        dataset_names: list[str] = []
+        preprocessors: list = []
+        for idx, payload in enumerate(payloads, start=1):
+            df: pd.DataFrame = payload["data"]
+            target = payload.get("target")
+
+            if base_target or target:
+                if base_target != target:
+                    raise ValueError("Combine Datasets requires the same target column in all inputs")
+                if target and target not in df.columns:
+                    raise ValueError(f"Target column '{target}' not found in dataset {idx}")
+
+            # Feature columns check
+            if target and target in df.columns:
+                feature_cols = [c for c in df.columns if c != target]
+            else:
+                feature_cols = list(df.columns)
+
+            if set(feature_cols) != set(base_feature_cols):
+                raise ValueError("Combine Datasets requires identical feature columns across inputs")
+
+            # Align column order to base
+            df_aligned = df.copy()
+            df_aligned = df_aligned[ordered_cols]
+
+            if keep_source:
+                if not source_column:
+                    raise ValueError("Source column name cannot be empty")
+                if source_column in df_aligned.columns:
+                    raise ValueError(f"Source column '{source_column}' already exists in dataset {idx}")
+                name = payload.get("dataset_name") or f"Dataset{idx}"
+                df_aligned[source_column] = name
+                dataset_names.append(str(name))
+            else:
+                dataset_names.append(payload.get("dataset_name") or f"Dataset{idx}")
+
+            if isinstance(payload.get("preprocessors"), list):
+                preprocessors.extend(payload.get("preprocessors"))
+
+            dfs.append(df_aligned)
+
+        combined = pd.concat(dfs, ignore_index=reset_index)
+
+        if drop_duplicates:
+            combined = combined.drop_duplicates()
+            if reset_index:
+                combined = combined.reset_index(drop=True)
+
+        # Shuffle rows (strength controls fraction of rows shuffled)
+        if shuffle and shuffle_strength > 0 and len(combined) > 1:
+            rng = np.random.default_rng(random_seed)
+            n = len(combined)
+            if shuffle_strength >= 1.0:
+                order = rng.permutation(n)
+            else:
+                k = max(1, int(n * shuffle_strength))
+                subset = rng.choice(n, size=k, replace=False)
+                shuffled_subset = rng.permutation(subset)
+                order = np.arange(n)
+                order[subset] = shuffled_subset
+            combined = combined.iloc[order]
+            if reset_index:
+                combined = combined.reset_index(drop=True)
+
+        return NodeExecutionResult(
+            outputs={
+                "dataframe": {
+                    "data": combined,
+                    "target": base_target,
+                    "problem_type": base_payload.get("problem_type"),
+                    "dataset_id": None,
+                    "dataset_name": "Combined(" + ", ".join(dataset_names) + ")",
+                    "raw_schema": base_payload.get("raw_schema"),
+                    "preprocessors": preprocessors or base_payload.get("preprocessors", []),
+                }
+            }
+        )
+
     def _exec_scaler(self, inputs: Dict[str, Any]) -> NodeExecutionResult:
         train_payload = inputs.get("train")
         test_payload = inputs.get("test")
@@ -2451,6 +3432,7 @@ class PipelineExecutor:
         )
 
     def _exec_balancer(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Balance classes using train data only. Leakage-free: fit_resample is applied only to train; test is not used."""
         train_payload = inputs.get("train")
         if train_payload is None:
             raise ValueError("Data Balancer requires train input")
@@ -2475,6 +3457,12 @@ class PipelineExecutor:
             if X is None or y is None:
                 raise ValueError(f"{method.upper()} requires both features and labels. Please select Target Column in this node.")
             
+            # Initialize resampler based on method (lazy import to avoid importing
+            # all imblearn samplers at module import time)
+            from imblearn.over_sampling import SMOTE, RandomOverSampler, ADASYN, BorderlineSMOTE
+            from imblearn.under_sampling import RandomUnderSampler, EditedNearestNeighbours, TomekLinks
+            from imblearn.combine import SMOTETomek, SMOTEENN
+
             # Initialize resampler based on method
             resampler = None
             
@@ -2801,6 +3789,8 @@ class PipelineExecutor:
             predictions_gpu = model.predict(X_test_gpu)
             predictions = self._convert_to_cpu(predictions_gpu)
         else:
+            # Lazy-import sklearn SVC/SVR only when an SVM node executes
+            from sklearn.svm import SVC, SVR
             if problem_type == "regression":
                 model = SVR(kernel=kernel, C=c, gamma=gamma)
             else:
@@ -3507,11 +4497,105 @@ class PipelineExecutor:
             hidden_layers.append(int(instance.properties.get(key, str(default_val)) or default_val))
         if not hidden_layers:
             hidden_layers = self._parse_layers_spec(instance.properties.get("layers"))
+        # DL extension contract: type, output_semantics, supports_mask (see docs/DL_NODE_CONTRACT.md)
         return NodeExecutionResult(
             outputs={
                 "architecture": {
+                    "type": "mlp",
+                    "output_semantics": "flat",
+                    "supports_mask": False,
                     "hidden_layers": hidden_layers,
                     "layers": hidden_layers,
+                }
+            }
+        )
+
+    def _exec_dl_cnn_architecture(self, instance: NodeInstance) -> NodeExecutionResult:
+        """Output architecture spec with type=cnn, conv_blocks, fc_layers (see docs/CNN_ARCHITECTURE_AND_IMAGE_DATA.md)."""
+        num_blocks = int(instance.properties.get("num_conv_blocks", "3") or 3)
+        num_blocks = max(1, min(6, num_blocks))
+        conv_blocks: List[Dict[str, int]] = []
+        for i in range(1, num_blocks + 1):
+            ch = int(instance.properties.get(f"block{i}_channels", "32") or 32)
+            k = int(instance.properties.get(f"block{i}_kernel", "3") or 3)
+            p = int(instance.properties.get(f"block{i}_pool", "2") or 2)
+            conv_blocks.append({"out_channels": ch, "kernel_size": k, "pool_size": p})
+        num_fc = int(instance.properties.get("num_fc_layers", "2") or 2)
+        num_fc = max(0, min(4, num_fc))
+        fc_layers: List[int] = []
+        for i in range(1, num_fc + 1):
+            n = int(instance.properties.get(f"fc{i}_neurons", "128") or 128)
+            fc_layers.append(n)
+        return NodeExecutionResult(
+            outputs={
+                "architecture": {
+                    "type": "cnn",
+                    "output_semantics": "flat",
+                    "supports_mask": False,
+                    "input_semantics": "spatial",
+                    "conv_blocks": conv_blocks,
+                    "fc_layers": fc_layers,
+                }
+            }
+        )
+
+    def _exec_image_dataset(self, instance: NodeInstance) -> NodeExecutionResult:
+        """Load image paths and labels from folder (class per subdir) or CSV; output dataframe payload with image_mode metadata."""
+        import os
+        source = (instance.properties.get("source") or "folder").strip().lower()
+        image_height = int(instance.properties.get("image_height", "64") or 64)
+        image_width = int(instance.properties.get("image_width", "64") or 64)
+        channels = int(instance.properties.get("channels", "3") or 3)
+        paths: List[str] = []
+        labels: List[str] = []
+        if source == "csv":
+            csv_path = (instance.properties.get("csv_path") or "").strip()
+            path_col = (instance.properties.get("path_column") or "path").strip()
+            label_col = (instance.properties.get("label_column") or "label").strip()
+            if not csv_path or not os.path.isfile(csv_path):
+                raise ValueError("Image Dataset (CSV): CSV Path must point to an existing file")
+            df_csv = pd.read_csv(csv_path)
+            if path_col not in df_csv.columns:
+                raise ValueError(f"Image Dataset (CSV): Path column '{path_col}' not found. Columns: {list(df_csv.columns)}")
+            if label_col not in df_csv.columns:
+                raise ValueError(f"Image Dataset (CSV): Label column '{label_col}' not found. Columns: {list(df_csv.columns)}")
+            for _, row in df_csv.iterrows():
+                p = str(row[path_col]).strip()
+                if p and os.path.isfile(p):
+                    paths.append(os.path.abspath(p))
+                    labels.append(str(row[label_col]))
+        else:
+            folder_path = (instance.properties.get("folder_path") or "").strip()
+            if not folder_path or not os.path.isdir(folder_path):
+                raise ValueError("Image Dataset (Folder): Folder Path must be an existing directory")
+            root = os.path.abspath(folder_path)
+            exts = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
+            for class_name in sorted(os.listdir(root)):
+                subdir = os.path.join(root, class_name)
+                if not os.path.isdir(subdir):
+                    continue
+                for fname in os.listdir(subdir):
+                    ext = os.path.splitext(fname)[1].lower()
+                    if ext not in exts:
+                        continue
+                    paths.append(os.path.join(subdir, fname))
+                    labels.append(class_name)
+        if not paths:
+            raise ValueError("Image Dataset: No images found. Check folder path or CSV path/label columns.")
+        df = pd.DataFrame({"path": paths, "label": labels})
+        num_classes = int(len(pd.Series(labels).unique()))
+        return NodeExecutionResult(
+            outputs={
+                "dataframe": {
+                    "data": df,
+                    "target": "label",
+                    "problem_type": "classification",
+                    "image_mode": True,
+                    "image_size": (image_height, image_width),
+                    "channels": channels,
+                    "num_classes": num_classes,
+                    "raw_schema": [{"name": "path", "kind": "categorical", "dtype": "str"}, {"name": "label", "kind": "categorical", "dtype": "str"}],
+                    "preprocessors": [],
                 }
             }
         )
@@ -3524,10 +4608,16 @@ class PipelineExecutor:
         # Get the dataframe to validate
         df_or_X = train_payload.get("X") if "X" in train_payload else train_payload.get("data")
         
-        # Early validation: Check for non-numeric columns (DL requires all numeric features)
-        if hasattr(df_or_X, 'select_dtypes'):
+        arch = inputs.get("architecture") or {}
+        arch_type = (arch.get("type") or "mlp").strip().lower() or "mlp"
+        if arch_type not in ("mlp", "cnn"):
+            raise ValueError(
+                f"Activation Config supports 'mlp' and 'cnn' only. Got '{arch.get('type')}'."
+            )
+
+        # Early validation: Check for non-numeric columns (MLP requires all numeric; CNN uses image paths)
+        if arch_type == "mlp" and hasattr(df_or_X, 'select_dtypes'):
             object_cols = df_or_X.select_dtypes(include=['object', 'category']).columns.tolist()
-            # Exclude target column from check (will be handled separately)
             target_cols_raw = instance.properties.get("target_columns", "[]")
             target_col = (instance.properties.get("target_column") or "").strip()
             try:
@@ -3536,19 +4626,18 @@ class PipelineExecutor:
                 target_cols = []
             if target_col and target_col not in target_cols:
                 target_cols.append(target_col)
-            
-            # Filter out target columns from object columns check
             non_target_object_cols = [c for c in object_cols if c not in target_cols]
-            
             if non_target_object_cols:
                 raise ValueError(
-                    f"Deep Learning requires all features to be numeric. "
-                    f"The following columns have non-numeric (object/string) dtype: {non_target_object_cols}. "
-                    f"Please add a 'Categorical Feature Encoding' node before this node to encode these columns, "
-                    f"or use 'Drop Columns' to remove them."
+                    f"Deep Learning (MLP) requires all features to be numeric. "
+                    f"Non-numeric columns: {non_target_object_cols}. "
+                    f"Use 'Categorical Feature Encoding' or 'Drop Columns'."
                 )
 
-        arch = inputs.get("architecture") or {}
+        # CNN path: require image data (path column or image_mode payload)
+        if arch_type == "cnn":
+            return self._exec_dl_activation_config_cnn(instance, inputs, arch, train_payload)
+
         hidden_layers = arch.get("hidden_layers") or self._parse_layers_spec(arch.get("layers"))
         if not hidden_layers:
             hidden_layers = [32]  # Default matching schema
@@ -3587,6 +4676,13 @@ class PipelineExecutor:
                     input_dim = int(df_or_X.shape[1])
             except Exception:
                 input_dim = 0
+        # Architecture/data compatibility: MLP requires positive input dimension from data
+        if input_dim <= 0:
+            raise ValueError(
+                "Data has no feature columns or could not infer input dimension. "
+                "Activation Config requires numeric features for MLP. "
+                "Ensure the training input has at least one feature column and target columns are excluded from the feature set."
+            )
 
         output_dim = 0
         output_activation = "linear"
@@ -3673,6 +4769,201 @@ class PipelineExecutor:
             }
         )
 
+    def _exec_dl_activation_config_cnn(
+        self, instance: NodeInstance, inputs: Dict[str, Any], arch: Dict[str, Any], train_payload: Dict[str, Any]
+    ) -> NodeExecutionResult:
+        """Build model_graph for CNN: image paths or in-memory flattened images (e.g. MNIST) + labels, input_shape, conv_blocks, fc_layers."""
+        df_or_X = train_payload.get("X") if "X" in train_payload else train_payload.get("data")
+        path_col = None
+        if hasattr(df_or_X, "columns"):
+            for c in ("path", "image_path"):
+                if c in df_or_X.columns:
+                    path_col = c
+                    break
+        image_mode = train_payload.get("image_mode") is True
+        if not image_mode and path_col is None:
+            raise ValueError(
+                "CNN Activation Config requires image data: connect 'Image Dataset' -> 'Train/Test Split' -> this node, "
+                "or use Preloaded Dataset (DL) with MNIST (image_mode is set automatically)."
+            )
+        image_size = train_payload.get("image_size", (64, 64))
+        if isinstance(image_size, (list, tuple)) and len(image_size) >= 2:
+            h, w = int(image_size[0]), int(image_size[1])
+        else:
+            h, w = 64, 64
+        channels = int(train_payload.get("channels", 3) or 3)
+        input_shape = (channels, h, w)
+
+        target_type = instance.properties.get("target_type", "multiclass_classification")
+        target_column = (instance.properties.get("target_column") or "target").strip()
+        target_columns_raw = instance.properties.get("target_columns", "[]")
+        try:
+            target_columns = json.loads(target_columns_raw) if isinstance(target_columns_raw, str) else target_columns_raw
+        except Exception:
+            target_columns = []
+        if not target_columns and target_column:
+            target_columns = [target_column]
+        if not target_columns:
+            target_columns = ["label"]
+        targets = [str(c) for c in target_columns if str(c).strip()]
+
+        y_train = train_payload.get("y")
+        if y_train is None and hasattr(df_or_X, "columns"):
+            try:
+                y_train = df_or_X[targets[0]] if len(targets) == 1 else df_or_X[targets].values
+            except Exception:
+                y_train = None
+        if y_train is None:
+            raise ValueError("CNN Activation Config: could not get labels from train payload (need 'y' or target column).")
+
+        num_classes = train_payload.get("num_classes")
+        if num_classes is not None:
+            output_dim = int(num_classes)
+        else:
+            try:
+                output_dim = int(len(np.unique(np.asarray(y_train))))
+            except Exception:
+                output_dim = 2
+        output_dim = max(1, output_dim)
+        output_activation = "softmax" if output_dim > 1 else "sigmoid"
+        loss_function = "cross_entropy" if output_dim > 1 else "binary_crossentropy"
+
+        image_paths_train = []
+        X_train_images = None
+        if path_col and hasattr(df_or_X, "__getitem__"):
+            image_paths_train = df_or_X[path_col].astype(str).tolist()
+        elif image_mode and path_col is None:
+            # In-memory flattened images (e.g. built-in MNIST: 784 = 28*28*1)
+            expected_flat = h * w * channels
+            if hasattr(df_or_X, "columns"):
+                feature_cols = [c for c in df_or_X.columns if c not in targets]
+                X_flat = df_or_X[feature_cols].to_numpy(dtype=np.float32) if hasattr(df_or_X, "to_numpy") else np.array(df_or_X[feature_cols], dtype=np.float32)
+            else:
+                X_flat = np.asarray(df_or_X, dtype=np.float32)
+            if X_flat.ndim == 2 and X_flat.shape[1] == expected_flat:
+                # Reshape (N, H*W*C) -> (N, H, W, C), then training will use (N, C, H, W)
+                X_train_images = X_flat.reshape(-1, h, w, channels)
+                # Normalize to [0,1] like path-based loader
+                if X_train_images.max() > 1.0:
+                    X_train_images = X_train_images / 255.0
+            if X_train_images is None:
+                raise ValueError(
+                    f"CNN with image_mode and no path column expects flattened pixel data of size {expected_flat} "
+                    f"(image_size={h}x{w}, channels={channels}). Got shape {getattr(X_flat, 'shape', '?')}. "
+                    "Use Preloaded Dataset (DL) with MNIST or Image Dataset with path column."
+                )
+
+        path_col = path_col or "path"
+        if not image_paths_train and X_train_images is None:
+            image_paths_train = []
+
+        conv_blocks = arch.get("conv_blocks") or [{"out_channels": 32, "kernel_size": 3, "pool_size": 2}]
+        fc_layers = arch.get("fc_layers") or [128, 64]
+
+        out = {
+            "type": "cnn",
+            "input_shape": input_shape,
+            "conv_blocks": conv_blocks,
+            "fc_layers": fc_layers,
+            "output_dim": output_dim,
+            "problem_type": "classification",
+            "target_type": target_type,
+            "target_columns": targets,
+            "target_column": targets[0] if targets else "label",
+            "output_activation": output_activation,
+            "loss_function": loss_function,
+            "image_paths_train": image_paths_train if image_paths_train else [],
+            "y_train": y_train,
+            "image_size": (h, w),
+            "channels": channels,
+            "dataset_id": train_payload.get("dataset_id"),
+            "dataset_name": train_payload.get("dataset_name"),
+        }
+        if X_train_images is not None:
+            out["X_train_images"] = X_train_images
+        return NodeExecutionResult(outputs={"model_graph": out})
+
+    def _exec_dl_init_regularization_cnn(
+        self, instance: NodeInstance, inputs: Dict[str, Any], model_graph: Dict[str, Any]
+    ) -> NodeExecutionResult:
+        """Build PyTorch CNN from model_graph (input_shape, conv_blocks, fc_layers, output_dim)."""
+        try:
+            import torch.nn as nn
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("PyTorch is required for DL execution. Please install torch.") from exc
+
+        input_shape = model_graph.get("input_shape", (3, 64, 64))
+        if isinstance(input_shape, (list, tuple)) and len(input_shape) >= 3:
+            in_c, in_h, in_w = int(input_shape[0]), int(input_shape[1]), int(input_shape[2])
+        else:
+            in_c, in_h, in_w = 3, 64, 64
+        conv_blocks = model_graph.get("conv_blocks") or [{"out_channels": 32, "kernel_size": 3, "pool_size": 2}]
+        fc_layers = model_graph.get("fc_layers") or [128, 64]
+        output_dim = int(model_graph.get("output_dim", 2) or 2)
+
+        init_reg = {
+            "initializer": instance.properties.get("initializer", "xavier"),
+            "dropout_rate": float(instance.properties.get("dropout_rate", "0.0") or 0.0),
+            "batch_norm": (instance.properties.get("batch_norm", "false") == "true"),
+            "l1": float(instance.properties.get("l1", "0.0") or 0.0),
+            "l2": float(instance.properties.get("l2", "0.0") or 0.0),
+        }
+        dropout_rate = float(init_reg.get("dropout_rate", 0.0) or 0.0)
+        use_bn = bool(init_reg.get("batch_norm", False))
+
+        modules: List[nn.Module] = []
+        c, h, w = in_c, in_h, in_w
+        for i, blk in enumerate(conv_blocks):
+            out_ch = int(blk.get("out_channels", 32))
+            k = int(blk.get("kernel_size", 3))
+            pool = int(blk.get("pool_size", 2))
+            modules.append(nn.Conv2d(c, out_ch, kernel_size=k, padding=k // 2))
+            if use_bn:
+                modules.append(nn.BatchNorm2d(out_ch))
+            modules.append(nn.ReLU(inplace=True))
+            if dropout_rate > 0:
+                modules.append(nn.Dropout2d(dropout_rate))
+            modules.append(nn.MaxPool2d(pool))
+            c = out_ch
+            h, w = max(1, h // pool), max(1, w // pool)
+
+        modules.append(nn.Flatten())
+        flat_dim = c * h * w
+        for fc_size in fc_layers:
+            fc_size = int(fc_size)
+            modules.append(nn.Linear(flat_dim, fc_size))
+            modules.append(nn.ReLU(inplace=True))
+            if dropout_rate > 0:
+                modules.append(nn.Dropout(dropout_rate))
+            flat_dim = fc_size
+        modules.append(nn.Linear(flat_dim, output_dim))
+
+        model = nn.Sequential(*modules)
+        initializer = (init_reg.get("initializer") or "xavier").lower()
+        for m in model.modules():
+            if isinstance(m, (nn.Linear, nn.Conv2d)):
+                if initializer == "he":
+                    nn.init.kaiming_uniform_(m.weight, mode="fan_in", nonlinearity="relu")
+                elif initializer == "normal":
+                    nn.init.normal_(m.weight, mean=0.0, std=0.02)
+                else:
+                    if isinstance(m, nn.Linear):
+                        nn.init.xavier_uniform_(m.weight)
+                    else:
+                        nn.init.kaiming_uniform_(m.weight, mode="fan_in", nonlinearity="relu")
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0.0)
+
+        return NodeExecutionResult(
+            outputs={
+                "initialized_model": {
+                    "model": model,
+                    "model_graph": model_graph,
+                    "init_regularization": init_reg,
+                }
+            }
+        )
+
     def _exec_dl_init_regularization(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         try:
             import torch.nn as nn
@@ -3680,6 +4971,11 @@ class PipelineExecutor:
             raise ValueError("PyTorch is required for DL execution. Please install torch.") from exc
 
         model_graph = inputs.get("model_graph") or {}
+        arch_type = (model_graph.get("type") or "mlp").strip().lower()
+
+        if arch_type == "cnn":
+            return self._exec_dl_init_regularization_cnn(instance, inputs, model_graph)
+
         hidden_layers = self._parse_layers_spec(model_graph.get("hidden_layers") or model_graph.get("layers"))
         input_dim = int(model_graph.get("input_dim", 0) or 0)
         output_dim = int(model_graph.get("output_dim", 0) or 0)
@@ -3733,9 +5029,12 @@ class PipelineExecutor:
             prev_dim = size
 
         layers_modules.append(nn.Linear(prev_dim, output_dim))
-        if loss_function not in ("cross_entropy", "binary_crossentropy"):
-            if output_activation and output_activation != "linear":
-                layers_modules.append(activation_module(output_activation))
+        if (
+            loss_function not in ("cross_entropy", "binary_crossentropy")
+            and output_activation
+            and output_activation != "linear"
+        ):
+            layers_modules.append(activation_module(output_activation))
 
         model = nn.Sequential(*layers_modules)
 
@@ -3788,8 +5087,16 @@ class PipelineExecutor:
         # Extract train data from model_graph (embedded by Activation Config)
         X_train = model_graph.get("X_train")
         y_train = model_graph.get("y_train")
-        if X_train is None:
+        image_paths_train = model_graph.get("image_paths_train")
+        X_train_images = model_graph.get("X_train_images")  # in-memory flattened CNN (e.g. MNIST)
+        is_cnn_path = bool(
+            (image_paths_train and isinstance(image_paths_train, (list, tuple)) and len(image_paths_train) > 0)
+            or (X_train_images is not None)
+        )
+        if X_train is None and not is_cnn_path:
             raise ValueError("Training data not found in model spec. Ensure Activation Config is connected properly.")
+        if is_cnn_path:
+            y_train = model_graph.get("y_train")
 
         target_columns = model_graph.get("target_columns") or []
         target_column = model_graph.get("target_column") or ""
@@ -3802,8 +5109,10 @@ class PipelineExecutor:
 
         input_dim = int(model_graph.get("input_dim", 0) or 0)
         output_dim = int(model_graph.get("output_dim", 0) or 0)
-        if input_dim <= 0 or output_dim <= 0:
+        if not is_cnn_path and (input_dim <= 0 or output_dim <= 0):
             raise ValueError("Activation Config must infer valid input/output dimensions before training")
+        if is_cnn_path and output_dim <= 0:
+            output_dim = int(model_graph.get("output_dim", 2) or 2)
 
         cm = get_global_config_manager()
         power = (cm.get_power_profile() or "default") if cm else "default"
@@ -3918,11 +5227,112 @@ class PipelineExecutor:
         else:
             criterion = nn.MSELoss()
 
-        # Convert to numpy arrays
-        X_train_np = X_train.to_numpy() if hasattr(X_train, "to_numpy") else np.array(X_train)
-        X_test_np = X_test.to_numpy() if hasattr(X_test, "to_numpy") else np.array(X_test)
-        y_train_np = y_train.to_numpy() if hasattr(y_train, "to_numpy") else np.array(y_train)
-        y_test_np = y_test.to_numpy() if hasattr(y_test, "to_numpy") else np.array(y_test)
+        # CNN path: build path-based or in-memory Dataset and DataLoader; encode labels
+        if is_cnn_path:
+            image_size = model_graph.get("image_size", (64, 64))
+            if isinstance(image_size, (list, tuple)) and len(image_size) >= 2:
+                img_h, img_w = int(image_size[0]), int(image_size[1])
+            else:
+                img_h, img_w = 64, 64
+            channels = int(model_graph.get("channels", 3) or 3)
+            y_train_np = np.array(y_train).ravel() if not hasattr(y_train, "to_numpy") else np.array(y_train).ravel()
+            y_test_np = y_test.to_numpy().ravel() if hasattr(y_test, "to_numpy") else np.array(y_test).ravel()
+            if problem_type == "classification" and not np.issubdtype(y_train_np.dtype, np.number):
+                from sklearn.preprocessing import LabelEncoder
+                le = LabelEncoder()
+                y_train_np = le.fit_transform(y_train_np)
+                y_test_np = le.transform(y_test_np)
+            batch_size = int(instance.properties.get("batch_size", "32") or 32)
+
+            if X_train_images is not None:
+                # In-memory CNN (e.g. built-in MNIST): X_train_images is (N, H, W, C) float32 [0,1]
+                # PyTorch expects (N, C, H, W)
+                X_tr = torch.from_numpy(np.ascontiguousarray(X_train_images)).permute(0, 3, 1, 2)
+                y_tr = torch.tensor(y_train_np, dtype=torch.long if output_dim > 1 else torch.float32)
+                train_ds = torch.utils.data.TensorDataset(X_tr, y_tr)
+                loader = torch.utils.data.DataLoader(
+                    train_ds, batch_size=max(1, batch_size), shuffle=True,
+                    num_workers=num_workers, pin_memory=pin_memory,
+                )
+                def _build_loader(bs: int) -> Any:
+                    return torch.utils.data.DataLoader(
+                        train_ds, batch_size=max(1, int(bs)), shuffle=True,
+                        num_workers=num_workers, pin_memory=pin_memory,
+                    )
+                # Build test set from test_payload (same flattened image format)
+                X_test_images = None
+                if test_payload.get("image_mode") is True and X_test is not None:
+                    target_cols = target_col if isinstance(target_col, list) else [target_col]
+                    if hasattr(X_test, "columns"):
+                        feature_cols = [c for c in X_test.columns if c not in target_cols]
+                        X_flat = np.array(X_test[feature_cols], dtype=np.float32)
+                    else:
+                        X_flat = np.asarray(X_test, dtype=np.float32)
+                    expected_flat = img_h * img_w * channels
+                    if X_flat.ndim == 2 and X_flat.shape[1] == expected_flat:
+                        X_test_images = X_flat.reshape(-1, img_h, img_w, channels)
+                        if X_test_images.max() > 1.0:
+                            X_test_images = X_test_images / 255.0
+                if X_test_images is not None:
+                    X_te = torch.from_numpy(np.ascontiguousarray(X_test_images)).permute(0, 3, 1, 2)
+                    y_te = torch.tensor(y_test_np, dtype=torch.long if output_dim > 1 else torch.float32)
+                    test_ds = torch.utils.data.TensorDataset(X_te, y_te)
+                    test_loader = torch.utils.data.DataLoader(test_ds, batch_size=max(1, batch_size), shuffle=False)
+                else:
+                    test_loader = None
+                X_test_tensor = None
+                y_test_tensor = None
+            else:
+                try:
+                    from PIL import Image
+                except ImportError:
+                    raise ValueError("CNN image loading requires Pillow. Install with: pip install Pillow")
+                class _PathImageDataset(torch.utils.data.Dataset):
+                    def __init__(self, paths: List[str], labels: np.ndarray, h: int, w: int, c: int):
+                        self.paths = paths
+                        self.labels = labels
+                        self.h, self.w, self.c = h, w, c
+                    def __len__(self):
+                        return len(self.paths)
+                    def __getitem__(self, i):
+                        img = Image.open(self.paths[i]).convert("RGB" if self.c >= 3 else "L")
+                        img = img.resize((self.w, self.h), getattr(Image, "Resampling", getattr(Image, "LANCZOS", Image.BICUBIC)))
+                        arr = np.array(img)
+                        if arr.ndim == 2:
+                            arr = arr[:, :, np.newaxis]
+                        if arr.shape[2] != self.c:
+                            arr = arr[:, :, :self.c] if arr.shape[2] >= self.c else np.repeat(arr, self.c, axis=2)
+                        arr = arr.astype(np.float32) / 255.0
+                        t = torch.from_numpy(arr).permute(2, 0, 1)
+                        return t, torch.tensor(self.labels[i], dtype=torch.long if output_dim > 1 else torch.float32)
+                train_ds = _PathImageDataset(image_paths_train, y_train_np, img_h, img_w, channels)
+                loader = torch.utils.data.DataLoader(
+                    train_ds, batch_size=max(1, batch_size), shuffle=True,
+                    num_workers=num_workers, pin_memory=pin_memory,
+                )
+                def _build_loader(bs: int) -> Any:
+                    return torch.utils.data.DataLoader(
+                        train_ds, batch_size=max(1, int(bs)), shuffle=True,
+                        num_workers=num_workers, pin_memory=pin_memory,
+                    )
+                image_paths_test = None
+                if hasattr(X_test, "columns") and ("path" in X_test.columns or "image_path" in X_test.columns):
+                    path_col_test = "path" if "path" in X_test.columns else "image_path"
+                    image_paths_test = X_test[path_col_test].astype(str).tolist()
+                if image_paths_test:
+                    test_ds = _PathImageDataset(image_paths_test, y_test_np, img_h, img_w, channels)
+                    test_loader = torch.utils.data.DataLoader(test_ds, batch_size=max(1, batch_size), shuffle=False)
+                else:
+                    test_loader = None
+                X_test_tensor = None
+                y_test_tensor = None
+            current_batch_size = batch_size
+        else:
+            # Convert to numpy arrays (MLP / tensor path)
+            X_train_np = X_train.to_numpy() if hasattr(X_train, "to_numpy") else np.array(X_train)
+            X_test_np = X_test.to_numpy() if hasattr(X_test, "to_numpy") else np.array(X_test)
+            y_train_np = y_train.to_numpy() if hasattr(y_train, "to_numpy") else np.array(y_train)
+            y_test_np = y_test.to_numpy() if hasattr(y_test, "to_numpy") else np.array(y_test)
 
         # Ensure y_train / y_test are 1D (or 2D for multilabel). Reject scalars (shape ()) to avoid
         # "y should be a 1d array, got an array of shape ()" from sklearn/torch (e.g. after Data Cleaner).
@@ -3947,12 +5357,13 @@ class PipelineExecutor:
                     )
             return np.atleast_1d(y).flatten()
 
-        multilabel = target_type == "multilabel_classification"
-        y_train_np = _ensure_y_shape(y_train_np, "y_train", multilabel)
-        y_test_np = _ensure_y_shape(y_test_np, "y_test", multilabel)
+        if not is_cnn_path:
+            multilabel = target_type == "multilabel_classification"
+            y_train_np = _ensure_y_shape(y_train_np, "y_train", multilabel)
+            y_test_np = _ensure_y_shape(y_test_np, "y_test", multilabel)
 
-        # Check for object dtype columns that can't be converted to tensors
-        if X_train_np.dtype == np.object_:
+        # Check for object dtype columns that can't be converted to tensors (MLP path only)
+        if not is_cnn_path and X_train_np.dtype == np.object_:
             # Try to identify which columns are problematic
             if hasattr(X_train, 'columns'):
                 object_cols = X_train.select_dtypes(include=['object']).columns.tolist()
@@ -3972,72 +5383,76 @@ class PipelineExecutor:
                     f"Original error: {e}"
                 ) from e
         
-        if X_test_np.dtype == np.object_:
-            try:
-                X_test_np = X_test_np.astype(np.float64)
-            except (ValueError, TypeError) as e:
-                raise ValueError(
-                    f"Cannot convert test data to numeric format. "
-                    "Ensure all categorical columns are encoded. "
-                    f"Original error: {e}"
-                ) from e
-
-        if problem_type == "classification" and y_train_np is not None:
-            if target_type == "multilabel_classification":
-                pass
-            elif not np.issubdtype(y_train_np.dtype, np.number):
-                from sklearn.preprocessing import LabelEncoder
-                encoder = LabelEncoder()
-                y_train_np = encoder.fit_transform(y_train_np)
-                y_test_np = encoder.transform(y_test_np)
-                inferred_classes = int(len(encoder.classes_))
-                if output_dim != inferred_classes:
+            if X_test_np.dtype == np.object_:
+                try:
+                    X_test_np = X_test_np.astype(np.float64)
+                except (ValueError, TypeError) as e:
                     raise ValueError(
-                        f"Output neurons ({output_dim}) do not match class count ({inferred_classes}). "
-                        "Update target type or dataset."
-                    )
+                        f"Cannot convert test data to numeric format. "
+                        "Ensure all categorical columns are encoded. "
+                        f"Original error: {e}"
+                    ) from e
 
-        # Keep train data on CPU; DataLoader pins only CPU tensors. Move batches to device in the loop.
-        X_train_tensor = torch.tensor(X_train_np, dtype=torch.float32)
-        X_test_tensor = torch.tensor(X_test_np, dtype=torch.float32)
+            if problem_type == "classification" and y_train_np is not None:
+                if target_type == "multilabel_classification":
+                    pass
+                elif not np.issubdtype(y_train_np.dtype, np.number):
+                    from sklearn.preprocessing import LabelEncoder
+                    encoder = LabelEncoder()
+                    y_train_np = encoder.fit_transform(y_train_np)
+                    y_test_np = encoder.transform(y_test_np)
+                    inferred_classes = int(len(encoder.classes_))
+                    if output_dim != inferred_classes:
+                        raise ValueError(
+                            f"Output neurons ({output_dim}) do not match class count ({inferred_classes}). "
+                            "Update target type or dataset."
+                        )
 
-        if problem_type == "classification":
-            if target_type == "multilabel_classification":
-                y_train_tensor = torch.tensor(y_train_np, dtype=torch.float32)
-            elif output_dim > 1:
-                y_train_tensor = torch.tensor(y_train_np, dtype=torch.long)
+            # Keep train data on CPU; DataLoader pins only CPU tensors. Move batches to device in the loop.
+            X_train_tensor = torch.tensor(X_train_np, dtype=torch.float32)
+            X_test_tensor = torch.tensor(X_test_np, dtype=torch.float32)
+
+            if problem_type == "classification":
+                if target_type == "multilabel_classification":
+                    y_train_tensor = torch.tensor(y_train_np, dtype=torch.float32)
+                elif output_dim > 1:
+                    y_train_tensor = torch.tensor(y_train_np, dtype=torch.long)
+                else:
+                    y_train_tensor = torch.tensor(y_train_np, dtype=torch.float32)
             else:
                 y_train_tensor = torch.tensor(y_train_np, dtype=torch.float32)
-        else:
-            y_train_tensor = torch.tensor(y_train_np, dtype=torch.float32)
+
+            batch_size = int(instance.properties.get("batch_size", "32") or 32)
+            epochs = int(instance.properties.get("epochs", "100") or 100)
+            dataset = torch.utils.data.TensorDataset(X_train_tensor, y_train_tensor)
+            def _build_loader(bs: int) -> Any:
+                return torch.utils.data.DataLoader(
+                    dataset,
+                    batch_size=max(1, int(bs)),
+                    shuffle=True,
+                    num_workers=num_workers,
+                    pin_memory=pin_memory,
+                )
+
+            loader = _build_loader(batch_size)
+            current_batch_size = batch_size
+
+            # Prepare validation tensors once (validation loss uses fixed test set)
+            y_test_tensor = None
+            if problem_type == "classification":
+                if target_type == "multilabel_classification":
+                    y_test_tensor = torch.tensor(y_test_np, dtype=torch.float32)
+                elif output_dim > 1:
+                    y_test_tensor = torch.tensor(y_test_np, dtype=torch.long)
+                else:
+                    y_test_tensor = torch.tensor(y_test_np, dtype=torch.float32)
+            else:
+                y_test_tensor = torch.tensor(y_test_np, dtype=torch.float32)
+
+            test_loader = None
 
         batch_size = int(instance.properties.get("batch_size", "32") or 32)
         epochs = int(instance.properties.get("epochs", "100") or 100)
-        dataset = torch.utils.data.TensorDataset(X_train_tensor, y_train_tensor)
-        def _build_loader(bs: int) -> Any:
-            return torch.utils.data.DataLoader(
-                dataset,
-                batch_size=max(1, int(bs)),
-                shuffle=True,
-                num_workers=num_workers,
-                pin_memory=pin_memory,
-            )
-
-        loader = _build_loader(batch_size)
-        current_batch_size = batch_size
-
-        # Prepare validation tensors once (validation loss uses fixed test set)
-        y_test_tensor = None
-        if problem_type == "classification":
-            if target_type == "multilabel_classification":
-                y_test_tensor = torch.tensor(y_test_np, dtype=torch.float32)
-            elif output_dim > 1:
-                y_test_tensor = torch.tensor(y_test_np, dtype=torch.long)
-            else:
-                y_test_tensor = torch.tensor(y_test_np, dtype=torch.float32)
-        else:
-            y_test_tensor = torch.tensor(y_test_np, dtype=torch.float32)
-
         device_key = "cuda" if device.type == "cuda" else "cpu"
         device_display = gpu_name if device.type == "cuda" else "CPU"
         if cm:
@@ -4067,6 +5482,11 @@ class PipelineExecutor:
         m_train_loss = TrainingLossMetricNode(bus=bus, enabled=_emit_train_loss, metric_id="training_loss")
         m_val_loss = ValidationLossMetricNode(bus=bus, every_n_steps=50, enabled=_emit_val_loss, metric_id="validation_loss")
         m_grad_norm = GradientNormMetricNode(bus=bus, enabled=_emit_grad_norm, metric_id="gradient_norm")
+
+        # Latest status for graph overlays (epoch, val loss, accuracy, lr, grad norm)
+        _last_val_loss: Optional[float] = None
+        _last_accuracy: Optional[float] = None
+        _last_grad_norm: Optional[float] = None
 
         # Mixed precision (optional; configured via live config; default OFF)
         use_amp = False
@@ -4236,6 +5656,7 @@ class PipelineExecutor:
                         loss.backward()
 
                     # Compute gradient norm metric (global L2) after backward, before clipping
+                    grad_norm = None
                     try:
                         total_sq = 0.0
                         for p in model.parameters():
@@ -4244,6 +5665,7 @@ class PipelineExecutor:
                             g = p.grad.detach()
                             total_sq += float(g.float().pow(2).sum().item())
                         grad_norm = float(total_sq ** 0.5) if total_sq > 0.0 else 0.0
+                        _last_grad_norm = grad_norm
                         m_grad_norm.on_step(step=global_step, context={"gradient_norm": grad_norm})
                     except Exception:
                         pass
@@ -4273,25 +5695,64 @@ class PipelineExecutor:
                     # Emit training loss every step
                     m_train_loss.on_step(step=global_step, context={"training_loss": float(loss.item())})
 
-                    # Emit validation loss every 50 steps using fixed test set
+                    # Emit validation loss every 50 steps using fixed test set; compute accuracy for overlay
                     if (global_step % 50) == 0:
                         try:
                             model.eval()
                             with torch.no_grad():
-                                X_test_dev = X_test_tensor.to(device, non_blocking=_nonblock)
-                                y_test_dev = y_test_tensor.to(device, non_blocking=_nonblock) if y_test_tensor is not None else None
-                                vpred = model(X_test_dev)
-                                if loss_name == "binary_crossentropy" and output_dim <= 1:
-                                    vpred = vpred.squeeze()
-                                if y_test_dev is not None:
-                                    vloss = criterion(vpred, y_test_dev).item()
-                                    m_val_loss.on_step(step=global_step, context={"validation_loss": float(vloss)})
+                                if is_cnn_path and test_loader is not None:
+                                    vloss_sum, vn, correct = 0.0, 0, 0
+                                    for xb, yb in test_loader:
+                                        xb = xb.to(device, non_blocking=_nonblock)
+                                        yb = yb.to(device, non_blocking=_nonblock)
+                                        vpred = model(xb)
+                                        if loss_name == "binary_crossentropy" and output_dim <= 1:
+                                            vpred = vpred.squeeze()
+                                        vloss_sum += criterion(vpred, yb).item() * xb.size(0)
+                                        if problem_type == "classification" and output_dim > 1:
+                                            correct += (vpred.argmax(dim=1) == yb).sum().item()
+                                        elif problem_type == "classification" and output_dim <= 1:
+                                            correct += ((vpred.squeeze() > 0).long() == yb.long()).sum().item()
+                                        vn += xb.size(0)
+                                    if vn > 0:
+                                        _last_val_loss = float(vloss_sum / vn)
+                                        _last_accuracy = float(correct / vn) if problem_type == "classification" else None
+                                        m_val_loss.on_step(step=global_step, context={"validation_loss": _last_val_loss})
+                                elif X_test_tensor is not None:
+                                    X_test_dev = X_test_tensor.to(device, non_blocking=_nonblock)
+                                    y_test_dev = y_test_tensor.to(device, non_blocking=_nonblock) if y_test_tensor is not None else None
+                                    vpred = model(X_test_dev)
+                                    if loss_name == "binary_crossentropy" and output_dim <= 1:
+                                        vpred = vpred.squeeze()
+                                    if y_test_dev is not None:
+                                        vloss = criterion(vpred, y_test_dev).item()
+                                        _last_val_loss = float(vloss)
+                                        if problem_type == "classification":
+                                            if output_dim > 1:
+                                                _last_accuracy = float((vpred.argmax(dim=1) == y_test_dev).float().mean().item())
+                                            else:
+                                                _last_accuracy = float(((vpred.squeeze() > 0).long() == y_test_dev.long()).float().mean().item())
+                                        else:
+                                            _last_accuracy = None
+                                        m_val_loss.on_step(step=global_step, context={"validation_loss": float(vloss)})
                             model.train()
                         except Exception:
                             try:
                                 model.train()
                             except Exception:
                                 pass
+
+                    # Status for graph overlays (epoch, step, losses, accuracy, lr, grad norm)
+                    current_lr = optimizer.param_groups[0]["lr"] if optimizer.param_groups else None
+                    bus.publish_status(
+                        step=global_step,
+                        epoch=epoch + 1,
+                        train_loss=float(loss.item()),
+                        val_loss=_last_val_loss,
+                        accuracy=_last_accuracy,
+                        lr=current_lr,
+                        grad_norm=_last_grad_norm,
+                    )
 
                 avg_loss = total_loss / max(len(loader), 1)
                 if hasattr(self, "_nn_training_callback") and self._nn_training_callback:
@@ -4309,8 +5770,15 @@ class PipelineExecutor:
 
             model.eval()
             with torch.no_grad():
-                X_test_dev = X_test_tensor.to(device, non_blocking=_nonblock)
-                preds = model(X_test_dev).cpu().numpy()
+                if is_cnn_path and test_loader is not None:
+                    pred_list = []
+                    for xb, _ in test_loader:
+                        xb = xb.to(device, non_blocking=_nonblock)
+                        pred_list.append(model(xb).cpu().numpy())
+                    preds = np.concatenate(pred_list, axis=0)
+                else:
+                    X_test_dev = X_test_tensor.to(device, non_blocking=_nonblock)
+                    preds = model(X_test_dev).cpu().numpy()
 
             if problem_type == "classification":
                 if target_type == "multilabel_classification":
@@ -4599,34 +6067,414 @@ class PipelineExecutor:
             print(f"Warning: Error applying smoothing ({smoothing_method}): {e}, using original data")
             return data
 
+    def _exec_render_plot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Collect plot_specs from inputs, register each with GraphManager, store graph_ids for Chart Renderer tab."""
+        specs = inputs.get("plot_spec")
+        if not specs or not isinstance(specs, list):
+            return NodeExecutionResult(outputs={})
+        if not self.graph_manager:
+            return NodeExecutionResult(outputs={})
+        graph_ids = []
+        for spec in specs:
+            if not isinstance(spec, dict) or not spec.get("plot_type"):
+                continue
+            title = spec.get("title", "Chart")
+            plot_type = spec.get("plot_type", "unknown")
+            node_id = spec.get("node_id", instance.node_id)
+            gid = self.graph_manager.add_widget_data(
+                spec,
+                node_id=node_id,
+                title=title,
+                plot_type=plot_type,
+                graph_id=None,
+                auto_open=False,
+            )
+            graph_ids.append(gid)
+        self.graph_manager.set_last_render_graph_ids(graph_ids)
+        return NodeExecutionResult(outputs={})
+
+    def _exec_histogram(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Compute histogram from dataframe column and output a plot_spec."""
+        from .plot_spec import make_spec
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Histogram requires dataframe input")
+        df: pd.DataFrame = payload["data"]
+        column = instance.properties.get("column", "").strip()
+        if not column or column not in df.columns:
+            raise ValueError("Histogram requires a valid numeric column selected")
+        try:
+            bins = int(instance.properties.get("bins", "30"))
+            bins = max(2, min(500, bins))
+        except (ValueError, TypeError):
+            bins = 30
+        density = instance.properties.get("density", "false").lower() == "true"
+        log_scale = instance.properties.get("log_scale", "false").lower() == "true"
+        cumulative = instance.properties.get("cumulative", "false").lower() == "true"
+        series = df[column].dropna()
+        if series.empty:
+            bin_edges = np.linspace(0, 1, bins + 1)
+            counts = np.zeros(bins)
+        else:
+            if log_scale:
+                series = series[series > 0]
+                if series.empty:
+                    bin_edges = np.linspace(0, 1, bins + 1)
+                    counts = np.zeros(bins)
+                else:
+                    bin_edges = np.logspace(
+                        np.log10(series.min()),
+                        np.log10(series.max()),
+                        bins + 1,
+                    )
+                    counts, _ = np.histogram(series, bins=bin_edges, density=density)
+            else:
+                counts, bin_edges = np.histogram(series, bins=bins, density=density)
+            if cumulative:
+                counts = np.cumsum(counts)
+        title = instance.properties.get("title", "") or f"Histogram: {column}"
+        bar_color = (instance.properties.get("bar_color") or "#4ec9b0").strip()
+        if not bar_color.startswith("#"):
+            bar_color = "#4ec9b0"
+        spec = make_spec(
+            plot_type="histogram",
+            title=title,
+            node_id=instance.node_id,
+            column=column,
+            bins=bins,
+            density=density,
+            log_scale=log_scale,
+            cumulative=cumulative,
+            bar_color=bar_color,
+            bin_edges=bin_edges.tolist(),
+            counts=counts.tolist(),
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
+
     def _exec_scatter_plot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        # Phase 2: charts no-op; no graph output (will be reimplemented in Python later).
-        return NodeExecutionResult(outputs={})
-
-    def _exec_roc_curve(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        # Phase 2: charts no-op; no graph output (will be reimplemented in Python later).
-        return NodeExecutionResult(outputs={})
-
-    def _exec_pr_curve(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        # Phase 2: charts no-op; no graph output (will be reimplemented in Python later).
-        return NodeExecutionResult(outputs={})
-
-    def _exec_confusion_matrix_plot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        # Phase 2: charts no-op; no graph output (will be reimplemented in Python later).
-        return NodeExecutionResult(outputs={})
+        """Build scatter plot_spec from dataframe and properties; output for Chart Renderer (Phase 3)."""
+        from .plot_spec import make_spec
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Scatter Plot requires dataframe input")
+        df: pd.DataFrame = payload["data"]
+        x_col = (instance.properties.get("x_column") or "").strip()
+        y_col = (instance.properties.get("y_column") or "").strip()
+        if not x_col or x_col not in df.columns:
+            raise ValueError("Scatter Plot requires a valid X column selected")
+        if not y_col or y_col not in df.columns:
+            raise ValueError("Scatter Plot requires a valid Y column selected")
+        color_by = (instance.properties.get("color_by") or "").strip()
+        title = (instance.properties.get("title") or "").strip() or f"Scatter: {x_col} vs {y_col}"
+        x_label = (instance.properties.get("x_label") or "").strip() or x_col
+        y_label = (instance.properties.get("y_label") or "").strip() or y_col
+        point_color = (instance.properties.get("point_color") or "#007acc").strip()
+        if not point_color.startswith("#"):
+            point_color = "#007acc"
+        try:
+            point_size = max(1, min(50, int(instance.properties.get("point_size") or "5")))
+        except (ValueError, TypeError):
+            point_size = 5
+        # Build aligned x, y (dropna for selected cols)
+        use_cols = [x_col, y_col]
+        if color_by and color_by in df.columns:
+            use_cols.append(color_by)
+        sub = df[use_cols].dropna()
+        if sub.empty:
+            x_vals = []
+            y_vals = []
+            colors = []
+        else:
+            x_vals = sub[x_col].tolist()
+            y_vals = sub[y_col].tolist()
+            if color_by and color_by in df.columns:
+                c_series = sub[color_by]
+                if pd.api.types.is_numeric_dtype(c_series):
+                    c_min, c_max = c_series.min(), c_series.max()
+                    if c_max > c_min:
+                        norm = (c_series - c_min) / (c_max - c_min)
+                    else:
+                        norm = pd.Series(0.5, index=c_series.index)
+                    # Simple colormap: blue -> cyan -> green (hex)
+                    def _frac_to_hex(t):
+                        t = max(0, min(1, float(t)))
+                        r = int(0 * (1 - t) + 0 * t)
+                        g = int(120 * (1 - t) + 255 * t)
+                        b = int(255 * (1 - t) + 150 * t)
+                        return f"#{r:02x}{g:02x}{b:02x}"
+                    colors = [_frac_to_hex(norm.iloc[i]) for i in range(len(norm))]
+                else:
+                    cats = c_series.astype(str).unique().tolist()
+                    palette = ["#007acc", "#4ec9b0", "#dcdcaa", "#ce9178", "#c586c0", "#569cd6"]
+                    colors = [palette[cats.index(c_series.astype(str).iloc[i]) % len(palette)] for i in range(len(c_series))]
+            else:
+                colors = [point_color] * len(x_vals)
+        spec = make_spec(
+            plot_type="scatter",
+            title=title,
+            node_id=instance.node_id,
+            x_column=x_col,
+            y_column=y_col,
+            x=x_vals,
+            y=y_vals,
+            colors=colors,
+            x_label=x_label,
+            y_label=y_label,
+            point_color=point_color,
+            point_size=point_size,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
 
     def _exec_feature_distribution(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        # Phase 2: charts no-op; no graph output (will be reimplemented in Python later).
-        return NodeExecutionResult(outputs={})
+        """Build feature distribution plot_spec (histogram or box for first selected numeric feature). Phase 6."""
+        import json as _json
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Feature Distribution requires dataframe input")
+        df: pd.DataFrame = payload["data"]
+        features_raw = instance.properties.get("features", "") or "[]"
+        try:
+            features_parsed = _json.loads(features_raw) if isinstance(features_raw, str) else features_raw
+        except _json.JSONDecodeError:
+            features_parsed = [str(features_raw).strip()] if str(features_raw).strip() else []
+        if not isinstance(features_parsed, list):
+            features_parsed = [features_parsed] if features_parsed else []
+        # First numeric column from the list
+        column = None
+        for f in features_parsed:
+            col = str(f).strip()
+            if col and col in df.columns and pd.api.types.is_numeric_dtype(df[col]):
+                column = col
+                break
+        if not column:
+            raise ValueError("Feature Distribution requires at least one valid numeric column in Features")
+        plot_type = (instance.properties.get("plot_type") or "histogram").strip().lower()
+        if plot_type not in ("histogram", "box", "violin"):
+            plot_type = "histogram"
+        title = (instance.properties.get("title") or "").strip() or f"Distribution: {column}"
+        if plot_type == "violin":
+            plot_type = "box"
+        if plot_type == "histogram":
+            try:
+                bins = int(instance.properties.get("bins") or "30")
+                bins = max(2, min(500, bins))
+            except (ValueError, TypeError):
+                bins = 30
+            series = df[column].dropna()
+            if series.empty:
+                bin_edges = np.linspace(0, 1, bins + 1)
+                counts = np.zeros(bins)
+            else:
+                counts, bin_edges = np.histogram(series, bins=bins, density=False)
+            bar_color = (instance.properties.get("bar_color") or "#007acc").strip()
+            if not bar_color.startswith("#"):
+                bar_color = "#007acc"
+            from .plot_spec import make_spec
+            spec = make_spec(
+                plot_type="histogram",
+                title=title,
+                node_id=instance.node_id,
+                column=column,
+                bins=bins,
+                density=False,
+                log_scale=False,
+                cumulative=False,
+                bar_color=bar_color,
+                bin_edges=bin_edges.tolist(),
+                counts=counts.tolist(),
+            )
+        else:
+            series = df[column].dropna()
+            if series.empty:
+                q1 = q2 = q3 = low = high = 0.0
+            else:
+                q1, q2, q3 = float(series.quantile(0.25)), float(series.quantile(0.5)), float(series.quantile(0.75))
+                iqr = q3 - q1
+                wl = max(series.min(), q1 - 1.5 * iqr)
+                wh = min(series.max(), q3 + 1.5 * iqr)
+                low, high = float(wl), float(wh)
+            box_color = (instance.properties.get("bar_color") or "#007acc").strip()
+            if not box_color.startswith("#"):
+                box_color = "#007acc"
+            from .plot_spec import make_spec
+            spec = make_spec(
+                plot_type="box",
+                title=title,
+                node_id=instance.node_id,
+                column=column,
+                q1=q1, q2=q2, q3=q3, whisker_low=low, whisker_high=high,
+                box_color=box_color,
+            )
+        return NodeExecutionResult(outputs={"graph_output": spec})
 
     def _exec_correlation_heatmap(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        # Phase 2: charts no-op; no graph output (will be reimplemented in Python later).
-        return NodeExecutionResult(outputs={})
+        """Build correlation matrix plot_spec from dataframe; output for Chart Renderer (Phase 4)."""
+        from .plot_spec import make_spec
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Correlation Heatmap requires dataframe input")
+        df: pd.DataFrame = payload["data"]
+        numeric = df.select_dtypes(include=[np.number])
+        if numeric.empty or len(numeric.columns) < 2:
+            raise ValueError("Correlation Heatmap requires at least two numeric columns")
+        corr = numeric.corr()
+        title = (instance.properties.get("title") or "").strip() or "Correlation Heatmap"
+        colormap = (instance.properties.get("colormap") or "RdBu").strip()
+        show_values = (instance.properties.get("show_values") or "true").lower() == "true"
+        labels = corr.columns.tolist()
+        matrix = corr.values.tolist()
+        spec = make_spec(
+            plot_type="correlation_heatmap",
+            title=title,
+            node_id=instance.node_id,
+            matrix=matrix,
+            labels=labels,
+            colormap=colormap,
+            show_values=show_values,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
 
+    def _exec_box_plot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build box plot_spec from dataframe column; optional group_by for one box per group."""
+        from .plot_spec import make_spec
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Box Plot requires dataframe input")
+        df: pd.DataFrame = payload["data"]
+        column = (instance.properties.get("column") or "").strip()
+        if not column or column not in df.columns:
+            raise ValueError("Box Plot requires a valid numeric column selected")
+        if not pd.api.types.is_numeric_dtype(df[column]):
+            raise ValueError("Box Plot column must be numeric")
+        group_by = (instance.properties.get("group_by") or "").strip()
+        title = (instance.properties.get("title") or "").strip() or (f"Box: {column} by {group_by}" if group_by else f"Box: {column}")
+        box_color = (instance.properties.get("box_color") or "#4ec9b0").strip()
+        if not box_color.startswith("#"):
+            box_color = "#4ec9b0"
 
-    def _exec_loss_curve(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        # Phase 2: charts no-op; no graph output (will be reimplemented in Python later).
-        return NodeExecutionResult(outputs={})
+        if not group_by or group_by not in df.columns:
+            # Single box: no grouping
+            series = df[column].dropna()
+            if series.empty:
+                q1 = q2 = q3 = low = high = 0.0
+            else:
+                q1, q2, q3 = float(series.quantile(0.25)), float(series.quantile(0.5)), float(series.quantile(0.75))
+                iqr = q3 - q1
+                whisker_low = max(series.min(), q1 - 1.5 * iqr)
+                whisker_high = min(series.max(), q3 + 1.5 * iqr)
+                low, high = float(whisker_low), float(whisker_high)
+            spec = make_spec(
+                plot_type="box",
+                title=title,
+                node_id=instance.node_id,
+                column=column,
+                q1=q1, q2=q2, q3=q3, whisker_low=low, whisker_high=high,
+                box_color=box_color,
+            )
+            return NodeExecutionResult(outputs={"graph_output": spec})
+
+        # Grouped: one box per group
+        groups = []
+        for label, sub in df.groupby(group_by, sort=False):
+            series = sub[column].dropna()
+            if series.empty:
+                groups.append({"label": str(label), "q1": 0.0, "q2": 0.0, "q3": 0.0, "whisker_low": 0.0, "whisker_high": 0.0})
+            else:
+                q1, q2, q3 = float(series.quantile(0.25)), float(series.quantile(0.5)), float(series.quantile(0.75))
+                iqr = q3 - q1
+                wl = max(series.min(), q1 - 1.5 * iqr)
+                wh = min(series.max(), q3 + 1.5 * iqr)
+                groups.append({"label": str(label), "q1": q1, "q2": q2, "q3": q3, "whisker_low": float(wl), "whisker_high": float(wh)})
+        spec = make_spec(
+            plot_type="box",
+            title=title,
+            node_id=instance.node_id,
+            column=column,
+            group_by=group_by,
+            groups=groups,
+            box_color=box_color,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
+
+    def _exec_line_plot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build line plot_spec from dataframe (x, y; optional series_by for multiple lines). Phase 5."""
+        from .plot_spec import make_spec
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Line Plot requires dataframe input")
+        df: pd.DataFrame = payload["data"]
+        x_col = (instance.properties.get("x_column") or "").strip()
+        y_col = (instance.properties.get("y_column") or "").strip()
+        if not x_col or x_col not in df.columns:
+            raise ValueError("Line Plot requires a valid X column selected")
+        if not y_col or y_col not in df.columns:
+            raise ValueError("Line Plot requires a valid Y column selected")
+        series_by = (instance.properties.get("series_by") or "").strip()
+        title = (instance.properties.get("title") or "").strip() or f"Line: {y_col} vs {x_col}"
+        x_label = (instance.properties.get("x_label") or "").strip() or x_col
+        y_label = (instance.properties.get("y_label") or "").strip() or y_col
+        line_color = (instance.properties.get("line_color") or "#007acc").strip()
+        if not line_color.startswith("#"):
+            line_color = "#007acc"
+        try:
+            line_width = max(1, min(10, int(instance.properties.get("line_width") or "2")))
+        except (ValueError, TypeError):
+            line_width = 2
+
+        if not series_by or series_by not in df.columns:
+            sub = df[[x_col, y_col]].dropna()
+            if sub.empty:
+                spec = make_spec(
+                    plot_type="line",
+                    title=title,
+                    node_id=instance.node_id,
+                    x_column=x_col,
+                    y_column=y_col,
+                    x_label=x_label,
+                    y_label=y_label,
+                    x=[], y=[],
+                    line_color=line_color,
+                    line_width=line_width,
+                )
+            else:
+                sub = sub.sort_values(x_col)
+                spec = make_spec(
+                    plot_type="line",
+                    title=title,
+                    node_id=instance.node_id,
+                    x_column=x_col,
+                    y_column=y_col,
+                    x_label=x_label,
+                    y_label=y_label,
+                    x=sub[x_col].tolist(),
+                    y=sub[y_col].tolist(),
+                    line_color=line_color,
+                    line_width=line_width,
+                )
+            return NodeExecutionResult(outputs={"graph_output": spec})
+
+        series_list = []
+        for label, grp in df.groupby(series_by, sort=False):
+            sub = grp[[x_col, y_col]].dropna().sort_values(x_col)
+            series_list.append({
+                "label": str(label),
+                "x": sub[x_col].tolist(),
+                "y": sub[y_col].tolist(),
+            })
+        spec = make_spec(
+            plot_type="line",
+            title=title,
+            node_id=instance.node_id,
+            x_column=x_col,
+            y_column=y_col,
+            series_by=series_by,
+            x_label=x_label,
+            y_label=y_label,
+            series=series_list,
+            line_color=line_color,
+            line_width=line_width,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
 
     # Variable operation methods --------------------------------------------------
 
@@ -5420,33 +7268,64 @@ class PipelineExecutor:
         
         df: pd.DataFrame = payload["data"].copy()
         column_name = instance.properties.get("column_name", "")
-        expression = instance.properties.get("expression", "")
+        # Expression is expected from a Derived Expression node; fall back to property for backward compatibility
+        expression = inputs.get("expression") or instance.properties.get("expression", "")
+        
+        column_name = column_name.strip() if column_name else ""
         
         if not column_name:
             raise ValueError("Create Column requires a column name")
+
+        # Enforce safe column naming conventions
+        # - Not empty (already checked)
+        # - Must start with a letter
+        # - Only letters, digits, and underscores
+        # - Must not start with reserved prefix "_column"
+        if column_name.startswith("_column"):
+            raise ValueError("Create Column: column name must not start with '_column'")
+        if not re.match(r"^[A-Za-z][A-Za-z0-9_]*$", column_name):
+            raise ValueError(
+                "Create Column: invalid column name. "
+                "It must start with a letter and contain only letters, digits, and underscores."
+            )
         
-        if not expression:
-            raise ValueError("Create Column requires an expression")
+        if not expression or not str(expression).strip():
+            raise ValueError("Create Column requires an expression (connect a Derived Expression node)")
         
         if column_name in df.columns:
             overwrite = instance.properties.get("overwrite", "false").lower() == "true"
             if not overwrite:
                 raise ValueError(f"Column '{column_name}' already exists. Set 'overwrite' to true to replace it")
         
-        # Evaluate expression for each row
+        # Precompute row-wise functions: cumulative_avg(col), cumulative_sum(col), row_number()
+        numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+        precomputed_cum_avg = {col: df[col].expanding().mean() for col in numeric_cols}
+        precomputed_cum_sum = {col: df[col].cumsum() for col in numeric_cols}
+        n_rows = len(df)
+        
+        def evaluate_for_row(i: int) -> Any:
+            row = df.iloc[i]
+            row_dict = row.to_dict()
+            variables = {**row_dict}
+            for col in df.columns:
+                if col not in variables:
+                    variables[col] = row[col]
+            # Inject row-dependent functions (take column name, return value for this row)
+            variables["row_number"] = i + 1
+            variables["cumulative_avg"] = lambda c: (
+                precomputed_cum_avg[c].iloc[i] if c in precomputed_cum_avg else float("nan")
+            )
+            variables["cumulative_sum"] = lambda c: (
+                precomputed_cum_sum[c].iloc[i] if c in precomputed_cum_sum else float("nan")
+            )
+            return self.expression_evaluator.evaluate(expression, variables)
+        
         try:
-            def evaluate_for_row(row: pd.Series) -> Any:
-                row_dict = row.to_dict()
-                variables = {**row_dict}
-                # Add access to other columns by name
-                for col in df.columns:
-                    if col not in variables:
-                        variables[col] = row[col]
-                return self.expression_evaluator.evaluate(expression, variables)
-            
-            new_column = df.apply(evaluate_for_row, axis=1)
+            new_column = pd.Series(
+                [evaluate_for_row(i) for i in range(n_rows)],
+                index=df.index,
+            )
             df[column_name] = new_column
-            
         except Exception as e:
             raise ValueError(f"Error evaluating expression '{expression}': {e}")
         
@@ -5463,6 +7342,13 @@ class PipelineExecutor:
                 }
             }
         )
+
+    def _exec_derived_expression(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Pass-through node that emits the user-defined expression string."""
+        expression = instance.properties.get("expression", "")
+        if not expression or not str(expression).strip():
+            raise ValueError("Derived Expression requires a non-empty expression")
+        return NodeExecutionResult(outputs={"expression": str(expression)})
 
     def _exec_rename_columns(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Rename columns in dataframe."""
@@ -6224,42 +8110,119 @@ class PipelineExecutor:
         
         Selection Mode: SelectKBest, RFE (filter/wrapper methods)
         Extraction Mode: PCA, Kernel PCA, Factor Analysis, ICA, Truncated SVD (dimensionality reduction)
+        
+        Data leakage prevention:
+        - Target column is never used as a feature: stripped from X when present; logged if auto-removed.
+        - Fitters use only train data: fit/fit_transform on X_train (and y_train for selection); test is only transformed.
         """
+        extraction_mode = instance.properties.get("extraction_mode", "false") == "true"
         train_payload = inputs.get("train")
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
-            raise ValueError("Feature Selection/Extraction requires train/test data")
+            raise ValueError("Feature Selection/Extraction requires train and test inputs. Connect nodes that provide 'train' and 'test' (e.g. Train/Test Split or pre-defined train/test datasets).")
         
-        extraction_mode = instance.properties.get("extraction_mode", "false") == "true"
+        def _normalize_payload(name: str, payload: dict, is_extraction: bool) -> tuple:
+            """Normalize payload to (X, y). Accepts X/y (Train/Test Split) or data/target (pre-defined sets).
+            In extraction mode, target is ignored: only features (X or data) are used.
+            """
+            if not isinstance(payload, dict):
+                raise ValueError(f"Feature Selection: '{name}' input must be a dict. Got {type(payload).__name__}.")
+            keys = list(payload.keys())
+            # Format 1: X and optional y (from Train/Test Split)
+            if "X" in payload:
+                X = payload["X"]
+                y = None if is_extraction else payload.get("y")
+                return X, y
+            # Format 2: data (and optionally target for selection mode)
+            if "data" in payload:
+                data = payload["data"]
+                if not isinstance(data, pd.DataFrame):
+                    data = pd.DataFrame(data) if data is not None else None
+                if data is None or data.empty:
+                    raise ValueError(f"Feature Selection: '{name}' payload 'data' is empty or invalid.")
+                # Extraction: use features only; strip target if present to avoid leakage
+                if is_extraction:
+                    target_col = payload.get("target")
+                    if isinstance(target_col, str) and target_col.strip() and target_col in data.columns:
+                        data = data.drop(columns=[target_col])
+                    return data, None
+                # Selection: need target to compute scores / RFE
+                target = payload.get("target")
+                if target is None or (isinstance(target, str) and not target.strip()):
+                    return data, None
+                if isinstance(target, str):
+                    if target not in data.columns:
+                        raise ValueError(f"Feature Selection (selection mode): '{name}' target column '{target}' not found in data.")
+                    y = data[target]
+                    X = data.drop(columns=[target])
+                else:
+                    y = target
+                    target_name = getattr(y, "name", None)
+                    if target_name and target_name in data.columns:
+                        X = data.drop(columns=[target_name])
+                    else:
+                        X = data
+                return X, y
+            raise ValueError(
+                f"Feature Selection: '{name}' payload must contain 'X' (features) or 'data' (dataframe). Got keys: {keys}."
+            )
+        
+        X_train, y_train = _normalize_payload("train", train_payload, extraction_mode)
+        X_test, y_test = _normalize_payload("test", test_payload, extraction_mode)
+        
+        # Only selection mode needs target (SelectKBest/RFE use y)
+        if not extraction_mode:
+            if y_train is None or y_test is None:
+                raise ValueError(
+                    "Feature Selection (selection mode) requires a target. "
+                    "Assign Target Column on this node and ensure train/test include the target (e.g. 'y' or 'target')."
+                )
+        
         problem_type = train_payload.get("problem_type") or test_payload.get("problem_type") or "classification"
-        
-        X_train = train_payload["X"]
-        y_train = train_payload["y"]
-        X_test = test_payload["X"]
         
         # Ensure X_train and X_test are DataFrames
         if not isinstance(X_train, pd.DataFrame):
             X_train = pd.DataFrame(X_train)
         if not isinstance(X_test, pd.DataFrame):
             X_test = pd.DataFrame(X_test)
-            
-        # LEAKAGE FIX: Ensure target column is not in X
-        # Get target name from y_train or payload metadata
-        target_name = None
-        if hasattr(y_train, "name") and y_train.name:
-            target_name = y_train.name
-        elif train_payload.get("target"):
-            target_name = train_payload.get("target")
-            
-        if target_name:
-            # Drop from train if present
+        
+        # Data leakage guard: target must never be in X (fit/transform must use features only)
+        logger = logging.getLogger(__name__)
+        target_candidates = set()
+        if y_train is not None and getattr(y_train, "name", None):
+            target_candidates.add(y_train.name)
+        if y_test is not None and getattr(y_test, "name", None):
+            target_candidates.add(y_test.name)
+        for p in (train_payload, test_payload):
+            t = p.get("target") if isinstance(p, dict) else None
+            if isinstance(t, str) and t.strip():
+                target_candidates.add(t.strip())
+        tc = instance.properties.get("target_column") or ""
+        if isinstance(tc, str) and tc.strip():
+            target_candidates.add(tc.strip())
+        for target_name in target_candidates:
+            if not target_name:
+                continue
+            dropped = []
             if target_name in X_train.columns:
                 X_train = X_train.drop(columns=[target_name])
-            # Drop from test if present (critical for preventing "unseen feature" errors)
+                dropped.append("train")
             if target_name in X_test.columns:
                 X_test = X_test.drop(columns=[target_name])
+                dropped.append("test")
+            if dropped:
+                logger.warning(
+                    "Feature Selection/Extraction: removed target column '%s' from X (%s) to prevent data leakage. "
+                    "Target must not be used as a feature.",
+                    target_name, ", ".join(dropped)
+                )
         
         n_features = X_train.shape[1]
+        if n_features < 1:
+            raise ValueError(
+                "Feature Selection/Extraction: no feature columns left after removing target. "
+                "Ensure input has at least one non-target column."
+            )
         
         if extraction_mode:
             # Feature Extraction Methods (dimensionality reduction)
@@ -6365,7 +8328,7 @@ class PipelineExecutor:
                 },
                 "test": {
                     "X": X_test_result,
-                    "y": test_payload["y"],
+                    "y": y_test,
                     "problem_type": problem_type,
                     "dataset_id": test_payload.get("dataset_id"),
                     "dataset_name": test_payload.get("dataset_name"),
@@ -8281,11 +10244,16 @@ class PipelineExecutor:
     # Phase 1: Professional ML Node Executions
     
     def _exec_feature_encoder(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute feature encoder node."""
+        """Feature Encoder: encodes categorical columns. Single dataframe path can cause leakage if data is later split."""
         df_input = inputs.get("dataframe", {})
         if not isinstance(df_input, dict) or "data" not in df_input:
             raise ValueError("Feature Encoder requires a dataframe input")
         
+        logging.getLogger(__name__).warning(
+            "Feature Encoder received a single dataframe. Vocabulary/encoding is learned from it. "
+            "If this data is later split into train/test, that causes data leakage. "
+            "Prefer using Categorical Feature Encoding with train and test inputs for leakage-free pipelines."
+        )
         df = df_input["data"].copy()
         encoding_method = instance.properties.get("encoding_method", "one_hot")
         columns_to_encode = instance.properties.get("columns", "").split(",")
@@ -8944,7 +10912,9 @@ class PipelineExecutor:
             return RandomForestClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "random_state"]})
         elif model_type_lower in ("svm", "support_vector_machine"):
             if problem_type == "regression":
+                from sklearn.svm import SVR
                 return SVR(**{k: v for k, v in default_params.items() if k in ["kernel", "C", "gamma"]})
+            from sklearn.svm import SVC
             return SVC(**{k: v for k, v in default_params.items() if k in ["kernel", "C", "gamma", "random_state"]})
         elif model_type_lower in ("logistic_regression", "log_reg"):
             return LogisticRegression(**{k: v for k, v in default_params.items() if k in ["C", "max_iter", "random_state"]})

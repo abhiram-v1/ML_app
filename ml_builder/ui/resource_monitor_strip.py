@@ -83,8 +83,11 @@ class MiniPlotWidget(QWidget):
             # Create the curve
             self._curve = self._plot.plot(pen=pg.mkPen(color, width=2))
 
+            # Persistent zero-baseline for fill (reused on every update)
+            self._zero_curve = pg.PlotDataItem([0], [0])
+
             # Fill under curve for visual effect
-            self._fill = pg.FillBetweenItem(self._curve, pg.PlotDataItem([0], [0]), brush=pg.mkBrush(color + "40"))
+            self._fill = pg.FillBetweenItem(self._curve, self._zero_curve, brush=pg.mkBrush(color + "40"))
             self._plot.addItem(self._fill)
 
             # Set fixed Y-axis range for percentage metrics (0-100%)
@@ -95,6 +98,7 @@ class MiniPlotWidget(QWidget):
         else:
             self._plot = None
             self._curve = None
+            self._zero_curve = None
             self._fill = None
             placeholder = QLabel("N/A")
             placeholder.setStyleSheet(f"color: {LABEL_COLOR}; font-size: 9px;")
@@ -128,10 +132,10 @@ class MiniPlotWidget(QWidget):
             x = list(range(n))
             self._curve.setData(x, history)
 
-            # Update fill
-            if self._fill is not None and pg is not None:
-                zero_curve = pg.PlotDataItem(x, [0] * n)
-                self._fill.setCurves(self._curve, zero_curve)
+            # Update fill by reusing persistent zero baseline
+            if self._fill is not None and self._zero_curve is not None:
+                self._zero_curve.setData(x, [0] * n)
+                self._fill.setCurves(self._curve, self._zero_curve)
 
 
 class ResourceMonitorStrip(QWidget):
@@ -158,7 +162,7 @@ class ResourceMonitorStrip(QWidget):
         configs = [
             (cpu_title, CURVE_CPU, "%", f"CPU usage per core (max 100% = 1 of {_CPU_COUNT} cores)"),
             ("GPU", CURVE_GPU, "%", "GPU utilization"),
-            ("VRAM", CURVE_VRAM, "MB", "Video memory used by this app"),
+            ("VRAM", CURVE_VRAM, "MB", "GPU memory used by this app"),
             ("RAM", CURVE_RAM, "MB", "System memory used by this app"),
         ]
 
@@ -203,7 +207,9 @@ class ResourceMonitorStrip(QWidget):
         vram_hist: list,
         ram_hist: list,
     ) -> None:
-        self._apply_visibility()
+        # Note: Visibility is only updated via refresh_visibility(), not on
+        # every metrics tick — calling _apply_visibility() here was slow
+        # because it calls sampler.gpu_available() -> _init_nvml() each time.
         if not self._plots:
             return
 
@@ -241,3 +247,24 @@ class ResourceMonitorStrip(QWidget):
     def refresh_visibility(self) -> None:
         """Call when Settings change toggles; re-read config and show/hide plots."""
         self._apply_visibility()
+
+    def pause(self) -> None:
+        """Pause updates (disconnect from sampler). Used when tab goes dormant."""
+        if not getattr(self, '_sampler_connected', True):
+            return
+        sampler = get_global_resource_sampler()
+        if sampler is not None:
+            try:
+                sampler.metrics_updated.disconnect(self._on_metrics_updated)
+            except (RuntimeError, TypeError):
+                pass
+        self._sampler_connected = False
+
+    def resume(self) -> None:
+        """Resume updates (reconnect to sampler). Used when tab becomes active."""
+        if getattr(self, '_sampler_connected', False):
+            return  # Already connected
+        sampler = get_global_resource_sampler()
+        if sampler is not None:
+            sampler.metrics_updated.connect(self._on_metrics_updated)
+            self._sampler_connected = True

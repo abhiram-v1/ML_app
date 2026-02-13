@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Optional, Tuple
 
 from PySide6.QtCore import QMimeData, QPoint, QTimer, Qt
 from PySide6.QtGui import QDrag, QMouseEvent
@@ -29,6 +29,7 @@ except Exception:  # noqa: BLE001
     pg = None
 
 from ..core.metric_bus import get_global_metric_bus
+from .performance_manager import get_performance_manager
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,7 @@ class MetricTile(QFrame):
             self.plot = None
             self.curve = None
             self._view_box = None
+            self._overlay_label = None
         else:
             self.plot = pg.PlotWidget(background="#1e1e1e")
             self.plot.showGrid(x=True, y=True, alpha=0.2)
@@ -216,8 +218,24 @@ class MetricTile(QFrame):
             
             layout.addWidget(self.plot, 1)
 
+            # Overlay label (upper-right) for epoch, step, loss, accuracy, etc.
+            self._overlay_label = QLabel(self)
+            self._overlay_label.setStyleSheet(
+                "background-color: rgba(30, 30, 30, 0.85); color: #e0e0e0; "
+                "font-family: monospace; font-size: 11px; padding: 6px 8px; "
+                "border-radius: 4px; border: 1px solid #3e3e42;"
+            )
+            self._overlay_label.setAlignment(Qt.AlignRight | Qt.AlignTop)
+            self._overlay_label.setWordWrap(True)
+            self._overlay_label.setText("—")
+            self._overlay_label.adjustSize()
+            self._overlay_label.raise_()
+
         # Subscription queue (bounded by MetricBus)
         self._sub = get_global_metric_bus().subscribe(spec.metric_id, max_queue=2048)
+        self._sub_status = get_global_metric_bus().subscribe("training_status", max_queue=128)
+        self._last_status: Optional[Dict[str, Any]] = None
+        self._best_val: Optional[float] = None  # running best validation loss (validation_loss tile only)
     
     def _on_user_zoom(self, _view_box) -> None:
         """Called when user manually zooms or pans the graph."""
@@ -246,9 +264,18 @@ class MetricTile(QFrame):
     def closeEvent(self, event) -> None:  # type: ignore[override]
         try:
             self._sub.unsubscribe()
+            self._sub_status.unsubscribe()
         except Exception:
             pass
         super().closeEvent(event)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self._overlay_label is not None and self.plot is not None:
+            r = self.plot.geometry()
+            margin = 8
+            w = min(180, max(120, r.width() // 2))
+            self._overlay_label.setGeometry(r.right() - w - margin, r.top() + margin, w, min(120, r.height() // 2))
 
     def _decimate_data(self, x_data: list, y_data: list, max_points: int) -> tuple:
         """
@@ -266,11 +293,56 @@ class MetricTile(QFrame):
         
         return [x_data[i] for i in indices], [y_data[i] for i in indices]
 
+    def _format_overlay_text(self) -> str:
+        """Format upper-right overlay from latest training_status (epoch, step, loss, acc, lr, etc.)."""
+        s = self._last_status
+        if not s:
+            return "—"
+        parts = []
+        if s.get("epoch") is not None:
+            parts.append(f"Epoch {s['epoch']}")
+        if s.get("step") is not None:
+            parts.append(f"Step {s['step']}")
+        mid = self.spec.metric_id
+        if mid == "training_loss":
+            if s.get("train_loss") is not None:
+                parts.append(f"Loss {s['train_loss']:.4f}")
+            if s.get("lr") is not None:
+                parts.append(f"LR {s['lr']:.2e}")
+        elif mid == "validation_loss":
+            if s.get("val_loss") is not None:
+                parts.append(f"Val {s['val_loss']:.4f}")
+            if self._best_val is not None:
+                parts.append(f"Best {self._best_val:.4f}")
+            if s.get("accuracy") is not None:
+                parts.append(f"Acc {s['accuracy']:.2%}")
+            if s.get("lr") is not None:
+                parts.append(f"LR {s['lr']:.2e}")
+        elif mid == "gradient_norm":
+            if s.get("grad_norm") is not None:
+                parts.append(f"Norm {s['grad_norm']:.4f}")
+            elif s.get("grad_norm") is None and s.get("train_loss") is not None:
+                parts.append(f"Loss {s['train_loss']:.4f}")
+            if s.get("lr") is not None:
+                parts.append(f"LR {s['lr']:.2e}")
+        return " | ".join(parts) if parts else "—"
+
     def on_timer_tick(self) -> None:
         """Drain events and update plot with throttling and decimation."""
         if self.plot is None or self.curve is None:
             return
-        
+
+        # Always drain status and update overlay so digits stay live even when curve is throttled
+        for ev in self._sub_status.drain(max_items=128):
+            self._last_status = ev
+            # Track best validation loss for validation_loss tile
+            if self.spec.metric_id == "validation_loss" and ev.get("val_loss") is not None:
+                v = ev["val_loss"]
+                if self._best_val is None or v < self._best_val:
+                    self._best_val = v
+        if self._overlay_label is not None:
+            self._overlay_label.setText(self._format_overlay_text())
+
         # Drain with a smaller cap to reduce UI thread load
         events = self._sub.drain(max_items=200)
         if events:
@@ -507,6 +579,15 @@ class TrainingMetricsDock(QDockWidget):
         self._timer.setInterval(200)  # 5 Hz - optimal for training visualization
         self._timer.timeout.connect(self._on_tick)
         # Timer is NOT started by default - only when graphs are added
+        
+        # Connect to performance manager for dynamic interval adjustment
+        pm = get_performance_manager()
+        pm.limits_changed.connect(self._on_performance_limits_changed)
+    
+    def _on_performance_limits_changed(self, limits) -> None:
+        """Adjust timer interval based on performance mode."""
+        if self._timer.isActive():
+            self._timer.setInterval(limits.graph_update_interval)
 
     def _find_spec(self, metric_id: str) -> Optional[MetricSpec]:
         for s in METRICS:
@@ -677,6 +758,7 @@ class TrainingMetricsDock(QDockWidget):
             tile._cached_x = None  # Clear decimation cache
             tile._cached_y = None
             tile._last_redraw_time = 0.0
+            tile._best_val = None  # Reset best val for new run
             # Reset view state for fresh training
             tile._auto_range_enabled = True
             if hasattr(tile, '_user_interacting'):

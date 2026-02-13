@@ -43,6 +43,17 @@ def build_dl_registry() -> NodeRegistry:
             ],
         )
     )
+    # Preloaded datasets for DL tab: tabular + (future) image datasets (e.g. MNIST); ML tab has builtin_dataset only
+    registry.register(
+        NodeDefinition(
+            type_name="builtin_dataset_dl",
+            display_name="Preloaded Dataset",
+            category="Data",
+            outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+            ],
+        )
+    )
     # Pre-processing nodes (imported from ML Processing category)
     ml_registry = build_default_registry()
     for definition in ml_registry.list_by_category().get("Processing", []):
@@ -73,10 +84,33 @@ def build_dl_registry() -> NodeRegistry:
     registry.register(
         NodeDefinition(
             type_name="dl_architecture",
-            display_name="Architecture",
+            display_name="Architecture (MLP)",
             category=DL_CATEGORY_ARCH,
             outputs=[
                 PortSpec("architecture", DL_SPEC_TYPE, PortDirection.OUTPUT),
+            ],
+        )
+    )
+    # CNN Architecture Node (conv blocks + FC tail; outputs type=cnn spec)
+    registry.register(
+        NodeDefinition(
+            type_name="dl_cnn_architecture",
+            display_name="CNN Architecture",
+            category=DL_CATEGORY_ARCH,
+            outputs=[
+                PortSpec("architecture", DL_SPEC_TYPE, PortDirection.OUTPUT),
+            ],
+        )
+    )
+    # Image Dataset: folder or CSV -> dataframe payload with path + label + image metadata
+    registry.register(
+        NodeDefinition(
+            type_name="image_dataset",
+            display_name="Image Dataset",
+            category="Data",
+            inputs=[],
+            outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
             ],
         )
     )

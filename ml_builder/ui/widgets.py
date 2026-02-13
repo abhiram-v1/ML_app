@@ -12,7 +12,7 @@ except ImportError:
     WEB_ENGINE_AVAILABLE = False
 
 import pandas as pd
-from PySide6.QtCore import Qt, QSize, Signal, QMimeData, QAbstractTableModel, QRectF
+from PySide6.QtCore import Qt, QSize, Signal, QMimeData, QAbstractTableModel, QRectF, QTimer
 from PySide6.QtGui import QDrag, QColor, QPainter, QPen, QBrush, QFont, QFontMetrics, QIcon
 from pathlib import Path
 from .material_icons import icon, icon_label, get_icon_name
@@ -550,8 +550,8 @@ class ColorPickerWidget(QWidget):
         layout.addStretch()
     
     def _pick_color(self) -> None:
-        """Open color picker dialog."""
-        color = QColorDialog.getColor(self._color, self, "Select Color")
+        """Open color picker dialog. Use Qt dialog (not native) to avoid blank white dialog on Windows."""
+        color = QColorDialog.getColor(self._color, None, "Select Color")
         if color.isValid():
             self.set_color(color.name())
     
@@ -1109,6 +1109,10 @@ class DataInspector(QWidget):
         self._target_cache: Dict[str, Dict[str, Optional[str]]] = {}
         self._current_dataset_id: Optional[str] = None
         self._suspend_problem_signal = False
+        self._cached_column_widths: list[int] = []
+        self._column_fit_timer = QTimer(self)
+        self._column_fit_timer.setSingleShot(True)
+        self._column_fit_timer.timeout.connect(self._apply_table_fit_impl)
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(8, 8, 8, 8)
@@ -1121,6 +1125,14 @@ class DataInspector(QWidget):
         self.row_spinner.valueChanged.connect(self._refresh_preview)
         controls_layout.addWidget(self.row_spinner)
         controls_layout.addStretch()
+        controls_layout.addWidget(QLabel("Column fit:"))
+        self.column_fit_slider = QSlider(Qt.Horizontal)
+        self.column_fit_slider.setRange(0, 100)
+        self.column_fit_slider.setValue(0)
+        self.column_fit_slider.setFixedWidth(120)
+        self.column_fit_slider.setToolTip("Left: expand columns (more horizontal scroll). Right: compress to fit view.")
+        self.column_fit_slider.valueChanged.connect(self._apply_table_fit_debounced)
+        controls_layout.addWidget(self.column_fit_slider)
         main_layout.addLayout(controls_layout)
 
         splitter = QSplitter(Qt.Horizontal)
@@ -1217,10 +1229,79 @@ class DataInspector(QWidget):
         self.preview_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.preview_table.setSelectionMode(QAbstractItemView.NoSelection)
         self.preview_table.setAlternatingRowColors(True)
-        self.preview_table.horizontalHeader().setStretchLastSection(True)
-        self.preview_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        # Allow full-width table with horizontal scroll: columns size to content, no stretch-to-fit
+        header = self.preview_table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setMinimumSectionSize(80)
+        self.preview_table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.preview_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         splitter.addWidget(self.preview_table)
         splitter.setStretchFactor(1, 3)
+
+    def _apply_table_fit_debounced(self) -> None:
+        """Debounce slider so we don't recompute on every pixel (smoother, less lag)."""
+        if not self._column_fit_timer.isActive():
+            self._column_fit_timer.start(60)
+
+    def _apply_table_fit(self) -> None:
+        """Called after refresh or when debounce fires. Applies current slider value (no debounce)."""
+        self._column_fit_timer.stop()
+        self._apply_table_fit_impl()
+
+    def _apply_table_fit_impl(self) -> None:
+        """Apply column fit: 0 = full expand, 100 = full compress, middle = blended widths."""
+        header = self.preview_table.horizontalHeader()
+        value = self.column_fit_slider.value() if hasattr(self, "column_fit_slider") else 0
+        n_cols = header.count()
+        if n_cols == 0:
+            return
+        if value >= 99:
+            header.setStretchLastSection(True)
+            header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            return
+        if value <= 1:
+            self._cached_column_widths = []
+            header.setStretchLastSection(False)
+            header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            header.setMinimumSectionSize(80)
+            QTimer.singleShot(80, self._cache_and_apply_blend)
+            return
+        # Middle: use blended widths from cache
+        viewport_w = self.preview_table.viewport().width()
+        if len(self._cached_column_widths) != n_cols:
+            header.setStretchLastSection(False)
+            header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            header.setMinimumSectionSize(80)
+            QTimer.singleShot(80, self._cache_and_apply_blend)
+            return
+        total_natural = sum(self._cached_column_widths)
+        if total_natural <= 0:
+            return
+        s = value / 100.0
+        target_total = (1.0 - s) * total_natural + s * viewport_w
+        factor = target_total / total_natural
+        min_w = 80
+        self.preview_table.setUpdatesEnabled(False)
+        try:
+            header.setStretchLastSection(False)
+            header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+            for i in range(n_cols):
+                w = max(min_w, int(self._cached_column_widths[i] * factor))
+                header.resizeSection(i, w)
+        finally:
+            self.preview_table.setUpdatesEnabled(True)
+
+    def _cache_and_apply_blend(self) -> None:
+        """Cache current section sizes (after ResizeToContents layout), then re-apply blend if slider in middle."""
+        header = self.preview_table.horizontalHeader()
+        n_cols = header.count()
+        if n_cols == 0:
+            return
+        self._cached_column_widths = [header.sectionSize(i) for i in range(n_cols)]
+        value = self.column_fit_slider.value() if hasattr(self, "column_fit_slider") else 0
+        if 1 < value < 99:
+            self._apply_table_fit_impl()
 
     def update_datasets(self, datasets: list[DatasetRef]) -> None:
         current_id = self._current_dataset_id
@@ -1374,9 +1455,11 @@ class DataInspector(QWidget):
         ref = self._datasets.get(self._current_dataset_id)
         if ref is None:
             return
+        self._cached_column_widths = []
         limit = self.row_spinner.value()
         df_preview = ref.dataframe.head(limit)
         self.preview_table.setModel(DataFrameModel(df_preview))
+        self._apply_table_fit()
         total_rows = len(ref.dataframe.index)
         shown = min(limit, total_rows)
         self.dataset_info.setText(f"{ref.shape_text} | Showing {shown} rows")
@@ -1631,6 +1714,23 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         # Row limit - 0 means all rows, otherwise limit to N rows
         "row_limit": PropertyField("Row Limit", "0", None, False, "slider", 0, 100000, 100, 0),
     },
+    "builtin_dataset": {
+        "dataset_name": PropertyField(
+            "Dataset",
+            "iris",
+            ["iris", "wine", "breast_cancer", "digits"],
+            False,
+        ),
+    },
+    "builtin_dataset_dl": {
+        # DL tab only: tabular + MNIST (flattened); image (e.g. mnist_images) can be added later
+        "dataset_name": PropertyField(
+            "Dataset",
+            "iris",
+            ["iris", "wine", "breast_cancer", "digits", "mnist"],
+            False,
+        ),
+    },
     "save_dataset": {
         "dataset_name": PropertyField("Dataset Name", "Preprocessed Dataset", None, True),
     },
@@ -1687,7 +1787,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "encoding_method": PropertyField(
             "Default Encoding",
             "one_hot",
-            ["one_hot", "ordinal", "frequency", "hashing", "target"],
+            ["one_hot", "ordinal", "nominal", "binary", "frequency", "hashing", "target"],
         ),
         # Column selector - selects which columns to encode
         "columns": PropertyField("Columns (select categorical columns)", ""),
@@ -1719,6 +1819,19 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "merge_mode": PropertyField("Merge Mode", "false", ["true", "false"]),
         "num_ports": PropertyField("Number of Ports", "2"),
         "output_type": PropertyField("Output Type", "dataframe", ["dataframe", "train", "test", "any"]),
+    },
+    "feature_router": {
+        # Feature Router has no configurable properties - it routes based on dtype and profiler findings
+        # Outputs: numerical, categorical, boolean, datetime, id_like (fixed five ports)
+    },
+    "combine_datasets": {
+        "shuffle": PropertyField("Shuffle Rows", "false", ["true", "false"]),
+        "shuffle_strength": PropertyField("Shuffle Strength", "1.0", None, False, "slider", 0.0, 1.0, 0.05, 2),
+        "random_seed": PropertyField("Random Seed", "42", None, False, "number"),
+        "drop_duplicates": PropertyField("Drop Duplicates", "false", ["true", "false"]),
+        "reset_index": PropertyField("Reset Index", "true", ["true", "false"]),
+        "keep_source": PropertyField("Add Source Column", "false", ["true", "false"]),
+        "source_column": PropertyField("Source Column Name", "_source"),
     },
     "combine_models": {
         "num_inputs": PropertyField("Number of Models", "2"),
@@ -1905,6 +2018,42 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "layer5_neurons": PropertyField("Layer 5 Neurons", "8", None, False, "slider", 1, 512, 1, 0),
         # layer_type and connectivity removed - not needed in v1
     },
+    "dl_cnn_architecture": {
+        "num_conv_blocks": PropertyField("Conv Blocks", "3", None, False, "slider", 1, 6, 1, 0),
+        "block1_channels": PropertyField("Block 1 Channels", "32", None, False, "slider", 8, 256, 8, 0),
+        "block1_kernel": PropertyField("Block 1 Kernel", "3", None, False, "slider", 1, 7, 1, 0),
+        "block1_pool": PropertyField("Block 1 Pool", "2", None, False, "slider", 1, 4, 1, 0),
+        "block2_channels": PropertyField("Block 2 Channels", "64", None, False, "slider", 8, 256, 8, 0),
+        "block2_kernel": PropertyField("Block 2 Kernel", "3", None, False, "slider", 1, 7, 1, 0),
+        "block2_pool": PropertyField("Block 2 Pool", "2", None, False, "slider", 1, 4, 1, 0),
+        "block3_channels": PropertyField("Block 3 Channels", "128", None, False, "slider", 8, 256, 8, 0),
+        "block3_kernel": PropertyField("Block 3 Kernel", "3", None, False, "slider", 1, 7, 1, 0),
+        "block3_pool": PropertyField("Block 3 Pool", "2", None, False, "slider", 1, 4, 1, 0),
+        "block4_channels": PropertyField("Block 4 Channels", "128", None, False, "slider", 8, 256, 8, 0),
+        "block4_kernel": PropertyField("Block 4 Kernel", "3", None, False, "slider", 1, 7, 1, 0),
+        "block4_pool": PropertyField("Block 4 Pool", "2", None, False, "slider", 1, 4, 1, 0),
+        "block5_channels": PropertyField("Block 5 Channels", "256", None, False, "slider", 8, 512, 8, 0),
+        "block5_kernel": PropertyField("Block 5 Kernel", "3", None, False, "slider", 1, 7, 1, 0),
+        "block5_pool": PropertyField("Block 5 Pool", "2", None, False, "slider", 1, 4, 1, 0),
+        "block6_channels": PropertyField("Block 6 Channels", "256", None, False, "slider", 8, 512, 8, 0),
+        "block6_kernel": PropertyField("Block 6 Kernel", "3", None, False, "slider", 1, 7, 1, 0),
+        "block6_pool": PropertyField("Block 6 Pool", "2", None, False, "slider", 1, 4, 1, 0),
+        "num_fc_layers": PropertyField("FC Layers", "2", None, False, "slider", 0, 4, 1, 0),
+        "fc1_neurons": PropertyField("FC 1 Neurons", "128", None, False, "slider", 1, 512, 1, 0),
+        "fc2_neurons": PropertyField("FC 2 Neurons", "64", None, False, "slider", 1, 512, 1, 0),
+        "fc3_neurons": PropertyField("FC 3 Neurons", "32", None, False, "slider", 1, 512, 1, 0),
+        "fc4_neurons": PropertyField("FC 4 Neurons", "16", None, False, "slider", 1, 512, 1, 0),
+    },
+    "image_dataset": {
+        "source": PropertyField("Source", "folder", ["folder", "csv"]),
+        "folder_path": PropertyField("Folder Path", "", None, False),
+        "csv_path": PropertyField("CSV Path", "", None, False),
+        "path_column": PropertyField("Path Column", "path", None, False),
+        "label_column": PropertyField("Label Column", "label", None, False),
+        "image_height": PropertyField("Image Height", "64", None, False, "slider", 16, 512, 8, 0),
+        "image_width": PropertyField("Image Width", "64", None, False, "slider", 16, 512, 8, 0),
+        "channels": PropertyField("Channels", "3", None, False, "slider", 1, 4, 1, 0),
+    },
     "dl_activation_config": {
         "target_type": PropertyField(
             "Target Type",
@@ -2009,6 +2158,15 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "model_id": PropertyField("Model ID", "", None, True),
         "model_name": PropertyField("Model Name", "", None, True),
     },
+    "histogram": {
+        "column": PropertyField("Column", ""),
+        "bins": PropertyField("Bins", "30"),
+        "density": PropertyField("Density", "false", ["true", "false"]),
+        "log_scale": PropertyField("Log Scale", "false", ["true", "false"]),
+        "cumulative": PropertyField("Cumulative", "false", ["true", "false"]),
+        "bar_color": PropertyField("Bar Color", "#4ec9b0"),
+        "title": PropertyField("Title", ""),
+    },
     "scatter_plot": {
         "x_column": PropertyField("X Column", ""),
         "y_column": PropertyField("Y Column", ""),
@@ -2045,65 +2203,6 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "gradient_start": PropertyField("Gradient Start Color", "#007acc"),
         "gradient_end": PropertyField("Gradient End Color", "#ff6b6b"),
     },
-    "roc_curve": {
-        "title": PropertyField("Graph Title", "ROC Curve"),
-        "x_label": PropertyField("X Axis Label", "False Positive Rate"),
-        "y_label": PropertyField("Y Axis Label", "True Positive Rate"),
-        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
-        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
-        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
-        "curve_color": PropertyField("Curve Color", "#007acc"),
-        "diagonal_color": PropertyField("Diagonal Line Color", "#666666"),
-        "curve_width": PropertyField("Curve Width", "2"),
-        "point_color": PropertyField("Point Color", "#ff6b6b"),
-        "point_size": PropertyField("Point Size", "6"),
-        "background_color": PropertyField("Background Color", "#1e1e1e"),
-        "grid_color": PropertyField("Grid Color", "#3e3e42"),
-        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
-        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
-        "show_auc": PropertyField("Show AUC Value", "true", ["true", "false"]),
-        "smoothing_enabled": PropertyField("Enable Smoothing", "false", ["true", "false"]),
-        "smoothing_method": PropertyField("Smoothing Method", "none", ["none", "moving_average", "exponential", "savgol", "gaussian", "custom"]),
-        "smoothing_window": PropertyField("Smoothing Window Size", "5"),
-        "smoothing_alpha": PropertyField("Exponential Smoothing Alpha", "0.3"),
-        "smoothing_polyorder": PropertyField("Savitzky-Golay Polynomial Order", "3"),
-        "smoothing_sigma": PropertyField("Gaussian Smoothing Sigma", "1.0"),
-        "smoothing_expression": PropertyField("Custom Smoothing Expression", ""),
-        "color_scheme": PropertyField("Color Scheme", "static", ["static", "gradient", "heatmap", "spectral", "viridis", "plasma"]),
-        "gradient_start": PropertyField("Gradient Start Color", "#007acc"),
-        "gradient_end": PropertyField("Gradient End Color", "#ff6b6b"),
-    },
-    "pr_curve": {
-        "title": PropertyField("Graph Title", "Precision-Recall Curve"),
-        "x_label": PropertyField("X Axis Label", "Recall"),
-        "y_label": PropertyField("Y Axis Label", "Precision"),
-        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
-        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
-        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
-        "curve_color": PropertyField("Curve Color", "#007acc"),
-        "curve_width": PropertyField("Curve Width", "2"),
-        "point_color": PropertyField("Point Color", "#ff6b6b"),
-        "point_size": PropertyField("Point Size", "6"),
-        "background_color": PropertyField("Background Color", "#1e1e1e"),
-        "grid_color": PropertyField("Grid Color", "#3e3e42"),
-        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
-        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
-        "show_ap": PropertyField("Show AP Value", "true", ["true", "false"]),
-    },
-    "confusion_matrix_plot": {
-        "title": PropertyField("Graph Title", "Confusion Matrix"),
-        "x_label": PropertyField("X Axis Label", "Predicted"),
-        "y_label": PropertyField("Y Axis Label", "Actual"),
-        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
-        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
-        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
-        "colormap": PropertyField("Color Map", "Blues", ["Blues", "Reds", "Greens", "Greys", "Viridis", "Plasma", "Inferno", "Magma"]),
-        "show_values": PropertyField("Show Cell Values", "true", ["true", "false"]),
-        "value_color": PropertyField("Value Text Color", "#ffffff"),
-        "background_color": PropertyField("Background Color", "#1e1e1e"),
-        "grid_color": PropertyField("Grid Color", "#3e3e42"),
-        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
-    },
     "feature_distribution": {
         "features": PropertyField("Features (JSON array)", "[]"),
         "plot_type": PropertyField("Plot Type", "histogram", ["histogram", "box", "violin"]),
@@ -2135,26 +2234,21 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "grid_color": PropertyField("Grid Color", "#3e3e42"),
         "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
     },
-    "model_comparison": {
-        "title": PropertyField("Graph Title", "Model Comparison"),
+    "box_plot": {
+        "column": PropertyField("Column", ""),
+        "group_by": PropertyField("Group By", ""),
+        "title": PropertyField("Title", ""),
+        "box_color": PropertyField("Box Color", "#4ec9b0"),
     },
-    "loss_curve": {
-        "title": PropertyField("Graph Title", "Loss Curve"),
-        "x_label": PropertyField("X Axis Label", "Epoch"),
-        "y_label": PropertyField("Y Axis Label", "Loss"),
-        "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
-        "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
-        "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
-        "train_color": PropertyField("Training Color", "#007acc"),
-        "val_color": PropertyField("Validation Color", "#ff6b6b"),
-        "train_width": PropertyField("Training Line Width", "2"),
-        "val_width": PropertyField("Validation Line Width", "2"),
-        "train_style": PropertyField("Training Line Style", "solid", ["solid", "dashed", "dotted", "dashdot"]),
-        "val_style": PropertyField("Validation Line Style", "dashed", ["solid", "dashed", "dotted", "dashdot"]),
-        "background_color": PropertyField("Background Color", "#1e1e1e"),
-        "grid_color": PropertyField("Grid Color", "#3e3e42"),
-        "grid_visible": PropertyField("Show Grid", "true", ["true", "false"]),
-        "legend_visible": PropertyField("Show Legend", "true", ["true", "false"]),
+    "line_plot": {
+        "x_column": PropertyField("X Column", ""),
+        "y_column": PropertyField("Y Column", ""),
+        "series_by": PropertyField("Series By", ""),
+        "title": PropertyField("Title", ""),
+        "x_label": PropertyField("X Axis Label", ""),
+        "y_label": PropertyField("Y Axis Label", ""),
+        "line_color": PropertyField("Line Color", "#007acc"),
+        "line_width": PropertyField("Line Width", "2"),
     },
     "get_variable": {
         "variable_name": PropertyField("Variable Name", "", None, True),
@@ -2194,8 +2288,13 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     },
     "create_column": {
         "column_name": PropertyField("New Column Name", "", None, True),
-        "expression": PropertyField("Expression (e.g., age * 2 + income)", "", None, True),
+        # Expression now comes from a Derived Expression node connected via the 'expression' port.
         "overwrite": PropertyField("Overwrite if Exists", "false", ["true", "false"]),
+    },
+    "derived_expression": {
+        # Same column selector as drop_columns: list of available columns (for reference in expression).
+        "columns": PropertyField("Available Columns (select to reference in expression)", ""),
+        "expression": PropertyField("Expression (Python syntax, e.g., age * 2 + bmi)", "", None, True),
     },
     "rename_columns": {
         "rename_mapping": PropertyField("Rename Mapping (JSON object, e.g., {\"old\": \"new\"})", "{}", None, True),
@@ -2253,6 +2352,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     },
     "feature_selection": {
         "extraction_mode": PropertyField("Feature Extraction Mode", "false", ["true", "false"], False),
+        "target_column": PropertyField("Target Column (required in Selection mode)", "", None, False, "column"),
         "method": PropertyField("Method", "select_k_best", ["select_k_best", "rfe"]),
         "extraction_method": PropertyField("Extraction Method", "pca", ["pca", "kernel_pca", "factor_analysis", "ica", "truncated_svd"]),
         "k": PropertyField("Number of Features (K)", "10"),
@@ -2517,6 +2617,18 @@ class SliderWithEdit(QWidget):
         self._update_label()
         self._updating = False
 
+    def setRange(self, min_val: float, max_val: float) -> None:
+        """Set the range of the slider."""
+        self._min = min_val
+        self._max = max_val
+        scale = 10 ** self._decimals
+        self._slider.setRange(int(min_val * scale), int(max_val * scale))
+        # Clamp current value
+        if self._value < min_val:
+            self.setValue(min_val)
+        elif self._value > max_val:
+            self.setValue(max_val)
+
 
 class CollapsibleGroupBox(QGroupBox):
     """Group box that can be collapsed/expanded like Unity Inspector sections."""
@@ -2725,42 +2837,99 @@ class PropertiesPanel(QWidget):
     def _get_available_columns(self, node: NodeInstance) -> list[str]:
         """Get available columns from connected dataframe input.
         
-        Traces back through all connection types (dataframe, train, test) to find original dataset.
+        Uses schema propagation so that after Drop Columns (or similar) nodes,
+        only columns that still exist are shown.
         """
-        if not self.graph_model or not self.dataset_manager:
+        if not self.graph_model:
             return []
-        
-        columns = []
-        visited = set()
-        to_check = [node.node_id]
-        
-        while to_check and not columns:
-            current_id = to_check.pop(0)
-            if current_id in visited:
+        dataframe_ports = ["dataframe", "data", "input", "train", "test", "df"]
+        for conn in self.graph_model.connections:
+            if conn.target_node != node.node_id:
                 continue
-            visited.add(current_id)
-            
-            # Check all incoming connections for this node
-            for connection in self.graph_model.connections:
-                if connection.target_node == current_id:
-                    source_node = self.graph_model.nodes.get(connection.source_node)
-                    if not source_node:
-                        continue
-                    
-                    # If source is a dataset node, get columns from it
-                    if source_node.definition.type_name in ("dataset", "test_dataset"):
-                        dataset_id = source_node.properties.get("dataset_id")
-                        if dataset_id:
-                            dataset = self.dataset_manager.get_dataset(dataset_id)
-                            if dataset:
-                                columns = list(dataset.dataframe.columns)
-                                break
-                    else:
-                        # Continue tracing back through other nodes
-                        if connection.source_node not in visited:
-                            to_check.append(connection.source_node)
-        
-        return columns
+            if not any(p in conn.target_port.lower() for p in dataframe_ports):
+                continue
+            result = self._get_output_columns_via_schema(conn.source_node, conn.source_port, set())
+            if result is not None:
+                return result
+        return []
+
+    def _get_output_columns_via_schema(self, node_id: str, port_name: str, visited: set) -> Optional[list[str]]:
+        """Compute output columns for (node_id, port_name) by propagating schema through the graph."""
+        import json
+        if node_id in visited:
+            return None
+        visited.add(node_id)
+        node = self.graph_model.nodes.get(node_id) if self.graph_model else None
+        if not node:
+            return None
+        typ = node.definition.type_name
+
+        def upstream_columns(nid: str, port: str) -> Optional[list[str]]:
+            if not self.graph_model:
+                return None
+            for c in self.graph_model.connections:
+                if c.target_node == nid and c.target_port == port:
+                    return self._get_output_columns_via_schema(c.source_node, c.source_port, visited)
+            return None
+
+        if typ == "dataset" or typ == "test_dataset":
+            if not self.dataset_manager:
+                return None
+            dataset_id = node.properties.get("dataset_id")
+            if dataset_id:
+                ref = self.dataset_manager.get_dataset(dataset_id)
+                if ref and ref.dataframe is not None:
+                    return list(ref.dataframe.columns)
+            return None
+
+        if typ == "drop_columns":
+            inp = upstream_columns(node_id, "dataframe")
+            if inp is None:
+                return None
+            columns_str = (node.properties.get("columns") or "").strip()
+            to_drop = []
+            if columns_str:
+                if columns_str.startswith("["):
+                    try:
+                        to_drop = json.loads(columns_str)
+                        if not isinstance(to_drop, list):
+                            to_drop = []
+                    except json.JSONDecodeError:
+                        to_drop = []
+                if not to_drop:
+                    to_drop = [c.strip() for c in columns_str.split(",") if c.strip()]
+            return [c for c in inp if c not in to_drop]
+
+        if typ == "select_columns":
+            inp = upstream_columns(node_id, "dataframe")
+            if inp is None:
+                return None
+            columns_str = (node.properties.get("columns") or "").strip()
+            if not columns_str:
+                return inp
+            to_keep = [c.strip() for c in columns_str.split(",") if c.strip()]
+            if not to_keep:
+                return inp
+            return [c for c in inp if c in to_keep]
+
+        if typ == "feature_router":
+            raw = node.properties.get("_feature_groups", "")
+            if not raw:
+                return []
+            try:
+                groups = json.loads(raw)
+                return list(groups.get(port_name, []))
+            except (json.JSONDecodeError, TypeError):
+                return []
+
+        passthrough = {
+            "data_profiler", "data_cleaner", "missing_value_handler", "outlier_treatment",
+            "feature_scaling", "categorical_encoding", "train_test_split", "data_split",
+            "statistics", "console", "save_dataset", "combine_datasets",
+        }
+        if typ in passthrough:
+            return upstream_columns(node_id, "dataframe")
+        return None
     
     def _get_target_from_connected_dataset(self, node: NodeInstance) -> Optional[str]:
         """Get target column from connected dataset node (traces back through connections)."""
@@ -2845,38 +3014,38 @@ class PropertiesPanel(QWidget):
         
         return None
 
-    def _update_dataset_limits_and_shape(self, node: NodeInstance, row_limit_spin: QSpinBox, shape_label: QLabel, dataset_id: str) -> None:
-        """Update row limit spinner and size label based on selected dataset."""
+    def _update_dataset_limits_and_shape(self, node: NodeInstance, row_limit_widget: SliderWithEdit, shape_label: QLabel, dataset_id: str) -> None:
+        """Update row limit slider and size label based on selected dataset."""
         if not self.dataset_manager or not dataset_id:
-            row_limit_spin.setRange(0, 1_000_000_000)
-            row_limit_spin.setValue(0)
+            row_limit_widget.setRange(0, 1_000_000_000)
+            row_limit_widget.setValue(0)
             shape_label.setText("Rows: — , Cols: —")
             return
         
         ref = self.dataset_manager.get_dataset(dataset_id)
         if not ref or ref.dataframe is None:
-            row_limit_spin.setRange(0, 1_000_000_000)
-            row_limit_spin.setValue(0)
+            row_limit_widget.setRange(0, 1_000_000_000)
+            row_limit_widget.setValue(0)
             shape_label.setText("Rows: — , Cols: —")
             return
         
         rows, cols = ref.dataframe.shape
         shape_label.setText(f"Rows: {rows} , Cols: {cols}")
         
-        # Set spinner max to dataset row count (allow 0 for "all rows")
-        row_limit_spin.blockSignals(True)
+        # Set slider max to dataset row count (allow 0 for "all rows")
+        row_limit_widget.blockSignals(True)
         
-        # Get current value - prefer the spinbox's current value if user is editing, otherwise use saved property
-        current_spinbox_value = row_limit_spin.value()
+        # Get current value - prefer the widget's current value if user is editing, otherwise use saved property
+        current_widget_value = int(row_limit_widget.value())
         try:
             saved_limit = int(node.properties.get("row_limit", "0") or 0)
         except (ValueError, TypeError):
             saved_limit = 0
         
-        # Use the spinbox value if it's valid, otherwise use saved value
+        # Use the widget value if it's valid, otherwise use saved value
         # This preserves user's input while they're editing
-        if 0 <= current_spinbox_value <= rows:
-            current_limit = current_spinbox_value
+        if 0 <= current_widget_value <= rows:
+            current_limit = current_widget_value
         elif 0 <= saved_limit <= rows:
             current_limit = saved_limit
         else:
@@ -2887,14 +3056,15 @@ class PropertiesPanel(QWidget):
                 current_limit = saved_limit
         
         # Update the range to match dataset size
-        row_limit_spin.setRange(0, max(1, rows))
+        # We start start from 0 because 0 means "All Rows"
+        row_limit_widget.setRange(0, max(1, rows))
         
-        # Only update the spinbox value if it's different and invalid, to avoid disrupting user input
-        if current_spinbox_value < 0 or current_spinbox_value > rows:
-            row_limit_spin.setValue(current_limit)
-        # If current spinbox value is valid, keep it (don't change it)
+        # Only update the widget value if it's different and invalid, to avoid disrupting user input
+        if current_widget_value < 0 or current_widget_value > rows:
+            row_limit_widget.setValue(float(current_limit))
+        # If current widget value is valid, keep it (don't change it)
         
-        row_limit_spin.blockSignals(False)
+        row_limit_widget.blockSignals(False)
         
         # Persist the current valid value
         node.properties["row_limit"] = str(current_limit)
@@ -2946,20 +3116,20 @@ class PropertiesPanel(QWidget):
             self._editors["_dataset_shape"] = shape_label
             
             # Row limit
-            row_limit_spin = QSpinBox()
-            row_limit_spin.setRange(0, 1_000_000_000)
+            # Row limit
+            row_limit_slider = SliderWithEdit(min_val=0, max_val=100000, default_val=0, step=100, decimals=0)
             # Initialize using helper to respect dataset size
-            self._update_dataset_limits_and_shape(node, row_limit_spin, shape_label, node.properties.get("dataset_id", ""))
-            def handle_row_limit_change(val: int) -> None:
+            self._update_dataset_limits_and_shape(node, row_limit_slider, shape_label, node.properties.get("dataset_id", ""))
+            def handle_row_limit_change(val: float) -> None:
                 """Handle row limit change - update property without triggering automatic reset."""
                 if not self._active_node or self._active_node.node_id != node.node_id:
                     return
-                node.properties["row_limit"] = str(val)
+                node.properties["row_limit"] = str(int(val))
                 self.properties_changed.emit(node.node_id, dict(node.properties))
             
-            row_limit_spin.valueChanged.connect(handle_row_limit_change)
-            self._add_form_row(form_layout, "Row Limit (0 = all):", row_limit_spin)
-            self._editors["row_limit"] = row_limit_spin
+            row_limit_slider.valueChanged.connect(handle_row_limit_change)
+            self._add_form_row(form_layout, "Row Limit (0 = all):", row_limit_slider)
+            self._editors["row_limit"] = row_limit_slider
             return
         
         # Special handling for filter_rows node
@@ -3043,8 +3213,8 @@ class PropertiesPanel(QWidget):
             return
         
         # Special handling for visualization nodes
-        viz_node_types = ["scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot", 
-                         "feature_distribution", "correlation_heatmap", "loss_curve"]
+        viz_node_types = ["histogram", "scatter_plot", "feature_distribution", "correlation_heatmap",
+                         "box_plot", "line_plot"]
         if node.definition.type_name in viz_node_types:
             self._build_visualization_ui(node, schema)
             return
@@ -3414,6 +3584,15 @@ class PropertiesPanel(QWidget):
         if not self._active_node:
             return
         self._active_node.properties[key] = editor.text()
+        
+        # Set user override flag for columns property on auto-config nodes
+        # This prevents auto-config from overwriting user edits
+        if key == "columns" and self._active_node.definition.type_name in ("feature_scaling", "categorical_encoding", "drop_columns"):
+            self._active_node.properties["columns_user_override"] = "true"
+            # Clear the auto-applied flag since user has taken control
+            if "columns_auto_applied" in self._active_node.properties:
+                del self._active_node.properties["columns_auto_applied"]
+        
         self.properties_changed.emit(self._active_node.node_id, dict(self._active_node.properties))
 
     def _handle_multiline_change(self, key: str, editor: QTextEdit) -> None:
@@ -4259,6 +4438,10 @@ class PropertiesPanel(QWidget):
                     return
                 # Store as JSON array
                 node.properties["columns"] = json.dumps(columns)
+                # Set user override flag to prevent auto-config from overwriting
+                node.properties["columns_user_override"] = "true"
+                if "columns_auto_applied" in node.properties:
+                    del node.properties["columns_auto_applied"]
                 self.properties_changed.emit(node.node_id, dict(node.properties))
             
             columns_drop.columns_changed.connect(handle_columns_change)

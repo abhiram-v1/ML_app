@@ -42,29 +42,45 @@ def _shutdown_nvml() -> None:
 
 
 def _sample_gpu_vram(pid: int) -> float:
-    """Per-process VRAM in MB. Returns 0 if unavailable."""
-    if not _init_nvml():
-        return 0.0
-    total_mb = 0.0
+    """Per-process GPU VRAM in MB. Uses PyTorch's CUDA memory API (reliable on Windows).
+    Falls back to NVML per-process if torch unavailable, then device-wide as last resort."""
+    # Primary: PyTorch CUDA memory (accurate per-process, works on Windows)
     try:
-        import pynvml
-        n = pynvml.nvmlDeviceGetCount()
-        for i in range(n):
-            h = pynvml.nvmlDeviceGetHandleByIndex(i)
-            procs = pynvml.nvmlDeviceGetComputeRunningProcesses(h)
-            for p in procs:
-                if p.pid != pid:
-                    continue
-                v = getattr(p, "usedGpuMemory", 0) or 0
-                if isinstance(v, (int, float)) and 0 <= v < 2**60:
-                    total_mb += v / (1024 * 1024)
+        import torch
+        if torch.cuda.is_available():
+            # memory_allocated = actual tensor memory used by this process
+            allocated = torch.cuda.memory_allocated()
+            if allocated > 0:
+                return allocated / (1024 * 1024)
     except Exception:
         pass
-    return total_mb
+
+    # Fallback 1: NVML per-process (works on Linux, usually 0 on Windows WDDM)
+    if _init_nvml():
+        try:
+            import pynvml
+            total_mb = 0.0
+            n = pynvml.nvmlDeviceGetCount()
+            for i in range(n):
+                h = pynvml.nvmlDeviceGetHandleByIndex(i)
+                procs = pynvml.nvmlDeviceGetComputeRunningProcesses(h)
+                for p in procs:
+                    if p.pid != pid:
+                        continue
+                    v = getattr(p, "usedGpuMemory", 0) or 0
+                    if isinstance(v, (int, float)) and 0 < v < 2**60:
+                        total_mb += v / (1024 * 1024)
+            if total_mb > 0:
+                return total_mb
+        except Exception:
+            pass
+
+    # If both fail, return 0 (no per-process data available)
+    return 0.0
 
 
 def _sample_gpu_util() -> float:
-    """Device-wide GPU utilization % (0–100)."""
+    """Device-wide GPU utilization % (0–100). Raw instantaneous reading from NVML."""
     if not _init_nvml():
         return 0.0
     try:
@@ -74,6 +90,20 @@ def _sample_gpu_util() -> float:
         return float(r.gpu)
     except Exception:
         return 0.0
+
+
+# Number of GPU samples to average (matches Task Manager's ~1–2 s averaging window at 500 ms interval)
+_GPU_AVG_WINDOW = 4
+_gpu_raw_samples: Deque[float] = deque(maxlen=_GPU_AVG_WINDOW)
+
+
+def _sample_gpu_util_smoothed() -> float:
+    """GPU utilization % smoothed over last few samples to align with Task Manager display."""
+    raw = _sample_gpu_util()
+    _gpu_raw_samples.append(raw)
+    if not _gpu_raw_samples:
+        return 0.0
+    return sum(_gpu_raw_samples) / len(_gpu_raw_samples)
 
 
 class ResourceSampler(QObject):
@@ -129,8 +159,14 @@ class ResourceSampler(QObject):
             except Exception:
                 pass
 
-        gpu_pct = _sample_gpu_util()
-        vram_mb = _sample_gpu_vram(self._pid)
+        # Only sample GPU metrics if an NVIDIA GPU was detected.
+        # Avoids calling _init_nvml() and `import torch` every 500ms on CPU-only systems.
+        if _NVML_AVAILABLE:
+            gpu_pct = _sample_gpu_util_smoothed()
+            vram_mb = _sample_gpu_vram(self._pid)
+        else:
+            gpu_pct = 0.0
+            vram_mb = 0.0
 
         self._cpu.append(cpu_pct)
         self._gpu.append(gpu_pct)

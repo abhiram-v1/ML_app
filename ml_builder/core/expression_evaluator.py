@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import ast
+import math
 from typing import Any, Dict
+
+
+def _step(x: float) -> float:
+    """Step (Heaviside) function: 1 if x >= 0 else 0."""
+    return 1.0 if (float(x) >= 0) else 0.0
 
 
 class ExpressionEvaluator:
@@ -9,6 +15,9 @@ class ExpressionEvaluator:
     Safe Python expression evaluator for node system.
     Supports math operations, comparisons, logical operators, and variable access.
     """
+    
+    # Row-dependent functions (injected per row by pipeline when evaluating create_column)
+    ALLOWED_ROW_FUNCTIONS = frozenset({"cumulative_avg", "cumulative_sum", "row_number"})
     
     # Safe builtin functions allowed in expressions
     SAFE_BUILTINS: Dict[str, Any] = {
@@ -26,7 +35,17 @@ class ExpressionEvaluator:
         "bool": bool,
         # Length and size
         "len": len,
-        # Comparisons (no special function needed, operators work)
+        # Math: floor, ceil, step, and common functions
+        "floor": math.floor,
+        "ceil": math.ceil,
+        "step": _step,
+        "sqrt": math.sqrt,
+        "log": math.log,
+        "log10": math.log10,
+        "exp": math.exp,
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
     }
     
     def __init__(self, variable_store=None):
@@ -114,8 +133,10 @@ class ExpressionEvaluator:
             ast.And, ast.Or, ast.Not,
             # Unary
             ast.UAdd, ast.USub,
-            # Binary
+            # Binary / boolean / unary
             ast.BinOp, ast.Compare, ast.BoolOp, ast.UnaryOp,
+            # Conditional expression (x if cond else y)
+            ast.IfExp,
             # Names/Variables
             ast.Name, ast.Load,
             # Function calls (restricted)
@@ -143,12 +164,15 @@ class ExpressionEvaluator:
             if type(child) in FORBIDDEN_NODE_TYPES:
                 raise ValueError(f"Unsafe operation detected: {type(child).__name__}")
             
-            # For function calls, ensure we only allow calls to safe builtins
+            # For function calls, ensure we only allow calls to safe builtins or row-injected functions
             if isinstance(child, ast.Call):
-                # Check if it's calling a builtin function
                 if isinstance(child.func, ast.Name):
                     func_name = child.func.id
-                    if func_name not in self.SAFE_BUILTINS and func_name not in ("__builtins__",):
+                    if (
+                        func_name not in self.SAFE_BUILTINS
+                        and func_name not in self.ALLOWED_ROW_FUNCTIONS
+                        and func_name not in ("__builtins__",)
+                    ):
                         raise ValueError(f"Function '{func_name}' is not allowed in expressions")
     
     def validate(self, expression: str) -> tuple[bool, str]:

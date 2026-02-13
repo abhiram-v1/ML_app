@@ -4,7 +4,7 @@ import threading
 import time
 from dataclasses import dataclass
 from queue import Empty, Full, Queue
-from typing import Dict, Iterable, List, Optional, TypedDict
+from typing import Any, Dict, Iterable, List, Optional, TypedDict
 
 
 class MetricEvent(TypedDict):
@@ -12,6 +12,16 @@ class MetricEvent(TypedDict):
     step: int
     value: float
     timestamp: float
+
+
+class MetricEventWithStatus(MetricEvent, total=False):
+    """Optional fields for training_status overlay (epoch, accuracy, etc.)."""
+    epoch: int
+    train_loss: float
+    val_loss: float
+    accuracy: float
+    lr: float
+    grad_norm: float
 
 
 @dataclass(frozen=True)
@@ -78,16 +88,48 @@ class MetricBus:
             if not queues:
                 self._subs.pop(sub.metric_id, None)
 
-    def publish(self, metric_id: str, step: int, value: float, timestamp: Optional[float] = None) -> None:
-        """Publish a metric event (non-blocking)."""
+    def publish(self, metric_id: str, step: int, value: float, timestamp: Optional[float] = None, **extra: Any) -> None:
+        """Publish a metric event (non-blocking). Optional extra fields (epoch, accuracy, etc.) for overlay."""
         ts = time.time() if timestamp is None else float(timestamp)
         event: MetricEvent = {
             "metric_id": str(metric_id),
             "step": int(step),
             "value": float(value),
             "timestamp": ts,
+            **{k: v for k, v in extra.items() if v is not None},
         }
         self.publish_event(event)
+
+    def publish_status(
+        self,
+        step: int,
+        epoch: Optional[int] = None,
+        train_loss: Optional[float] = None,
+        val_loss: Optional[float] = None,
+        accuracy: Optional[float] = None,
+        lr: Optional[float] = None,
+        grad_norm: Optional[float] = None,
+    ) -> None:
+        """Publish a training_status event for graph overlays (epoch, loss, accuracy, lr). Non-blocking."""
+        event: Dict[str, Any] = {
+            "metric_id": "training_status",
+            "step": int(step),
+            "value": 0.0,
+            "timestamp": time.time(),
+        }
+        if epoch is not None:
+            event["epoch"] = int(epoch)
+        if train_loss is not None:
+            event["train_loss"] = float(train_loss)
+        if val_loss is not None:
+            event["val_loss"] = float(val_loss)
+        if accuracy is not None:
+            event["accuracy"] = float(accuracy)
+        if lr is not None:
+            event["lr"] = float(lr)
+        if grad_norm is not None:
+            event["grad_norm"] = float(grad_norm)
+        self.publish_event(event)  # type: ignore[arg-type]
 
     def publish_event(self, event: MetricEvent) -> None:
         """Publish a pre-built event dict (non-blocking)."""

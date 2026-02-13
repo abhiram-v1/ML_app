@@ -10,6 +10,8 @@ cmake>=3.20
 qtawesome>=1.3.0
 # scipy for advanced smoothing (savgol, gaussian) and data quality analysis
 scipy>=1.11.0
+# Image loading for CNN (Image Dataset node)
+Pillow>=10.0.0
 # Dataset Intelligence System dependencies (strict requirements)
 ydata-profiling>=4.0.0
 cleanlab>=2.5.0

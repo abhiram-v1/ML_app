@@ -82,6 +82,8 @@ ICON_MAPPINGS = {
     "analytics": "mdi.chart-timeline-variant",
     
     # Visualization
+    "histogram": "mdi.chart-bar",
+    "render_plot": "mdi.view-dashboard",
     "scatter_plot": "mdi.chart-scatter-plot",
     "line_chart": "mdi.chart-line",
     "pie_chart": "mdi.chart-pie",
