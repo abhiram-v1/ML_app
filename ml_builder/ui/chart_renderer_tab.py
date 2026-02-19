@@ -10,10 +10,10 @@ Chart Renderer tab: displays charts produced by the Chart Renderer node.
 
 from __future__ import annotations
 
-from typing import List, Optional, TYPE_CHECKING
+from typing import Any, List, Optional, TYPE_CHECKING
 
 from PySide6.QtCore import Qt, Signal, QSize
-from PySide6.QtGui import QKeyEvent, QPainter, QColor, QBrush
+from PySide6.QtGui import QKeyEvent, QPainter, QColor, QBrush, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -26,7 +26,11 @@ from PySide6.QtWidgets import (
     QMenu,
     QFileDialog,
     QMessageBox,
+    QInputDialog,
 )
+
+from .constants import CHART_MIME_TYPE
+from ..core.chart_store import ChartStore
 
 if TYPE_CHECKING:
     from ..core.graph_manager import GraphManager
@@ -74,19 +78,44 @@ class DotButton(QPushButton):
         painter.end()
 
 
+class _DropChartFrame(QFrame):
+    """Frame that accepts drag-and-drop of saved chart (CHART_MIME_TYPE)."""
+
+    def __init__(self, on_drop: Any, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._on_drop = on_drop
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasFormat(CHART_MIME_TYPE):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if not event.mimeData().hasFormat(CHART_MIME_TYPE):
+            return
+        chart_id = bytes(event.mimeData().data(CHART_MIME_TYPE)).decode("utf-8")
+        if chart_id and self._on_drop:
+            self._on_drop(chart_id)
+        event.acceptProposedAction()
+
+
 class ChartRendererTab(QWidget):
     """
     Tab widget that shows one chart at a time with navigation and export.
 
     Public API:
     - set_graph_manager(gm): set the GraphManager (for get_widget in Phase 2).
+    - set_chart_store(store): set the ChartStore for Save and drop-from-panel.
     - set_charts(graph_ids: List[str]): set the list of chart graph_ids; updates dots and stack.
     - focus_tab(): call from main_window to switch to this tab and give it focus.
     """
 
+    chart_saved = Signal()
+
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._graph_manager: Optional[GraphManager] = None
+        self._chart_store: Optional[ChartStore] = None
         self._chart_ids: List[str] = []
         self._current_index = 0
         self._dot_buttons: List[DotButton] = []
@@ -104,6 +133,12 @@ class ChartRendererTab(QWidget):
         # Toolbar: Export, then arrows, then dots
         toolbar = QHBoxLayout()
         toolbar.setSpacing(12)
+
+        self._save_btn = QPushButton("Save")
+        self._save_btn.setToolTip("Save current chart to Saved Charts panel")
+        self._save_btn.setCursor(Qt.PointingHandCursor)
+        self._save_btn.clicked.connect(self._on_save_clicked)
+        toolbar.addWidget(self._save_btn)
 
         self._export_btn = QPushButton("Export")
         self._export_btn.setToolTip("Export current chart as image or PDF")
@@ -137,8 +172,8 @@ class ChartRendererTab(QWidget):
         layout.addLayout(toolbar)
         self._toolbar = self._dots_container  # keep ref for layout
 
-        # Content area: stacked widget (one page per chart) or empty state
-        content = QFrame()
+        # Content area: stacked widget (one page per chart) or empty state; accepts drop of saved charts
+        content = _DropChartFrame(lambda cid: self._on_dropped_saved_chart(cid))
         content.setFrameShape(QFrame.Shape.StyledPanel)
         content.setFrameShadow(QFrame.Shadow.Plain)
         content.setStyleSheet("QFrame { background-color: #252526; border: 1px solid #3e3e42; border-radius: 4px; }")
@@ -170,6 +205,9 @@ class ChartRendererTab(QWidget):
 
     def set_graph_manager(self, gm: Optional[GraphManager]) -> None:
         self._graph_manager = gm
+
+    def set_chart_store(self, store: Optional[ChartStore]) -> None:
+        self._chart_store = store
 
     def set_charts(self, graph_ids: List[str]) -> None:
         """Set the list of chart graph_ids (from Render Node execution). Rebuilds stack and dots."""
@@ -253,6 +291,66 @@ class ChartRendererTab(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def _on_save_clicked(self) -> None:
+        if not self._chart_store:
+            QMessageBox.information(self, "Save Chart", "Chart store not available.")
+            return
+        if not self._chart_ids or self._current_index < 0:
+            QMessageBox.information(
+                self,
+                "Save Chart",
+                "No chart to save. Run the pipeline with visualization nodes connected to the Chart Renderer, or drop a saved chart here first.",
+            )
+            return
+        graph_id = self._chart_ids[self._current_index]
+        plot_spec = self._graph_manager.get_widget_data(graph_id) if self._graph_manager else None
+        if not plot_spec or not isinstance(plot_spec, dict) or "plot_type" not in plot_spec:
+            QMessageBox.warning(self, "Save Chart", "Current chart has no data to save.")
+            return
+        default_name = plot_spec.get("title", "Chart")
+        if self._graph_manager:
+            meta = self._graph_manager.get_metadata(graph_id)
+            if meta:
+                default_name = meta.title or default_name
+        name, ok = QInputDialog.getText(self, "Save Chart", "Chart name:", text=default_name)
+        if not ok or not name.strip():
+            return
+        try:
+            self._chart_store.save_chart(name.strip(), plot_spec)
+            self.chart_saved.emit()
+            QMessageBox.information(self, "Save Chart", f"Saved as '{name.strip()}'.")
+        except Exception as e:
+            QMessageBox.critical(self, "Save Chart", f"Failed to save chart: {e}")
+
+    def _on_dropped_saved_chart(self, chart_id: str) -> None:
+        if not self._chart_store:
+            QMessageBox.information(self, "Charts", "Chart store not available.")
+            return
+        if not self._graph_manager:
+            QMessageBox.information(
+                self,
+                "Charts",
+                "Open a pipeline tab first to view saved charts here.",
+            )
+            return
+        try:
+            plot_spec = self._chart_store.get_plot_spec(chart_id)
+        except Exception as e:
+            QMessageBox.warning(self, "Charts", f"Could not load chart: {e}")
+            return
+        title = plot_spec.get("title", "Saved")
+        plot_type = plot_spec.get("plot_type", "")
+        new_id = self._graph_manager.add_widget_data(
+            plot_spec,
+            node_id="saved",
+            title=title,
+            plot_type=plot_type,
+            auto_open=False,
+        )
+        self.set_charts(self._chart_ids + [new_id])
+        self._current_index = len(self._chart_ids) - 1
+        self._update_ui()
 
     def _on_export_clicked(self) -> None:
         if not self._chart_ids or self._current_index < 0:

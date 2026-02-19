@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
     QLabel, QListWidget, QListWidgetItem, QSplitter, QMessageBox,
     QScrollArea, QGridLayout, QFrame, QSizePolicy, QMenu, QCheckBox,
-    QGroupBox, QLineEdit, QComboBox, QColorDialog,
+    QGroupBox, QLineEdit, QComboBox,
     QFileDialog, QFormLayout, QSlider, QApplication
 )
 from PySide6.QtCore import Qt, QTimer, QPoint, Signal, QSize, QEvent
@@ -24,6 +24,7 @@ from PySide6.QtGui import QMouseEvent, QKeyEvent, QColor, QIcon
 
 from ..core.graph_manager import GraphManager
 from .styles import MODERN_STYLESHEET
+from .widgets import ColorPickerWidget
 
 
 class NumberInput(QWidget):
@@ -1222,7 +1223,8 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_grid_color(self) -> None:
         """Open color dialog for grid color."""
-        color = QColorDialog.getColor(QColor(self._grid_color), None, "Choose Grid Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(QColor(self._grid_color), None, "Choose Grid Color")
         if color.isValid():
             self._grid_color = color.name()
             self.grid_color_btn.setText(color.name())
@@ -1231,7 +1233,8 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_bg_color(self) -> None:
         """Open color dialog for background color."""
-        color = QColorDialog.getColor(QColor(self._bg_color), None, "Choose Background Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(QColor(self._bg_color), None, "Choose Background Color")
         if color.isValid():
             self._bg_color = color.name()
             self.bg_color_btn.setText(color.name())
@@ -1240,7 +1243,8 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_plot_color(self) -> None:
         """Open color dialog for plot color."""
-        color = QColorDialog.getColor(QColor(self._plot_color), None, "Choose Plot Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(QColor(self._plot_color), None, "Choose Plot Color")
         if color.isValid():
             self._plot_color = color.name()
             self.plot_color_btn.setText(color.name())

@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from PySide6.QtCore import QRectF
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QCheckBox
 
 try:
     import pyqtgraph as pg
@@ -23,6 +23,29 @@ AXIS_PEN = "#3e3e42"
 TEXT_COLOR = "#e0e0e0"
 
 
+def _add_chart_legend_footer(layout: QVBoxLayout, spec: Dict[str, Any]) -> None:
+    """Add a footer line to non-evaluation charts: X axis, Y axis, Dataset name, Date."""
+    x_axis = (spec.get("x_axis_label") or spec.get("x_label") or "").strip()
+    y_axis = (spec.get("y_axis_label") or spec.get("y_label") or "").strip()
+    dataset_name = (spec.get("dataset_name") or "").strip()
+    chart_date = (spec.get("chart_date") or "").strip()
+    if not any([x_axis, y_axis, dataset_name, chart_date]):
+        return
+    parts = []
+    if x_axis:
+        parts.append(f"X: {x_axis}")
+    if y_axis:
+        parts.append(f"Y: {y_axis}")
+    if dataset_name:
+        parts.append(f"Dataset: {dataset_name}")
+    if chart_date:
+        parts.append(f"Date: {chart_date}")
+    footer = QLabel("  |  ".join(parts))
+    footer.setStyleSheet(f"color: #808080; font-size: 10px; padding: 4px 0; background: transparent;")
+    footer.setWordWrap(True)
+    layout.addWidget(footer)
+
+
 def build_widget_from_spec(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> Optional[QWidget]:
     """Dispatch by plot_type to the appropriate builder. Returns a QWidget or None."""
     plot_type = get_plot_type(spec)
@@ -36,6 +59,18 @@ def build_widget_from_spec(spec: Dict[str, Any], parent: Optional[QWidget] = Non
         return build_boxplot(spec, parent)
     if plot_type == "line":
         return build_lineplot(spec, parent)
+    if plot_type == "roc_curve":
+        return build_roc_curve(spec, parent)
+    if plot_type == "pr_curve":
+        return build_pr_curve(spec, parent)
+    if plot_type == "confusion_matrix":
+        return build_confusion_matrix(spec, parent)
+    if plot_type == "residual_plot":
+        return build_residual_plot(spec, parent)
+    if plot_type == "prediction_vs_actual":
+        return build_prediction_vs_actual(spec, parent)
+    if plot_type == "placeholder_message":
+        return build_placeholder_message(spec, parent)
     if pg is None:
         placeholder = QLabel("PyQtGraph not available")
         placeholder.setStyleSheet("color: #808080; padding: 16px;")
@@ -105,6 +140,7 @@ def build_histogram(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> Q
     vb.setLimits(xMin=x_min, xMax=x_max, yMin=y_min, yMax=y_max)
 
     layout.addWidget(plot)
+    _add_chart_legend_footer(layout, spec)
     return container
 
 
@@ -183,6 +219,7 @@ def build_scatter(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
         vb.setLimits(xMin=x_min - dx, xMax=x_max + dx, yMin=y_min - dy, yMax=y_max + dy)
 
     layout.addWidget(plot)
+    _add_chart_legend_footer(layout, spec)
     return container
 
 
@@ -244,6 +281,7 @@ def build_heatmap(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
                 text.setPos(j + 0.5, i + 0.5)
                 plot.addItem(text)
     layout.addWidget(plot)
+    _add_chart_legend_footer(layout, spec)
     return container
 
 
@@ -369,6 +407,7 @@ def build_boxplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
         vb.setLimits(xMin=x_center - 1, xMax=x_center + 1, yMin=y_min, yMax=y_max)
 
     layout.addWidget(plot)
+    _add_chart_legend_footer(layout, spec)
     return container
 
 
@@ -476,4 +515,477 @@ def build_lineplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QW
         vb.setLimits(xMin=x_min - dx, xMax=x_max + dx, yMin=y_min - dy, yMax=y_max + dy)
 
     layout.addWidget(plot)
+    _add_chart_legend_footer(layout, spec)
+    return container
+
+
+# Palette for multi-curve ROC/PR (first curve uses curve_color from spec)
+CURVE_PALETTE = ["#4ec9b0", "#007acc", "#ce9178", "#c586c0", "#569cd6", "#dcdcaa"]
+
+
+def build_roc_curve(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:
+    """Build ROC curve plot from plot_spec with interactive controls."""
+    container = QWidget(parent)
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+
+    if pg is None:
+        layout.addWidget(QLabel("PyQtGraph not available"))
+        return container
+
+    import numpy as np
+    title = spec.get("title", "ROC Curve")
+    curves = spec.get("curves") or []
+    curve_color = spec.get("curve_color", "#4ec9b0")
+    if not isinstance(curve_color, str) or not (curve_color or "").strip().startswith("#"):
+        curve_color = "#4ec9b0"
+    curve_color = (curve_color or "#4ec9b0").strip()
+    
+    # Initial state from spec, default True
+    initial_show_auc = spec.get("show_auc", True)
+
+    plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    plot.setTitle(title, color=TEXT_COLOR)
+    plot.setLabel("bottom", "False Positive Rate")
+    plot.setLabel("left", "True Positive Rate")
+    plot.getAxis("bottom").setPen(AXIS_PEN)
+    plot.getAxis("left").setPen(AXIS_PEN)
+    plot.getAxis("bottom").setTextPen(TEXT_COLOR)
+    plot.getAxis("left").setTextPen(TEXT_COLOR)
+    plot.addLegend(offset=(10, 10), pen=AXIS_PEN, textColor=TEXT_COLOR)
+
+    # Add controls
+    controls_layout = QHBoxLayout()
+    cb_show_auc = QCheckBox("Show AUC")
+    cb_show_auc.setChecked(initial_show_auc)
+    cb_show_auc.setStyleSheet(f"color: {TEXT_COLOR};")
+    controls_layout.addWidget(cb_show_auc)
+    controls_layout.addStretch()
+
+    # Pre-process curve data
+    processed_curves = []
+    for i, c in enumerate(curves):
+        fpr = c.get("fpr") or []
+        tpr = c.get("tpr") or []
+        if len(fpr) != len(tpr) or len(fpr) == 0:
+            continue
+        
+        color = curve_color if i == 0 else CURVE_PALETTE[i % len(CURVE_PALETTE)]
+        label = c.get("label", f"Model {i + 1}")
+        auc_val = c.get("auc")
+        
+        processed_curves.append({
+            "x": np.asarray(fpr, dtype=np.float64),
+            "y": np.asarray(tpr, dtype=np.float64),
+            "color": color,
+            "label": label,
+            "auc": auc_val
+        })
+
+    def update_plot():
+        plot.clear()
+        # Add diagonal guide line (legend updates automatically when we addItem with name=)
+        plot.plot(x=[0, 1], y=[0, 1], pen=pg.mkPen(AXIS_PEN, width=1, style=pg.QtCore.Qt.PenStyle.DashLine))
+        
+        show_auc = cb_show_auc.isChecked()
+        
+        x_min, x_max = float("inf"), float("-inf")
+        y_min, y_max = float("inf"), float("-inf")
+        
+        for c in processed_curves:
+            label = c["label"]
+            auc_val = c["auc"]
+            
+            if show_auc and auc_val is not None:
+                display_name = f"{label} (AUC = {auc_val:.3f})"
+            else:
+                display_name = label
+            
+            pen = pg.mkPen(c["color"], width=2)
+            plot.addItem(pg.PlotDataItem(
+                x=c["x"],
+                y=c["y"],
+                pen=pen,
+                name=display_name,
+            ))
+            
+            if c["x"].size > 0:
+                x_min = min(x_min, c["x"].min())
+                x_max = max(x_max, c["x"].max())
+                y_min = min(y_min, c["y"].min())
+                y_max = max(y_max, c["y"].max())
+        
+        if x_min != float("inf"):
+            pad = 0.02
+            plot.setXRange(max(0, x_min - pad), min(1, x_max + pad), padding=0.02)
+            plot.setYRange(max(0, y_min - pad), min(1, y_max + pad), padding=0.02)
+            vb = plot.getViewBox()
+            vb.setLimits(xMin=0, xMax=1, yMin=0, yMax=1)
+
+    # Initial draw
+    update_plot()
+    
+    # Connect signal
+    cb_show_auc.stateChanged.connect(lambda state: update_plot())
+
+    layout.addWidget(plot)
+    layout.addLayout(controls_layout)
+    return container
+
+
+def build_pr_curve(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:
+    """Build Precision-Recall curve plot from plot_spec with interactive controls."""
+    container = QWidget(parent)
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+
+    if pg is None:
+        layout.addWidget(QLabel("PyQtGraph not available"))
+        return container
+
+    import numpy as np
+    title = spec.get("title", "Precision-Recall Curve")
+    curves = spec.get("curves") or []
+    curve_color = spec.get("curve_color", "#4ec9b0")
+    if not isinstance(curve_color, str) or not (curve_color or "").strip().startswith("#"):
+        curve_color = "#4ec9b0"
+    curve_color = (curve_color or "#4ec9b0").strip()
+    
+    initial_show_auc_ap = spec.get("show_auc_ap", True)
+
+    plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    plot.setTitle(title, color=TEXT_COLOR)
+    plot.setLabel("bottom", "Recall")
+    plot.setLabel("left", "Precision")
+    plot.getAxis("bottom").setPen(AXIS_PEN)
+    plot.getAxis("left").setPen(AXIS_PEN)
+    plot.getAxis("bottom").setTextPen(TEXT_COLOR)
+    plot.getAxis("left").setTextPen(TEXT_COLOR)
+    plot.addLegend(offset=(10, 10), pen=AXIS_PEN, textColor=TEXT_COLOR)
+
+    # Add controls
+    controls_layout = QHBoxLayout()
+    cb_show_ap = QCheckBox("Show AP")
+    cb_show_ap.setChecked(initial_show_auc_ap)
+    cb_show_ap.setStyleSheet(f"color: {TEXT_COLOR};")
+    controls_layout.addWidget(cb_show_ap)
+    controls_layout.addStretch()
+
+    # Pre-process curve data
+    processed_curves = []
+    for i, c in enumerate(curves):
+        precision = c.get("precision") or []
+        recall = c.get("recall") or []
+        if len(precision) != len(recall) or len(precision) == 0:
+            continue
+        
+        color = curve_color if i == 0 else CURVE_PALETTE[i % len(CURVE_PALETTE)]
+        label = c.get("label", f"Model {i + 1}")
+        ap = c.get("ap")
+        
+        processed_curves.append({
+            "x": np.asarray(recall, dtype=np.float64),
+            "y": np.asarray(precision, dtype=np.float64),
+            "color": color,
+            "label": label,
+            "ap": ap
+        })
+
+    def update_plot():
+        plot.clear()
+        show_ap = cb_show_ap.isChecked()
+        
+        x_min, x_max = float("inf"), float("-inf")
+        y_min, y_max = float("inf"), float("-inf")
+        
+        for c in processed_curves:
+            label = c["label"]
+            ap = c["ap"]
+            
+            if show_ap and ap is not None:
+                display_name = f"{label} (AP = {ap:.3f})"
+            else:
+                display_name = label
+            
+            pen = pg.mkPen(c["color"], width=2)
+            plot.addItem(pg.PlotDataItem(
+                x=c["x"],
+                y=c["y"],
+                pen=pen,
+                name=display_name,
+            ))
+            
+            if c["x"].size > 0:
+                x_min = min(x_min, c["x"].min())
+                x_max = max(x_max, c["x"].max())
+                y_min = min(y_min, c["y"].min())
+                y_max = max(y_max, c["y"].max())
+        
+        if x_min != float("inf"):
+            pad = 0.02
+            plot.setXRange(max(0, x_min - pad), min(1, x_max + pad), padding=0.02)
+            plot.setYRange(max(0, y_min - pad), min(1, y_max + pad), padding=0.02)
+            vb = plot.getViewBox()
+            vb.setLimits(xMin=0, xMax=1, yMin=0, yMax=1)
+
+    # Initial draw
+    update_plot()
+    
+    cb_show_ap.stateChanged.connect(lambda state: update_plot())
+
+    layout.addWidget(plot)
+    layout.addLayout(controls_layout)
+    return container
+
+
+def _make_teal_lut(hex_color: str, n: int = 256):
+    """Build a white -> hex_color lookup table for confusion matrix heatmap."""
+    import numpy as np
+    try:
+        h = hex_color.strip()
+        if h.startswith("#"):
+            h = h[1:]
+        r = int(h[0:2], 16) / 255.0
+        g = int(h[2:4], 16) / 255.0
+        b = int(h[4:6], 16) / 255.0
+    except Exception:
+        r, g, b = 0.31, 0.79, 0.69  # #4ec9b0
+    lut = np.zeros((n, 4), dtype=np.uint8)
+    for i in range(n):
+        t = i / (n - 1) if n > 1 else 1.0
+        lut[i] = [
+            int(255 * (1 - t) + r * 255 * t),
+            int(255 * (1 - t) + g * 255 * t),
+            int(255 * (1 - t) + b * 255 * t),
+            255,
+        ]
+    return lut
+
+
+def build_confusion_matrix(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:
+    """Build confusion matrix heatmap from plot_spec with optional per-class breakdown."""
+    container = QWidget(parent)
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+
+    if pg is None:
+        layout.addWidget(QLabel("PyQtGraph not available"))
+        return container
+
+    import numpy as np
+    matrix = spec.get("matrix")
+    labels = spec.get("labels") or []
+    if not matrix:
+        layout.addWidget(QLabel("No confusion matrix data"))
+        return container
+
+    try:
+        arr = np.asarray(matrix, dtype=np.float64)
+    except Exception:
+        layout.addWidget(QLabel("Invalid matrix data"))
+        return container
+
+    nrows, ncols = arr.shape
+    if nrows == 0 or ncols == 0:
+        layout.addWidget(QLabel("Empty matrix"))
+        return container
+
+    title = spec.get("title", "Confusion Matrix")
+    normalized = spec.get("normalized", False)
+    per_class_breakdown = spec.get("per_class_breakdown") or []
+    color_scheme = (spec.get("color_scheme") or "#4ec9b0").strip()
+    if not color_scheme.startswith("#"):
+        color_scheme = "#4ec9b0"
+
+    # Normalize for display: 0..1 for color scale
+    v_min, v_max = float(np.nanmin(arr)), float(np.nanmax(arr))
+    if v_max > v_min:
+        arr_norm = (arr - v_min) / (v_max - v_min)
+    else:
+        arr_norm = np.zeros_like(arr) if v_max == 0 else np.ones_like(arr)
+    arr_norm = np.clip(arr_norm, 0.0, 1.0)
+    arr_norm = arr_norm[::-1, :]  # row 0 at top
+
+    plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    plot.setTitle(title, color=TEXT_COLOR)
+    plot.getAxis("bottom").setPen(AXIS_PEN)
+    plot.getAxis("left").setPen(AXIS_PEN)
+    plot.getAxis("bottom").setTextPen(TEXT_COLOR)
+    plot.getAxis("left").setTextPen(TEXT_COLOR)
+    img = pg.ImageItem(image=arr_norm)
+    img.setRect(QRectF(0, 0, ncols, nrows))
+    img.setLevels([0.0, 1.0])
+    img.setLookupTable(_make_teal_lut(color_scheme))
+    plot.addItem(img)
+    plot.setAspectLocked(True)
+    plot.setXRange(0, ncols)
+    plot.setYRange(0, nrows)
+    if labels:
+        n = len(labels)
+        ax_bottom = plot.getAxis("bottom")
+        ax_left = plot.getAxis("left")
+        ax_bottom.setTicks([[(i + 0.5, labels[i] if i < n else str(i)) for i in range(ncols)]])
+        ax_left.setTicks([[(nrows - 0.5 - i, labels[i] if i < n else str(i)) for i in range(nrows)]])
+    # Show values in cells
+    for i in range(nrows):
+        for j in range(ncols):
+            val = arr[nrows - 1 - i, j]
+            if normalized:
+                text = f"{val:.2f}"
+            else:
+                text = str(int(val))
+            text_item = pg.TextItem(text=text, color=TEXT_COLOR, anchor=(0.5, 0.5))
+            text_item.setPos(j + 0.5, i + 0.5)
+            plot.addItem(text_item)
+
+    layout.addWidget(plot)
+
+    if per_class_breakdown:
+        breakdown_layout = QHBoxLayout()
+        lbl_header = QLabel("Per-class:")
+        lbl_header.setStyleSheet(f"color: {TEXT_COLOR};")
+        breakdown_layout.addWidget(lbl_header)
+        for row in per_class_breakdown:
+            label = row.get("label", "")
+            p = row.get("precision")
+            r = row.get("recall")
+            f1 = row.get("f1")
+            parts = [f"P={p:.2f}" if p is not None else "", f"R={r:.2f}" if r is not None else "", f"F1={f1:.2f}" if f1 is not None else ""]
+            s = " ".join(p for p in parts if p)
+            lbl = QLabel(f"{label}: {s}")
+            lbl.setStyleSheet(f"color: {TEXT_COLOR}; font-size: 11px;")
+            breakdown_layout.addWidget(lbl)
+        breakdown_layout.addStretch()
+        layout.addLayout(breakdown_layout)
+
+    return container
+
+
+def build_residual_plot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:
+    """Build residual (y_true - y_pred) vs y_pred scatter plot."""
+    container = QWidget(parent)
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+
+    if pg is None:
+        layout.addWidget(QLabel("PyQtGraph not available"))
+        return container
+
+    import numpy as np
+    y_pred = spec.get("y_pred") or []
+    residuals = spec.get("residuals") or []
+    if len(y_pred) != len(residuals) or len(y_pred) == 0:
+        layout.addWidget(QLabel("No residual data"))
+        return container
+
+    title = spec.get("title", "Residual Plot")
+    zero_line = spec.get("zero_line", True)
+    point_color = (spec.get("point_color") or "#4ec9b0").strip()
+    if not point_color.startswith("#"):
+        point_color = "#4ec9b0"
+
+    x_arr = np.asarray(y_pred, dtype=np.float64)
+    y_arr = np.asarray(residuals, dtype=np.float64)
+
+    plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    plot.setTitle(title, color=TEXT_COLOR)
+    plot.setLabel("bottom", "Predicted")
+    plot.setLabel("left", "Residual")
+    plot.getAxis("bottom").setPen(AXIS_PEN)
+    plot.getAxis("left").setPen(AXIS_PEN)
+    plot.getAxis("bottom").setTextPen(TEXT_COLOR)
+    plot.getAxis("left").setTextPen(TEXT_COLOR)
+
+    if zero_line:
+        x_min, x_max = float(x_arr.min()), float(x_arr.max())
+        plot.plot(x=[x_min, x_max], y=[0, 0], pen=pg.mkPen(AXIS_PEN, width=1, style=pg.QtCore.Qt.PenStyle.DashLine))
+    scatter = pg.PlotDataItem(
+        x=x_arr,
+        y=y_arr,
+        pen=None,
+        symbol="o",
+        symbolSize=6,
+        symbolBrush=pg.mkBrush(point_color),
+    )
+    plot.addItem(scatter)
+    if x_arr.size > 0 and y_arr.size > 0:
+        pad_x = (float(np.nanmax(x_arr)) - float(np.nanmin(x_arr))) * 0.05 or 0.5
+        pad_y = (float(np.nanmax(y_arr)) - float(np.nanmin(y_arr))) * 0.05 or 0.5
+        plot.setXRange(float(np.nanmin(x_arr)) - pad_x, float(np.nanmax(x_arr)) + pad_x, padding=0.02)
+        plot.setYRange(float(np.nanmin(y_arr)) - pad_y, float(np.nanmax(y_arr)) + pad_y, padding=0.02)
+
+    layout.addWidget(plot)
+    return container
+
+
+def build_prediction_vs_actual(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:
+    """Build scatter plot of actual (x) vs predicted (y) with optional y=x diagonal."""
+    container = QWidget(parent)
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+
+    if pg is None:
+        layout.addWidget(QLabel("PyQtGraph not available"))
+        return container
+
+    import numpy as np
+    y_true = spec.get("y_true") or []
+    y_pred = spec.get("y_pred") or []
+    if len(y_true) != len(y_pred) or len(y_true) == 0:
+        layout.addWidget(QLabel("No prediction vs actual data"))
+        return container
+
+    title = spec.get("title", "Prediction vs Actual")
+    show_diagonal = spec.get("show_diagonal", True)
+    point_color = (spec.get("point_color") or "#4ec9b0").strip()
+    if not point_color.startswith("#"):
+        point_color = "#4ec9b0"
+
+    x_arr = np.asarray(y_true, dtype=np.float64)
+    y_arr = np.asarray(y_pred, dtype=np.float64)
+    lo = min(float(np.nanmin(x_arr)), float(np.nanmin(y_arr)))
+    hi = max(float(np.nanmax(x_arr)), float(np.nanmax(y_arr)))
+
+    plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    plot.setTitle(title, color=TEXT_COLOR)
+    plot.setLabel("bottom", "Actual")
+    plot.setLabel("left", "Predicted")
+    plot.getAxis("bottom").setPen(AXIS_PEN)
+    plot.getAxis("left").setPen(AXIS_PEN)
+    plot.getAxis("bottom").setTextPen(TEXT_COLOR)
+    plot.getAxis("left").setTextPen(TEXT_COLOR)
+
+    if show_diagonal:
+        plot.plot(x=[lo, hi], y=[lo, hi], pen=pg.mkPen(AXIS_PEN, width=1, style=pg.QtCore.Qt.PenStyle.DashLine))
+    scatter = pg.PlotDataItem(
+        x=x_arr,
+        y=y_arr,
+        pen=None,
+        symbol="o",
+        symbolSize=6,
+        symbolBrush=pg.mkBrush(point_color),
+    )
+    plot.addItem(scatter)
+    pad = (hi - lo) * 0.05 if hi > lo else 0.5
+    plot.setXRange(lo - pad, hi + pad, padding=0.02)
+    plot.setYRange(lo - pad, hi + pad, padding=0.02)
+    vb = plot.getViewBox()
+    vb.setAspectLocked(True)
+
+    layout.addWidget(plot)
+    return container
+
+
+def build_placeholder_message(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:
+    """Show a short message (e.g. 'Regression only') when a viz node gets wrong problem type."""
+    container = QWidget(parent)
+    layout = QVBoxLayout(container)
+    msg = spec.get("message", "No data")
+    title = spec.get("title", "")
+    label = QLabel(msg)
+    label.setStyleSheet(f"color: #808080; padding: 16px; font-size: 13px;")
+    label.setWordWrap(True)
+    layout.addWidget(label)
+    if title:
+        label.setToolTip(title)
     return container

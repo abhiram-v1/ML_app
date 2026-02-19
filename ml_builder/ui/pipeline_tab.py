@@ -913,6 +913,21 @@ class PipelineTab(QWidget):
         
         if outcome.success:
             self.status_message.emit("Training completed successfully", True)
+            # Apply property updates from tuner so algorithm node UI reflects tuned values
+            if getattr(outcome, "property_updates", None) and self.node_scene:
+                graph = self.node_scene.graph_model
+                for node_id, props in outcome.property_updates.items():
+                    node = graph.nodes.get(node_id)
+                    if node is None:
+                        continue
+                    for key, value in props.items():
+                        if key in node.properties:
+                            node.properties[key] = value
+                    self.node_scene.properties_changed.emit(node_id, dict(node.properties))
+                    # Refresh inline editors (sliders, etc.) so they show the new values
+                    node_item = self.node_scene._node_items.get(node_id)
+                    if node_item and hasattr(node_item, "refresh_inline_editors"):
+                        node_item.refresh_inline_editors()
             # If Render Node ran, update Chart Renderer tab and focus it (defer so main thread sees updates)
             if self.graph_manager:
                 gm = self.graph_manager
@@ -977,7 +992,8 @@ class PipelineTab(QWidget):
 
         # Graph updates
         viz_node_types = [
-            "histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot"
+            "histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot",
+            "roc_curve", "pr_curve", "confusion_matrix", "residual_plot", "prediction_vs_actual",
         ]
         
         if node.definition.type_name in viz_node_types:
@@ -1366,9 +1382,64 @@ class PipelineTab(QWidget):
             "data_profiler", "data_cleaner", "missing_value_handler", "outlier_treatment",
             "feature_scaling", "categorical_encoding", "train_test_split", "data_split",
             "statistics", "console", "save_dataset", "combine_datasets",
+            "group_by", "breakpoint",
         }
         if typ in passthrough:
             return upstream_columns(node_id, "dataframe")
+            
+        # Create Column: appends a new column
+        if typ == "create_column":
+            inp = upstream_columns(node_id, "dataframe")
+            if inp is None:
+                return None
+            new_col = (node.properties.get("column_name") or "").strip()
+            if new_col and new_col not in inp:
+                return inp + [new_col]
+            return inp
+        
+        # Aggregate: output is group-by columns + aggregated target column
+        if typ == "aggregate":
+            inp = upstream_columns(node_id, "dataframe")
+            if inp is None:
+                return None
+            target_col = (node.properties.get("target_column") or "").strip()
+            output_name = (node.properties.get("output_column_name") or "").strip()
+            if not output_name:
+                output_name = target_col  # default: keep original name
+            
+            # Find group-by columns from the upstream Group By node
+            group_cols = []
+            for c in graph.connections:
+                if c.target_node == node_id and c.target_port == "dataframe":
+                    src = graph.nodes.get(c.source_node)
+                    if src and src.definition.type_name == "group_by":
+                        try:
+                            group_cols = json.loads(
+                                src.properties.get("group_by_columns", "[]")
+                            )
+                        except (json.JSONDecodeError, TypeError):
+                            group_cols = []
+                    break
+            
+            # Remove target col from group cols (same logic as execution)
+            group_cols = [c for c in group_cols if c != target_col]
+            
+            result_cols = list(group_cols)
+            if output_name:
+                result_cols.append(output_name)
+            return result_cols if result_cols else None
+        
+        # Generic fallback: assume node passes columns through
+        # (better than returning None which falls all the way back to raw dataset)
+        for c in graph.connections:
+            if c.target_node == node_id:
+                if any(p in c.target_port.lower() for p in
+                       ["dataframe", "data", "input", "train", "test", "df"]):
+                    result = self._get_output_columns_via_schema(
+                        c.source_node, c.source_port, visited
+                    )
+                    if result is not None:
+                        return result
         
         return None
 

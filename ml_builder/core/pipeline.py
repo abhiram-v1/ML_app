@@ -6,6 +6,7 @@ import os
 import sys
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import re
 import numpy as np
@@ -17,9 +18,12 @@ from sklearn.metrics import (
     accuracy_score,
     classification_report,
     confusion_matrix,
+    f1_score,
     mean_absolute_error,
     mean_squared_error,
+    precision_score,
     r2_score,
+    recall_score,
     silhouette_score,
     roc_curve,
     auc,
@@ -229,6 +233,7 @@ class ExecutionOutcome:
     metrics: Dict[str, Any] | None = None
     all_metrics: Dict[str, Dict[str, Any]] | None = None  # node_id -> metrics dict
     artifacts: Dict[str, Any] | None = None
+    property_updates: Dict[str, Dict[str, Any]] | None = None  # node_id -> {prop_key: value} for UI sync after tune
 
 
 class PipelineExecutor:
@@ -249,6 +254,8 @@ class PipelineExecutor:
         self._resume_requested = False
         # Cancellation state (used for long-running training loops)
         self._cancel_requested = False
+        # Spawn store: maps channel_id -> payload for wireless data passing
+        self._spawn_store: Dict[str, Any] = {}
         # Executor dispatch map: type_name -> callable(instance, inputs, graph)
         # This replaces the large if-chain in _execute_node with an O(1) lookup
         # while preserving existing behavior via small wrapper lambdas.
@@ -289,9 +296,9 @@ class PipelineExecutor:
         execs["select_columns"] = lambda inst, inputs, graph: self._exec_select_columns(inst, inputs)
         execs["train_test_split"] = lambda inst, inputs, graph: self._exec_split(inst, inputs)
         execs["data_split"] = lambda inst, inputs, graph: self._exec_data_split(inst, inputs)
-        execs["combine_models"] = lambda inst, inputs, graph: self._exec_combine_models(inst, inputs)
         execs["combine_datasets"] = lambda inst, inputs, graph: self._exec_combine_datasets(inst, inputs)
-        execs["standard_scaler"] = lambda inst, inputs, graph: self._exec_scaler(inputs)
+        execs["schema_converter"] = lambda inst, inputs, graph: self._exec_schema_converter(inst, inputs)
+        execs["spawn"] = lambda inst, inputs, graph: self._exec_spawn(inst, inputs)
         execs["data_balancer"] = lambda inst, inputs, graph: self._exec_balancer(inst, inputs)
         execs["data_profiler"] = lambda inst, inputs, graph: self._exec_data_profiler(inst, inputs)
         execs["feature_router"] = lambda inst, inputs, graph: self._exec_feature_router(inst, inputs)
@@ -338,12 +345,16 @@ class PipelineExecutor:
         execs["correlation_heatmap"] = lambda inst, inputs, graph: self._exec_correlation_heatmap(inst, inputs)
         execs["box_plot"] = lambda inst, inputs, graph: self._exec_box_plot(inst, inputs)
         execs["line_plot"] = lambda inst, inputs, graph: self._exec_line_plot(inst, inputs)
+        execs["roc_curve"] = lambda inst, inputs, graph: self._exec_roc_curve(inst, inputs)
+        execs["pr_curve"] = lambda inst, inputs, graph: self._exec_pr_curve(inst, inputs)
+        execs["confusion_matrix"] = lambda inst, inputs, graph: self._exec_confusion_matrix(inst, inputs)
+        execs["residual_plot"] = lambda inst, inputs, graph: self._exec_residual_plot(inst, inputs)
+        execs["prediction_vs_actual"] = lambda inst, inputs, graph: self._exec_prediction_vs_actual(inst, inputs)
 
         # Variables / logic
         execs["get_variable"] = lambda inst, inputs, graph: self._exec_get_variable(inst, inputs)
         execs["set_variable"] = lambda inst, inputs, graph: self._exec_set_variable(inst, inputs)
         execs["increment_variable"] = lambda inst, inputs, graph: self._exec_increment_variable(inst, inputs)
-        execs["expression"] = lambda inst, inputs, graph: self._exec_expression(inst, inputs)
         execs["python_code"] = lambda inst, inputs, graph: self._exec_python_code(inst, inputs)
         execs["filter_rows"] = lambda inst, inputs, graph: self._exec_filter_rows(inst, inputs)
         execs["branch"] = lambda inst, inputs, graph: self._exec_branch(inst, inputs)
@@ -369,7 +380,6 @@ class PipelineExecutor:
         # Advanced / proposed nodes
         execs["feature_encoder"] = lambda inst, inputs, graph: self._exec_feature_encoder(inst, inputs)
         execs["feature_selector"] = lambda inst, inputs, graph: self._exec_feature_selector(inst, inputs)
-        execs["base_model_selector"] = lambda inst, inputs, graph: self._exec_base_model_selector(inst, inputs)
         execs["hyperparameter_tuner"] = lambda inst, inputs, graph: self._exec_hyperparameter_tuner(inst, inputs)
         execs["cross_validator"] = lambda inst, inputs, graph: self._exec_cross_validator(inst, inputs)
         execs["xgboost"] = lambda inst, inputs, graph: self._exec_xgboost(inst, inputs)
@@ -492,9 +502,11 @@ class PipelineExecutor:
     ) -> ExecutionOutcome:
         # Reset state for new pipeline execution
         self.variable_store.clear()
+        self._spawn_store.clear()
         self._paused = False  # Reset pause state for fresh run
         self._pause_state = None
         self._pause_node_id = None
+        self._pending_property_updates: Dict[str, Dict[str, Any]] = {}
         
         try:
             ordered_nodes = self._topological_sort(graph)
@@ -757,9 +769,10 @@ class PipelineExecutor:
         first_metrics_key = self._find_metrics_output_key(graph)
         metrics = port_values.get(first_metrics_key) if first_metrics_key else None
         
+        pu = self._pending_property_updates if self._pending_property_updates else None
         if isinstance(metrics, dict) or all_metrics:
-            return ExecutionOutcome(True, "Training complete", metrics, all_metrics if all_metrics else None, artifacts or None)
-        return ExecutionOutcome(True, "Pipeline executed", None, None, artifacts or None)
+            return ExecutionOutcome(True, "Training complete", metrics, all_metrics if all_metrics else None, artifacts or None, pu)
+        return ExecutionOutcome(True, "Pipeline executed", None, None, artifacts or None, pu)
 
     def _find_source_model_node(self, graph: GraphModel, metrics_node_id: str) -> str | None:
         """Find the model node that feeds into this metrics node."""
@@ -857,8 +870,8 @@ class PipelineExecutor:
         inputs: Dict[str, Any] = {}
         instance = graph.nodes.get(node_id)
         
-        # For metrics and model_comparison nodes, collect all model inputs as a list
-        if instance and instance.definition.type_name in ("metrics", "model_comparison"):
+        # For metrics, model_comparison, and ROC/PR curve nodes, collect all model inputs as a list
+        if instance and instance.definition.type_name in ("metrics", "model_comparison", "roc_curve", "pr_curve"):
             model_inputs = []
             test_data = None
             for connection in graph.connections:
@@ -873,7 +886,7 @@ class PipelineExecutor:
                         test_data = value
             if model_inputs:
                 inputs["models"] = model_inputs
-            if test_data:
+            if test_data is not None:
                 inputs["test_data"] = test_data
         elif instance and instance.definition.type_name == "render_plot":
             # Collect all plot_spec inputs into a list (multiple viz nodes can connect)
@@ -2769,10 +2782,8 @@ class PipelineExecutor:
         )
 
     def _exec_saved_model_ref(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute Saved Model node - loads model and optionally makes predictions.
-        
-        If dataframe input is provided: makes predictions and outputs both dataframe and model.
-        If no dataframe input: outputs only model metadata (for use with Extract node).
+        """Execute Saved Model node - loads model and outputs model payload only.
+        Use the Predict node with Saved Model + test data to run predictions.
         """
         if self.model_store is None:
             raise ValueError("Model store not available")
@@ -2781,14 +2792,10 @@ class PipelineExecutor:
         if not model_id:
             raise ValueError("Saved Model node missing model reference")
         
-        # Load model metadata and bundle
         meta = self.model_store.load_metadata(model_id)
         bundle = self.model_store.load_model_bundle(model_id)
-        
-        # Build model payload for Extract node compatibility
         estimator = bundle.get("estimator")
         
-        # Extract feature names and schema details
         feature_names = []
         feature_schema_details = []
         if meta.feature_schema:
@@ -2801,14 +2808,12 @@ class PipelineExecutor:
                     "options": spec.options,
                 })
         
-        # Get target column from the original dataset if available
         target_column = None
         if meta.dataset_id and self.datasets:
             dataset_ref = self.datasets.get_dataset(meta.dataset_id)
             if dataset_ref and dataset_ref.target_column:
                 target_column = dataset_ref.target_column
         
-        # Try to extract feature importances from the estimator
         feature_importances = {}
         if estimator is not None:
             if hasattr(estimator, 'feature_importances_'):
@@ -2816,7 +2821,6 @@ class PipelineExecutor:
                 if feature_names and len(feature_names) == len(importances):
                     feature_importances = dict(zip(feature_names, [float(x) for x in importances]))
                 else:
-                    # Use encoded_columns if available
                     enc_cols = bundle.get("encoded_columns", [])
                     if enc_cols and len(enc_cols) == len(importances):
                         feature_importances = dict(zip(enc_cols, [float(x) for x in importances]))
@@ -2836,14 +2840,12 @@ class PipelineExecutor:
                 else:
                     feature_importances = {f"feature_{i}": float(x) for i, x in enumerate(coef)}
         
-        # Get classes for classifiers
         classes = None
         n_classes = None
         if estimator is not None and hasattr(estimator, 'classes_'):
             classes = [str(c) for c in estimator.classes_]
             n_classes = len(classes)
         
-        # Get hyperparameters
         hyperparameters = {}
         if estimator is not None and hasattr(estimator, 'get_params'):
             try:
@@ -2855,7 +2857,6 @@ class PipelineExecutor:
             except Exception:
                 pass
         
-        # Build comprehensive model output
         model_payload = {
             "estimator": estimator,
             "problem_type": meta.problem_type,
@@ -2874,92 +2875,140 @@ class PipelineExecutor:
             "created_at": meta.created_at,
             "is_imported": meta.is_imported,
             "framework": meta.framework or "sklearn",
-            # Pre-extracted metadata for Extract node
             "feature_importances": feature_importances,
             "classes": classes,
             "n_classes": n_classes,
             "hyperparameters": hyperparameters,
         }
-        
-        # Check if dataframe input is provided
-        payload = inputs.get("dataframe")
-        
-        if payload is None:
-            # No dataframe - output only model metadata (for Extract node)
-            return NodeExecutionResult(
-                outputs={
-                    "dataframe": None,  # No predictions without input data
-                    "model": model_payload,
-                }
-            )
-        
-        # Dataframe provided - make predictions
-        df: pd.DataFrame = payload["data"].copy()
-        if df.empty:
-            raise ValueError("Saved Model requires non-empty dataframe input for predictions")
-        
-        # Get target column name - try to get from dataset, otherwise use default
-        target_column = "predictions"  # Default name
-        if meta.dataset_id:
-            dataset_ref = self.datasets.get_dataset(meta.dataset_id)
-            if dataset_ref and dataset_ref.target_column:
-                target_column = dataset_ref.target_column
-        
-        # Check if target column already exists in input dataframe with values
-        if target_column in df.columns:
-            # Check if the column has any non-null values
-            if df[target_column].notna().any():
-                raise ValueError(
-                    f"Input dataset already contains the target column '{target_column}' with values. "
-                    f"Did you mean to create predictions in a new column instead? "
-                    f"Consider dropping the '{target_column}' column from your input dataset or using a different column name for predictions."
-                )
-        
-        # Prepare data for prediction - similar to inference.py but adapted for pipeline
-        encoded_columns = bundle.get("encoded_columns", [])
-        
-        # One-hot encode categorical columns
-        encoded = pd.get_dummies(df, drop_first=True)
-        encoded = encoded.reindex(columns=encoded_columns, fill_value=0)
-        data = encoded
-        
-        # Apply preprocessors
-        for step in bundle.get("preprocessors", []):
-            processor = step.get("object")
-            if processor is None:
-                continue
-            transformed = processor.transform(data.values if isinstance(data, pd.DataFrame) else data)
-            if isinstance(data, pd.DataFrame) and hasattr(transformed, "shape"):
-                if transformed.ndim == 2:
-                    data = pd.DataFrame(transformed, columns=data.columns)
+        return NodeExecutionResult(outputs={"model": model_payload})
+    
+    def _exec_predict(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
+        """Run model prediction on test data. Drops target column from test data if present."""
+        model_payload = inputs.get("model")
+        if not model_payload or not isinstance(model_payload, dict):
+            raise ValueError("Predict node requires a model input (e.g. from Saved Model)")
+        estimator = model_payload.get("estimator")
+        if estimator is None:
+            raise ValueError("Predict node received a model with no estimator")
+
+        test_payload = inputs.get("test_data")
+        if not test_payload or not isinstance(test_payload, dict):
+            raise ValueError("Predict node requires test_data input (dataframe)")
+        df = test_payload.get("data")
+        if df is None or not isinstance(df, pd.DataFrame):
+            raise ValueError("Predict node requires test_data with a DataFrame")
+        df = df.copy()
+
+        # Drop target column if present so the model predicts from features only
+        target_column = model_payload.get("target_column")
+        if not target_column and test_payload.get("target"):
+            target_column = test_payload.get("target")
+        if not target_column:
+            for name in ("target", "label", "y", "class", "outcome"):
+                if name in df.columns:
+                    target_column = name
+                    break
+        if target_column and target_column in df.columns:
+            df = df.drop(columns=[target_column])
+
+        # Prepare feature matrix: use saved-model encoding if available, else select feature columns
+        encoded_columns = model_payload.get("encoded_columns", [])
+        preprocessors = model_payload.get("preprocessors", [])
+        feature_names = model_payload.get("feature_names") or model_payload.get("feature_columns")
+        current_column_order = None  # list of column names in same order as X (for alignment)
+
+        if encoded_columns or preprocessors:
+            encoded = pd.get_dummies(df, drop_first=True)
+            encoded = encoded.reindex(columns=encoded_columns, fill_value=0)
+            current_column_order = list(encoded.columns)
+            data = encoded
+            for step in preprocessors:
+                proc = step.get("object") if isinstance(step, dict) else None
+                if proc is None:
+                    continue
+                transformed = proc.transform(data.values if isinstance(data, pd.DataFrame) else data)
+                if isinstance(data, pd.DataFrame) and hasattr(transformed, "shape"):
+                    if transformed.ndim == 2:
+                        data = pd.DataFrame(transformed, columns=data.columns)
+                    else:
+                        data = transformed
                 else:
                     data = transformed
+            X = data.values if isinstance(data, pd.DataFrame) else data
+        else:
+            if not feature_names and hasattr(estimator, "feature_names_in_"):
+                feature_names = list(estimator.feature_names_in_)
+            if feature_names:
+                missing = [c for c in feature_names if c not in df.columns]
+                if missing:
+                    raise ValueError(
+                        f"Predict: test data is missing feature columns: {missing}. "
+                        f"Model expects: {feature_names}"
+                    )
+                X = df[feature_names]
+                current_column_order = list(feature_names)
             else:
-                data = transformed
-        
-        # Make predictions
-        predictions = estimator.predict(data)
-        
-        # Add predictions as a column to the dataframe
-        df_result = df.copy()
-        df_result[target_column] = predictions
-        
-        # Return both dataframe and model outputs
-        return NodeExecutionResult(
-            outputs={
-                "dataframe": {
-                    "data": df_result,
-                    "target": target_column,
-                    "problem_type": meta.problem_type,
-                    "dataset_id": payload.get("dataset_id"),
-                    "dataset_name": payload.get("dataset_name"),
-                    "raw_schema": payload.get("raw_schema"),
-                    "preprocessors": payload.get("preprocessors", []),
-                },
-                "model": model_payload,
-            }
-        )
-    
+                numeric = df.select_dtypes(include=[np.number])
+                if numeric.empty:
+                    raise ValueError("Predict: no numeric columns in test data and model has no feature list")
+                X = numeric
+                current_column_order = list(numeric.columns)
+            if hasattr(X, "values"):
+                X = X.values
+
+        # Align to estimator's expected features (avoids shape mismatch when saved
+        # encoded_columns had more columns than the model was actually fit on, e.g. target)
+        if hasattr(estimator, "feature_names_in_"):
+            expected = list(estimator.feature_names_in_)
+            n_expected = len(expected)
+            X = np.asarray(X)
+            if X.ndim >= 2 and X.shape[1] != n_expected and current_column_order is not None:
+                try:
+                    col_list = list(current_column_order)
+                    indices = []
+                    for c in expected:
+                        if c in col_list:
+                            indices.append(col_list.index(c))
+                        else:
+                            raise ValueError(
+                                f"Predict: model expects feature {c!r} not in prepared data. "
+                                f"Prepared columns: {col_list!r}"
+                            )
+                    X = X[:, indices]
+                except ValueError:
+                    raise
+            elif X.ndim >= 2 and X.shape[1] != n_expected:
+                # No column names: take first n_expected columns as best-effort
+                X = X[:, :n_expected]
+
+        predictions = estimator.predict(X)
+        if hasattr(predictions, "tolist"):
+            pred_list = predictions.tolist()
+        else:
+            pred_list = list(predictions)
+
+        problem_type = model_payload.get("problem_type") or "unknown"
+        dataset_id = test_payload.get("dataset_id", "")
+        dataset_name = test_payload.get("dataset_name", "Custom Dataset")
+        model_name = model_payload.get("model_name", "Model")
+
+        predictions_output = {
+            "y_pred": predictions,
+            "X_test": X,
+            "problem_type": problem_type,
+            "dataset_id": dataset_id,
+            "dataset_name": dataset_name,
+            "node_id": instance.node_id,
+            "model_name": model_name,
+            "predictions": pred_list,
+            "is_custom_prediction": True,
+        }
+        return NodeExecutionResult(outputs={"predictions": predictions_output})
+
+    def _exec_prediction_results(self, inputs: Dict[str, Any], instance: NodeInstance, graph: GraphModel) -> NodeExecutionResult:
+        """Prediction Results is a sink node; it receives predictions from Predict node. No output."""
+        return NodeExecutionResult(outputs={})
+
     def _exec_save_dataset(self, inputs: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
         """Execute Save Dataset node - saves dataframe to dataset manager."""
         payload = inputs.get("dataframe")
@@ -3133,35 +3182,6 @@ class PipelineExecutor:
                         outputs[output_spec.name] = input_data
             
             return NodeExecutionResult(outputs=outputs)
-
-    def _exec_combine_models(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Combine Models node: takes multiple model inputs and combines them into a list."""
-        # Collect all model inputs
-        models = []
-        effective_inputs = instance.get_effective_inputs()
-        
-        # Get models from dynamic input ports
-        for input_spec in effective_inputs:
-            if input_spec.direction == PortDirection.INPUT and input_spec.name.startswith("model_"):
-                model_value = inputs.get(input_spec.name)
-                if model_value is not None:
-                    models.append(model_value)
-        
-        # Fallback: try to get any model inputs
-        if not models:
-            for key, value in inputs.items():
-                if key.startswith("model_") or (isinstance(value, dict) and "estimator" in value):
-                    models.append(value)
-        
-        if not models:
-            raise ValueError("Combine Models requires at least one model input")
-        
-        # Return combined models as a list
-        return NodeExecutionResult(
-            outputs={
-                "models": models
-            }
-        )
 
     def _merge_dataset_payloads_by_columns(self, payloads: list[dict]) -> dict:
         """Merge dataset payloads by column, aligned by row identifiers."""
@@ -3391,45 +3411,126 @@ class PipelineExecutor:
             }
         )
 
-    def _exec_scaler(self, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        train_payload = inputs.get("train")
-        test_payload = inputs.get("test")
-        if train_payload is None or test_payload is None:
-            raise ValueError("Standard Scaler requires train/test inputs")
+    def _exec_schema_converter(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Convert target dataset schema to match reference dataset schema."""
+        ref_payload = inputs.get("reference_data")
+        target_payload = inputs.get("target_data")
+        
+        if ref_payload is None:
+            raise ValueError("Schema Converter requires Reference Dataset (Input A)")
+        if target_payload is None:
+            raise ValueError("Schema Converter requires Target Dataset (Input B)")
+            
+        ref_df = ref_payload["data"]
+        target_df = target_payload["data"]
+        
+        if len(ref_df.columns) != len(target_df.columns):
+            raise ValueError(
+                f"Schema Mismatch: Reference has {len(ref_df.columns)} columns, "
+                f"Target has {len(target_df.columns)} columns. Column counts must be identical for conversion."
+            )
+            
+        # Create a new dataframe for output, starting with target data
+        out_df = target_df.copy()
+        new_columns = []
+        
+        # Validate and convert column by column
+        for i in range(len(ref_df.columns)):
+            ref_col_name = ref_df.columns[i]
+            target_col_name = target_df.columns[i]
+            
+            ref_dtype = ref_df.dtypes.iloc[i]
+            target_dtype = target_df.dtypes.iloc[i]
+            
+            # Basic domain compatibility check
+            is_ref_numeric = pd.api.types.is_numeric_dtype(ref_dtype)
+            is_target_numeric = pd.api.types.is_numeric_dtype(target_dtype)
+            
+            if is_ref_numeric != is_target_numeric:
+                # Allow int vs float, but not number vs object/string
+                # Strict validation as requested
+                raise ValueError(
+                    f"Domain Incompatibility at column index {i}: "
+                    f"Reference column '{ref_col_name}' is {ref_dtype} (Numeric={is_ref_numeric}), "
+                    f"but Target column '{target_col_name}' is {target_dtype} (Numeric={is_target_numeric}). "
+                    f"Data domains must be compatible."
+                )
+            
+            new_columns.append(ref_col_name)
+            
+            # Cast type explicitly to match reference
+            # Use try-except to catch conversion errors (e.g. overflow, or safe cast issues)
+            try:
+                if is_ref_numeric:
+                    # For numeric, simple cast usually works unless overflow
+                    out_df[target_col_name] = out_df[target_col_name].astype(ref_dtype)
+                else:
+                    # For non-numeric (object/category), ensure type matches
+                    out_df[target_col_name] = out_df[target_col_name].astype(ref_dtype)
+            except Exception as e:
+                raise ValueError(
+                    f"Type Conversion Failed at column index {i} ('{target_col_name}' -> '{ref_col_name}'): "
+                    f"Could not cast {target_dtype} to {ref_dtype}. Details: {str(e)}"
+                )
 
-        scaler = StandardScaler()
-        X_train = scaler.fit_transform(train_payload["X"])
-        X_test = scaler.transform(test_payload["X"])
-        encoded_columns = train_payload.get("encoded_columns")
-        if encoded_columns is not None:
-            X_train = pd.DataFrame(X_train, columns=encoded_columns)
-            X_test = pd.DataFrame(X_test, columns=encoded_columns)
-        preprocessors = list(train_payload.get("preprocessors", []))
-        preprocessors.append({"type": "standard_scaler", "object": scaler})
-        return NodeExecutionResult(
-            outputs={
-                "train": {
-                    "X": X_train,
-                    "y": train_payload["y"],
-                    "problem_type": train_payload.get("problem_type"),
-                    "dataset_id": train_payload.get("dataset_id"),
-                    "dataset_name": train_payload.get("dataset_name"),
-                    "raw_schema": train_payload.get("raw_schema"),
-                    "encoded_columns": train_payload.get("encoded_columns"),
-                    "preprocessors": preprocessors,
-                },
-                "test": {
-                    "X": X_test,
-                    "y": test_payload["y"],
-                    "problem_type": test_payload.get("problem_type"),
-                    "dataset_id": test_payload.get("dataset_id"),
-                    "dataset_name": test_payload.get("dataset_name"),
-                    "raw_schema": test_payload.get("raw_schema"),
-                    "encoded_columns": test_payload.get("encoded_columns"),
-                    "preprocessors": preprocessors,
-                },
-            }
-        )
+        # Rename columns to match reference schema perfectly
+        out_df.columns = new_columns
+        
+        # Construct output payload
+        output_payload = {
+            "data": out_df,
+            # Inherit key metadata from Reference (Input A) to ensure downstream compatibility
+            "target": ref_payload.get("target"),
+            "problem_type": ref_payload.get("problem_type"),
+            # Dataset ID is essentially new, but tracking source helps
+            "dataset_id": None, 
+            "dataset_name": f"Converted({target_payload.get('dataset_name', 'Target')})",
+            "raw_schema": ref_payload.get("raw_schema"), # Schema is now strictly Reference's
+            "preprocessors": target_payload.get("preprocessors", []) + ["SchemaConverter"],
+        }
+        
+        return NodeExecutionResult(outputs={"output": output_payload})
+
+    def _exec_spawn(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Spawn node: wireless data passing within the same tab.
+        
+        Spawn mode (use_mode=false): 
+            Accepts any input, stores it in the spawn store keyed by channel ID,
+            and passes it through.
+        Spawn Use mode (use_mode=true):
+            Retrieves data from the spawn store by channel ID and outputs it.
+        """
+        use_mode = instance.properties.get("use_mode", "false") == "true"
+        channel = instance.properties.get("spawn_channel", "1").strip()
+        
+        if not channel:
+            raise ValueError("Spawn node requires a Channel ID")
+        
+        if use_mode:
+            # ── Spawn Use mode: retrieve from store ──
+            if channel not in self._spawn_store:
+                raise ValueError(
+                    f"Spawn Use #{channel}: No data found for channel '{channel}'. "
+                    f"Make sure a Spawn node with the same Channel ID has been executed first. "
+                    f"Available channels: {list(self._spawn_store.keys()) or 'none'}"
+                )
+            
+            stored_data = self._spawn_store[channel]
+            return NodeExecutionResult(outputs={"output": stored_data})
+        else:
+            # ── Spawn mode: store and passthrough ──
+            input_data = inputs.get("input")
+            if input_data is None:
+                raise ValueError(
+                    f"Spawn #{channel}: No input data received. "
+                    f"Connect a node to the input port."
+                )
+            
+            # Store in spawn store for later retrieval by Spawn Use nodes
+            self._spawn_store[channel] = input_data
+            
+            # Pass through the data so downstream nodes can still use it
+            return NodeExecutionResult(outputs={"passthrough": input_data})
 
     def _exec_balancer(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Balance classes using train data only. Leakage-free: fit_resample is applied only to train; test is not used."""
@@ -3679,12 +3780,40 @@ class PipelineExecutor:
             
         return X, y, problem_type, target_col
 
+    def _effective_params(self, instance: NodeInstance, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        """Merge instance.properties with optional inputs['parameters'] for tuning."""
+        effective = dict(instance.properties)
+        params = inputs.get("parameters")
+        if isinstance(params, dict):
+            effective.update(params)
+        return effective
+
+    def _record_property_updates_if_tuned(self, instance: NodeInstance, effective: Dict[str, Any], inputs: Dict[str, Any]) -> None:
+        """If this node received parameters input (from tuner), record effective params for UI sync after run."""
+        params = inputs.get("parameters")
+        if not isinstance(params, dict) or len(params) == 0:
+            return
+        # Map tuner param names to node property names (e.g. CatBoost uses iterations/depth/random_seed)
+        key_aliases = {"n_estimators": "iterations", "max_depth": "depth", "random_state": "random_seed"}
+        updates = {}
+        for k in instance.properties:
+            v = None
+            if k in effective:
+                v = effective[k]
+            elif k in key_aliases and key_aliases[k] in effective:
+                v = effective[key_aliases[k]]
+            if v is not None:
+                updates[k] = str(v) if not isinstance(v, str) else v
+        if updates:
+            self._pending_property_updates[instance.node_id] = updates
+
     def _exec_random_forest(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         train_payload = inputs.get("train")
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("Random Forest requires train/test data")
 
+        effective = self._effective_params(instance, inputs)
         # Handle target selection and encoding if needed
         X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
         X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
@@ -3693,9 +3822,9 @@ class PipelineExecutor:
         if not problem_type:
              problem_type = "classification"
 
-        n_estimators = int(instance.properties.get("n_estimators", 200))
-        max_depth = instance.properties.get("max_depth")
-        random_state = int(instance.properties.get("random_state", 42))
+        n_estimators = int(effective.get("n_estimators", 200))
+        max_depth = effective.get("max_depth")
+        random_state = int(effective.get("random_state", 42))
         
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
@@ -3751,6 +3880,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "RandomForest" + ("Regressor" if problem_type == "regression" else "Classifier"),
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "RandomForest")
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -3759,7 +3889,7 @@ class PipelineExecutor:
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("SVM requires train/test data")
-        
+        effective = self._effective_params(instance, inputs)
         # Handle target selection and encoding if needed
         X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
         X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
@@ -3767,11 +3897,11 @@ class PipelineExecutor:
         if not problem_type:
              problem_type = "classification"
 
-        kernel = instance.properties.get("kernel", "rbf")
-        c = float(instance.properties.get("c", "1.0"))
-        gamma_str = instance.properties.get("gamma", "scale")
+        kernel = effective.get("kernel", "rbf")
+        c = float(effective.get("c", "1.0"))
+        gamma_str = effective.get("gamma", "scale")
         gamma = gamma_str if gamma_str in ("scale", "auto") else float(gamma_str)
-        random_state = int(instance.properties.get("random_state", 42))
+        random_state = int(effective.get("random_state", 42))
         
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
@@ -3812,6 +3942,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "SVM",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "SVM")
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -3820,14 +3951,14 @@ class PipelineExecutor:
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("Logistic Regression requires train/test data")
-        
+        effective = self._effective_params(instance, inputs)
         # Handle target selection and encoding if needed
         X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
         X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
         
-        c = float(instance.properties.get("c", "1.0"))
-        max_iter = int(instance.properties.get("max_iter", "1000"))
-        random_state = int(instance.properties.get("random_state", 42))
+        c = float(effective.get("c", "1.0"))
+        max_iter = int(effective.get("max_iter", "1000"))
+        random_state = int(effective.get("random_state", 42))
         
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
@@ -3858,6 +3989,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "LogisticRegression",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "LogisticRegression")
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -3866,26 +3998,26 @@ class PipelineExecutor:
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("Linear Regression requires train/test data")
-        
+        effective = self._effective_params(instance, inputs)
         # Handle target selection and encoding if needed
         X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
         X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
         
         # Get parameters
-        degree = int(instance.properties.get("degree", "1") or "1")
-        solver = instance.properties.get("solver", "normal").lower()
-        loss = instance.properties.get("loss", "squared_error").lower()
-        regularization = instance.properties.get("regularization", "none").lower()
-        alpha = float(instance.properties.get("alpha", "1.0") or "1.0")
-        l1_ratio = float(instance.properties.get("l1_ratio", "0.5") or "0.5")  # For elasticnet
-        fit_intercept = instance.properties.get("fit_intercept", "true").lower() == "true"
-        max_iter = int(instance.properties.get("max_iter", "1000") or "1000")
-        learning_rate = instance.properties.get("learning_rate", "constant").lower()
-        learning_rate_init = float(instance.properties.get("learning_rate_init", "0.01") or "0.01")
-        random_state = int(instance.properties.get("random_state", "42") or "42")
-        tol = float(instance.properties.get("tolerance", "1e-3") or "1e-3")
-        include_bias = instance.properties.get("include_bias", "true").lower() == "true"
-        interaction_only = instance.properties.get("interaction_only", "false").lower() == "true"
+        degree = int(effective.get("degree", "1") or "1")
+        solver = effective.get("solver", "normal").lower()
+        loss = effective.get("loss", "squared_error").lower()
+        regularization = effective.get("regularization", "none").lower()
+        alpha = float(effective.get("alpha", "1.0") or "1.0")
+        l1_ratio = float(effective.get("l1_ratio", "0.5") or "0.5")  # For elasticnet
+        fit_intercept = effective.get("fit_intercept", "true").lower() == "true"
+        max_iter = int(effective.get("max_iter", "1000") or "1000")
+        learning_rate = effective.get("learning_rate", "constant").lower()
+        learning_rate_init = float(effective.get("learning_rate_init", "0.01") or "0.01")
+        random_state = int(effective.get("random_state", "42") or "42")
+        tol = float(effective.get("tolerance", "1e-3") or "1e-3")
+        include_bias = effective.get("include_bias", "true").lower() == "true"
+        interaction_only = effective.get("interaction_only", "false").lower() == "true"
         
         # Apply polynomial features if degree > 1
         poly_transformer = None
@@ -3978,6 +4110,7 @@ class PipelineExecutor:
                         "algorithm": algorithm_name,
                         "X_test": X_test,
                     }
+                    self._record_property_updates_if_tuned(instance, effective, inputs)
                     self._save_model_if_requested(instance, model_payload, algorithm_name)
                     return NodeExecutionResult(outputs={"model": model_payload})
                 
@@ -4000,6 +4133,7 @@ class PipelineExecutor:
             "algorithm": algorithm_name,
             "X_test": X_test,
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, algorithm_name)
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -4008,7 +4142,7 @@ class PipelineExecutor:
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("Gradient Boosting requires train/test data")
-        
+        effective = self._effective_params(instance, inputs)
         # Handle target selection and encoding if needed
         X_train, y_train, problem_type, target_col = self._prepare_model_data(instance, train_payload)
         X_test, y_test, _, _ = self._prepare_model_data(instance, test_payload, target_col=target_col, is_test=True)
@@ -4016,10 +4150,10 @@ class PipelineExecutor:
         if not problem_type:
              problem_type = "classification"
 
-        n_estimators = int(instance.properties.get("n_estimators", "100"))
-        learning_rate = float(instance.properties.get("learning_rate", "0.1"))
-        max_depth = int(instance.properties.get("max_depth", "3"))
-        random_state = int(instance.properties.get("random_state", 42))
+        n_estimators = int(effective.get("n_estimators", "100"))
+        learning_rate = float(effective.get("learning_rate", "0.1"))
+        max_depth = int(effective.get("max_depth", "3"))
+        random_state = int(effective.get("random_state", 42))
         
         if problem_type == "regression":
             model = GradientBoostingRegressor(
@@ -4052,6 +4186,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "GradientBoosting",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "GradientBoosting")
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -4060,10 +4195,10 @@ class PipelineExecutor:
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("AdaBoost requires train/test data")
-        
-        n_estimators = int(instance.properties.get("n_estimators", "50"))
-        learning_rate = float(instance.properties.get("learning_rate", "1.0"))
-        random_state = int(instance.properties.get("random_state", 42))
+        effective = self._effective_params(instance, inputs)
+        n_estimators = int(effective.get("n_estimators", "50"))
+        learning_rate = float(effective.get("learning_rate", "1.0"))
+        random_state = int(effective.get("random_state", 42))
         
         model = AdaBoostClassifier(n_estimators=n_estimators, learning_rate=learning_rate, random_state=random_state)
         model.fit(train_payload["X"], train_payload["y"])
@@ -4082,6 +4217,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "AdaBoost",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "AdaBoost")
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -4090,10 +4226,10 @@ class PipelineExecutor:
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("KNN requires train/test data")
-        
+        effective = self._effective_params(instance, inputs)
         problem_type = train_payload.get("problem_type") or test_payload.get("problem_type") or "classification"
-        n_neighbors = int(instance.properties.get("n_neighbors", "5"))
-        weights = instance.properties.get("weights", "uniform")
+        n_neighbors = int(effective.get("n_neighbors", "5"))
+        weights = effective.get("weights", "uniform")
         
         # Use GPU if available and requested
         if self.device == "gpu" and CUML_IMPORTED and cuml is not None:
@@ -4133,6 +4269,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "KNN",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "KNN")
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -4141,8 +4278,8 @@ class PipelineExecutor:
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
             raise ValueError("Naive Bayes requires train/test data")
-        
-        alpha = float(instance.properties.get("alpha", "1.0"))
+        effective = self._effective_params(instance, inputs)
+        alpha = float(effective.get("alpha", "1.0"))
         
         model = GaussianNB(var_smoothing=alpha)
         model.fit(train_payload["X"], train_payload["y"])
@@ -4161,6 +4298,7 @@ class PipelineExecutor:
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": "NaiveBayes",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "NaiveBayes")
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -4208,31 +4346,18 @@ class PipelineExecutor:
         
         # Get parameters - use problem_type from node properties first, then from data
         problem_type = instance.properties.get("problem_type", problem_type_from_data or "classification")
-        num_layers = int(instance.properties.get("num_layers", "3"))
         layer1 = int(instance.properties.get("layer1_neurons", "64"))
-        layer2 = int(instance.properties.get("layer2_neurons", "32"))
-        layer3 = int(instance.properties.get("layer3_neurons", "16"))
+        
+        # Force single hidden layer as per new UI design
+        hidden_layer_sizes = (layer1,)
+        num_layers = 1
+
         activation = instance.properties.get("activation", "relu")
         epochs = int(instance.properties.get("epochs", "100"))
         batch_size = int(instance.properties.get("batch_size", "32"))
         learning_rate = float(instance.properties.get("learning_rate", "0.001"))
         optimizer = instance.properties.get("optimizer", "adam")
         random_state = int(instance.properties.get("random_state", "42"))
-        
-        # Build hidden layer sizes based on num_layers
-        hidden_layers = []
-        if num_layers >= 1:
-            hidden_layers.append(layer1)
-        if num_layers >= 2:
-            hidden_layers.append(layer2)
-        if num_layers >= 3:
-            hidden_layers.append(layer3)
-        # For layers > 3, add decreasing neurons
-        for i in range(3, num_layers):
-            prev_neurons = hidden_layers[-1] if hidden_layers else 16
-            hidden_layers.append(max(8, prev_neurons // 2))
-        
-        hidden_layer_sizes = tuple(hidden_layers)
         
         # Map activation functions
         activation_map = {
@@ -5034,7 +5159,7 @@ class PipelineExecutor:
             and output_activation
             and output_activation != "linear"
         ):
-            layers_modules.append(activation_module(output_activation))
+                layers_modules.append(activation_module(output_activation))
 
         model = nn.Sequential(*layers_modules)
 
@@ -5861,6 +5986,48 @@ class PipelineExecutor:
             }
         )
 
+    def _get_eval_data_from_model(
+        self,
+        model_payload: Dict[str, Any],
+        test_data: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Any, Any, Any, Optional[str], Any]:
+        """Get evaluation data (y_true, y_pred, X_test, problem_type, estimator) from a model payload.
+
+        Used by Metrics and model-evaluation viz nodes (Phase 2/3). Prefer data already on the
+        model payload (from training with train/test). If test_data is provided and model is
+        missing y_pred or X_test, use test_data and optionally run estimator.predict(X).
+
+        Returns:
+            (y_true, y_pred, X_test, problem_type, estimator). Any element may be None if
+            not available. Caller should validate before use.
+        """
+        estimator = model_payload.get("estimator")
+        _x = model_payload.get("X_test")
+        _tx = model_payload.get("test_X")
+        X_test = _x if _x is not None else _tx
+        y_true = model_payload.get("y_true")
+        y_pred = model_payload.get("y_pred")
+        raw_pt = model_payload.get("problem_type")
+        problem_type = raw_pt if isinstance(raw_pt, str) else None
+
+        if test_data is not None and isinstance(test_data, dict):
+            test_X = test_data.get("X")
+            test_y = test_data.get("y")
+            if test_y is not None:
+                y_true = test_y
+            if test_X is not None:
+                X_test = test_X
+            pt = test_data.get("problem_type")
+            if problem_type is None and isinstance(pt, str):
+                problem_type = pt
+            if y_pred is None and estimator is not None and test_X is not None:
+                try:
+                    y_pred = estimator.predict(test_X)
+                except Exception:
+                    pass
+
+        return (y_true, y_pred, X_test, problem_type, estimator)
+
     def _exec_metrics(self, inputs: Dict[str, Any], instance: NodeInstance, graph: GraphModel) -> NodeExecutionResult:
         """Execute metrics node, supporting multiple model inputs."""
         # Get all model inputs (either from inputs dict or by checking connections)
@@ -6093,6 +6260,322 @@ class PipelineExecutor:
         self.graph_manager.set_last_render_graph_ids(graph_ids)
         return NodeExecutionResult(outputs={})
 
+    def _exec_roc_curve(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build ROC curve plot_spec from model(s) and optional test_data. Classification only."""
+        from .plot_spec import make_spec
+        model_inputs = inputs.get("models", [])
+        single = inputs.get("model")
+        if not model_inputs and single is not None and isinstance(single, dict):
+            model_inputs = [single]
+        if not model_inputs:
+            raise ValueError("ROC Curve requires at least one model input")
+        
+        # Filter out invalid model payloads (e.g. DataFrames connected by mistake)
+        valid_inputs = []
+        for m in model_inputs:
+            if isinstance(m, dict):
+                valid_inputs.append(m)
+            else:
+                # Log warning or just skip
+                pass
+        model_inputs = valid_inputs
+        
+        if not model_inputs:
+             raise ValueError("ROC Curve: Connected input is not a valid model payload. Please connect a trained model.")
+        test_data = inputs.get("test_data")
+        curves = []
+        curve_color = (instance.properties.get("curve_color") or "#4ec9b0").strip()
+        if not curve_color.startswith("#"):
+            curve_color = "#4ec9b0"
+        show_auc = instance.properties.get("show_auc", "true").lower() == "true"
+        for idx, model_payload in enumerate(model_inputs):
+            if not isinstance(model_payload, dict):
+                continue
+            y_true, y_pred, X_test, problem_type, estimator = self._get_eval_data_from_model(
+                model_payload, test_data
+            )
+            if not isinstance(problem_type, str) or problem_type != "classification":
+                continue
+            if y_true is None or estimator is None:
+                continue
+            if X_test is None:
+                continue
+            try:
+                if hasattr(estimator, "predict_proba"):
+                    y_score = estimator.predict_proba(X_test)
+                else:
+                    continue
+            except Exception:
+                continue
+            y_true = np.asarray(y_true)
+            n_classes = len(np.unique(y_true))
+            label = model_payload.get("algorithm", f"Model {idx + 1}")
+            if n_classes == 2:
+                if y_score.shape[1] == 2:
+                    y_pos = y_score[:, 1]
+                else:
+                    y_pos = y_score.ravel()
+                fpr, tpr, _ = roc_curve(y_true, y_pos)
+                roc_auc = float(auc(fpr, tpr))
+            else:
+                from sklearn.preprocessing import label_binarize
+                classes = np.unique(y_true)
+                y_true_bin = label_binarize(y_true, classes=classes)
+                if y_score.shape[1] != len(classes):
+                    continue
+                fpr, tpr, _ = roc_curve(y_true_bin.ravel(), y_score.ravel())
+                roc_auc = float(auc(fpr, tpr))
+            curves.append({
+                "fpr": fpr.tolist(),
+                "tpr": tpr.tolist(),
+                "label": label,
+                "auc": roc_auc,
+            })
+        if not curves:
+            raise ValueError(
+                "ROC Curve: no valid classification model with predict_proba. "
+                "Connect a trained classifier (e.g. Random Forest, Logistic Regression) or provide test_data."
+            )
+        title = instance.properties.get("title", "").strip() or "ROC Curve"
+        spec = make_spec(
+            plot_type="roc_curve",
+            title=title,
+            node_id=instance.node_id,
+            curves=curves,
+            curve_color=curve_color,
+            show_auc=show_auc,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
+
+    def _exec_pr_curve(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build Precision-Recall curve plot_spec from model(s) and optional test_data. Classification only."""
+        from .plot_spec import make_spec
+        model_inputs = inputs.get("models", [])
+        single = inputs.get("model")
+        if not model_inputs and single is not None and isinstance(single, dict):
+            model_inputs = [single]
+        if not model_inputs:
+            raise ValueError("Precision-Recall Curve requires at least one model input")
+
+        # Filter out invalid model payloads
+        valid_inputs = []
+        for m in model_inputs:
+            if isinstance(m, dict):
+                valid_inputs.append(m)
+        model_inputs = valid_inputs
+
+        if not model_inputs:
+             raise ValueError("Precision-Recall Curve: Connected input is not a valid model payload. Please connect a trained model.")
+        test_data = inputs.get("test_data")
+        curves = []
+        curve_color = (instance.properties.get("curve_color") or "#4ec9b0").strip()
+        if not curve_color.startswith("#"):
+            curve_color = "#4ec9b0"
+        show_auc_ap = instance.properties.get("show_auc_ap", "true").lower() == "true"
+        for idx, model_payload in enumerate(model_inputs):
+            if not isinstance(model_payload, dict):
+                continue
+            y_true, y_pred, X_test, problem_type, estimator = self._get_eval_data_from_model(
+                model_payload, test_data
+            )
+            if not isinstance(problem_type, str) or problem_type != "classification":
+                continue
+            if y_true is None or estimator is None:
+                continue
+            if X_test is None:
+                continue
+            try:
+                if hasattr(estimator, "predict_proba"):
+                    y_score = estimator.predict_proba(X_test)
+                else:
+                    continue
+            except Exception:
+                continue
+            y_true = np.asarray(y_true)
+            n_classes = len(np.unique(y_true))
+            label = model_payload.get("algorithm", f"Model {idx + 1}")
+            if n_classes == 2:
+                if y_score.shape[1] == 2:
+                    y_pos = y_score[:, 1]
+                else:
+                    y_pos = y_score.ravel()
+                precision, recall, _ = precision_recall_curve(y_true, y_pos)
+                ap = float(average_precision_score(y_true, y_pos))
+            else:
+                from sklearn.preprocessing import label_binarize
+                classes = np.unique(y_true)
+                y_true_bin = label_binarize(y_true, classes=classes)
+                if y_score.shape[1] != len(classes):
+                    continue
+                precision, recall, _ = precision_recall_curve(y_true_bin.ravel(), y_score.ravel())
+                ap = float(average_precision_score(y_true_bin.ravel(), y_score.ravel()))
+            curves.append({
+                "precision": np.asarray(precision).tolist(),
+                "recall": np.asarray(recall).tolist(),
+                "label": label,
+                "ap": ap,
+            })
+        if not curves:
+            raise ValueError(
+                "Precision-Recall Curve: no valid classification model with predict_proba. "
+                "Connect a trained classifier or provide test_data."
+            )
+        title = instance.properties.get("title", "").strip() or "Precision-Recall Curve"
+        spec = make_spec(
+            plot_type="pr_curve",
+            title=title,
+            node_id=instance.node_id,
+            curves=curves,
+            curve_color=curve_color,
+            show_auc_ap=show_auc_ap,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
+
+    def _exec_confusion_matrix(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build confusion matrix plot_spec from model and optional test_data. Classification only."""
+        from .plot_spec import make_spec
+        model_payload = inputs.get("model")
+        if not model_payload or not isinstance(model_payload, dict):
+            raise ValueError("Confusion Matrix requires a model input")
+        test_data = inputs.get("test_data")
+        y_true, y_pred, _X_test, problem_type, _estimator = self._get_eval_data_from_model(
+            model_payload, test_data
+        )
+        if not isinstance(problem_type, str) or problem_type != "classification":
+            raise ValueError(
+                "Confusion Matrix is for classification only. Connect a classifier and test_data with labels."
+            )
+        if y_true is None or y_pred is None:
+            raise ValueError(
+                "Confusion Matrix needs y_true and y_pred. Connect a trained model and test_data (e.g. test output of Train/Test Split)."
+            )
+        y_true = np.asarray(y_true)
+        y_pred = np.asarray(y_pred)
+        labels = sorted(np.unique(np.concatenate([y_true, y_pred])).tolist())
+        if isinstance(labels[0], (np.floating, float)):
+            labels = [float(x) for x in labels]
+        matrix = confusion_matrix(y_true, y_pred, labels=labels if labels else None)
+        normalized = instance.properties.get("normalized", "false").lower() == "true"
+        if normalized:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                row_sums = matrix.sum(axis=1, keepdims=True)
+                matrix = np.where(row_sums > 0, matrix.astype(float) / row_sums, 0.0)
+        per_class_breakdown = instance.properties.get("per_class_breakdown", "true").lower() == "true"
+        breakdown = []
+        if per_class_breakdown and len(labels) <= 50:
+            try:
+                zero_division = 0.0
+                p = precision_score(y_true, y_pred, labels=labels, average=None, zero_division=zero_division)
+                r = recall_score(y_true, y_pred, labels=labels, average=None, zero_division=zero_division)
+                f1 = f1_score(y_true, y_pred, labels=labels, average=None, zero_division=zero_division)
+                for i, label in enumerate(labels):
+                    breakdown.append({
+                        "label": str(label),
+                        "precision": float(p[i]) if i < len(p) else None,
+                        "recall": float(r[i]) if i < len(r) else None,
+                        "f1": float(f1[i]) if i < len(f1) else None,
+                    })
+            except Exception:
+                breakdown = []
+        color_scheme = (instance.properties.get("color_scheme") or instance.properties.get("colormap") or "#4ec9b0").strip()
+        if not color_scheme.startswith("#"):
+            color_scheme = "#4ec9b0"
+        title = instance.properties.get("title", "").strip() or "Confusion Matrix"
+        spec = make_spec(
+            plot_type="confusion_matrix",
+            title=title,
+            node_id=instance.node_id,
+            matrix=matrix.tolist(),
+            labels=[str(x) for x in labels],
+            normalized=normalized,
+            per_class_breakdown=breakdown,
+            color_scheme=color_scheme,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
+
+    def _exec_residual_plot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build residual plot plot_spec from model and optional test_data. Regression only."""
+        from .plot_spec import make_spec
+        model_payload = inputs.get("model")
+        if not model_payload or not isinstance(model_payload, dict):
+            raise ValueError("Residual Plot requires a model input")
+        test_data = inputs.get("test_data")
+        y_true, y_pred, _X_test, problem_type, _estimator = self._get_eval_data_from_model(
+            model_payload, test_data
+        )
+        if not isinstance(problem_type, str) or problem_type != "regression":
+            title = instance.properties.get("title", "").strip() or "Residual Plot"
+            spec = make_spec(
+                plot_type="placeholder_message",
+                title=title,
+                node_id=instance.node_id,
+                message="Regression only. Connect a regressor and test_data.",
+            )
+            return NodeExecutionResult(outputs={"graph_output": spec})
+        if y_true is None or y_pred is None:
+            raise ValueError(
+                "Residual Plot needs y_true and y_pred. Connect a trained regressor and test_data."
+            )
+        y_true = np.asarray(y_true, dtype=np.float64)
+        y_pred = np.asarray(y_pred, dtype=np.float64)
+        residuals = y_true - y_pred
+        zero_line = instance.properties.get("zero_line", "true").lower() == "true"
+        point_color = (instance.properties.get("point_color") or "#4ec9b0").strip()
+        if not point_color.startswith("#"):
+            point_color = "#4ec9b0"
+        title = instance.properties.get("title", "").strip() or "Residual Plot"
+        spec = make_spec(
+            plot_type="residual_plot",
+            title=title,
+            node_id=instance.node_id,
+            y_pred=y_pred.tolist(),
+            residuals=residuals.tolist(),
+            zero_line=zero_line,
+            point_color=point_color,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
+
+    def _exec_prediction_vs_actual(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build prediction vs actual scatter plot_spec. Regression only."""
+        from .plot_spec import make_spec
+        model_payload = inputs.get("model")
+        if not model_payload or not isinstance(model_payload, dict):
+            raise ValueError("Prediction vs Actual requires a model input")
+        test_data = inputs.get("test_data")
+        y_true, y_pred, _X_test, problem_type, _estimator = self._get_eval_data_from_model(
+            model_payload, test_data
+        )
+        if not isinstance(problem_type, str) or problem_type != "regression":
+            title = instance.properties.get("title", "").strip() or "Prediction vs Actual"
+            spec = make_spec(
+                plot_type="placeholder_message",
+                title=title,
+                node_id=instance.node_id,
+                message="Regression only. Connect a regressor and test_data.",
+            )
+            return NodeExecutionResult(outputs={"graph_output": spec})
+        if y_true is None or y_pred is None:
+            raise ValueError(
+                "Prediction vs Actual needs y_true and y_pred. Connect a trained regressor and test_data."
+            )
+        y_true = np.asarray(y_true, dtype=np.float64).tolist()
+        y_pred = np.asarray(y_pred, dtype=np.float64).tolist()
+        show_diagonal = instance.properties.get("show_diagonal", "true").lower() == "true"
+        point_color = (instance.properties.get("point_color") or "#4ec9b0").strip()
+        if not point_color.startswith("#"):
+            point_color = "#4ec9b0"
+        title = instance.properties.get("title", "").strip() or "Prediction vs Actual"
+        spec = make_spec(
+            plot_type="prediction_vs_actual",
+            title=title,
+            node_id=instance.node_id,
+            y_true=y_true,
+            y_pred=y_pred,
+            show_diagonal=show_diagonal,
+            point_color=point_color,
+        )
+        return NodeExecutionResult(outputs={"graph_output": spec})
+
     def _exec_histogram(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Compute histogram from dataframe column and output a plot_spec."""
         from .plot_spec import make_spec
@@ -6136,6 +6619,10 @@ class PipelineExecutor:
         bar_color = (instance.properties.get("bar_color") or "#4ec9b0").strip()
         if not bar_color.startswith("#"):
             bar_color = "#4ec9b0"
+        payload = inputs.get("dataframe")
+        dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+        chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
+        y_axis_label = "Density" if density else "Count"
         spec = make_spec(
             plot_type="histogram",
             title=title,
@@ -6148,6 +6635,10 @@ class PipelineExecutor:
             bar_color=bar_color,
             bin_edges=bin_edges.tolist(),
             counts=counts.tolist(),
+            x_axis_label=column,
+            y_axis_label=y_axis_label,
+            dataset_name=dataset_name,
+            chart_date=chart_date,
         )
         return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6209,6 +6700,9 @@ class PipelineExecutor:
                     colors = [palette[cats.index(c_series.astype(str).iloc[i]) % len(palette)] for i in range(len(c_series))]
             else:
                 colors = [point_color] * len(x_vals)
+        payload = inputs.get("dataframe")
+        dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+        chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
         spec = make_spec(
             plot_type="scatter",
             title=title,
@@ -6222,6 +6716,10 @@ class PipelineExecutor:
             y_label=y_label,
             point_color=point_color,
             point_size=point_size,
+            x_axis_label=x_label,
+            y_axis_label=y_label,
+            dataset_name=dataset_name,
+            chart_date=chart_date,
         )
         return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6269,6 +6767,9 @@ class PipelineExecutor:
             bar_color = (instance.properties.get("bar_color") or "#007acc").strip()
             if not bar_color.startswith("#"):
                 bar_color = "#007acc"
+            payload = inputs.get("dataframe")
+            dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+            chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
             from .plot_spec import make_spec
             spec = make_spec(
                 plot_type="histogram",
@@ -6282,6 +6783,10 @@ class PipelineExecutor:
                 bar_color=bar_color,
                 bin_edges=bin_edges.tolist(),
                 counts=counts.tolist(),
+                x_axis_label=column,
+                y_axis_label="Count",
+                dataset_name=dataset_name,
+                chart_date=chart_date,
             )
         else:
             series = df[column].dropna()
@@ -6296,6 +6801,9 @@ class PipelineExecutor:
             box_color = (instance.properties.get("bar_color") or "#007acc").strip()
             if not box_color.startswith("#"):
                 box_color = "#007acc"
+            payload = inputs.get("dataframe")
+            dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+            chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
             from .plot_spec import make_spec
             spec = make_spec(
                 plot_type="box",
@@ -6304,6 +6812,10 @@ class PipelineExecutor:
                 column=column,
                 q1=q1, q2=q2, q3=q3, whisker_low=low, whisker_high=high,
                 box_color=box_color,
+                x_axis_label="",
+                y_axis_label=column,
+                dataset_name=dataset_name,
+                chart_date=chart_date,
             )
         return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6323,6 +6835,8 @@ class PipelineExecutor:
         show_values = (instance.properties.get("show_values") or "true").lower() == "true"
         labels = corr.columns.tolist()
         matrix = corr.values.tolist()
+        dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+        chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
         spec = make_spec(
             plot_type="correlation_heatmap",
             title=title,
@@ -6331,6 +6845,10 @@ class PipelineExecutor:
             labels=labels,
             colormap=colormap,
             show_values=show_values,
+            x_axis_label="Features",
+            y_axis_label="Features",
+            dataset_name=dataset_name,
+            chart_date=chart_date,
         )
         return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6363,6 +6881,8 @@ class PipelineExecutor:
                 whisker_low = max(series.min(), q1 - 1.5 * iqr)
                 whisker_high = min(series.max(), q3 + 1.5 * iqr)
                 low, high = float(whisker_low), float(whisker_high)
+            dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+            chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
             spec = make_spec(
                 plot_type="box",
                 title=title,
@@ -6370,6 +6890,10 @@ class PipelineExecutor:
                 column=column,
                 q1=q1, q2=q2, q3=q3, whisker_low=low, whisker_high=high,
                 box_color=box_color,
+                x_axis_label="",
+                y_axis_label=column,
+                dataset_name=dataset_name,
+                chart_date=chart_date,
             )
             return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6385,6 +6909,8 @@ class PipelineExecutor:
                 wl = max(series.min(), q1 - 1.5 * iqr)
                 wh = min(series.max(), q3 + 1.5 * iqr)
                 groups.append({"label": str(label), "q1": q1, "q2": q2, "q3": q3, "whisker_low": float(wl), "whisker_high": float(wh)})
+        dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+        chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
         spec = make_spec(
             plot_type="box",
             title=title,
@@ -6393,6 +6919,10 @@ class PipelineExecutor:
             group_by=group_by,
             groups=groups,
             box_color=box_color,
+            x_axis_label=group_by,
+            y_axis_label=column,
+            dataset_name=dataset_name,
+            chart_date=chart_date,
         )
         return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6421,6 +6951,9 @@ class PipelineExecutor:
         except (ValueError, TypeError):
             line_width = 2
 
+        payload = inputs.get("dataframe")
+        dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
+        chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
         if not series_by or series_by not in df.columns:
             sub = df[[x_col, y_col]].dropna()
             if sub.empty:
@@ -6435,6 +6968,10 @@ class PipelineExecutor:
                     x=[], y=[],
                     line_color=line_color,
                     line_width=line_width,
+                    x_axis_label=x_label,
+                    y_axis_label=y_label,
+                    dataset_name=dataset_name,
+                    chart_date=chart_date,
                 )
             else:
                 sub = sub.sort_values(x_col)
@@ -6450,6 +6987,10 @@ class PipelineExecutor:
                     y=sub[y_col].tolist(),
                     line_color=line_color,
                     line_width=line_width,
+                    x_axis_label=x_label,
+                    y_axis_label=y_label,
+                    dataset_name=dataset_name,
+                    chart_date=chart_date,
                 )
             return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6473,6 +7014,10 @@ class PipelineExecutor:
             series=series_list,
             line_color=line_color,
             line_width=line_width,
+            x_axis_label=x_label,
+            y_axis_label=y_label,
+            dataset_name=dataset_name,
+            chart_date=chart_date,
         )
         return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -6548,31 +7093,6 @@ class PipelineExecutor:
         self.variable_store.set(variable_name, new_value)
         
         return NodeExecutionResult(outputs={"value": new_value})
-
-    # Expression evaluation method --------------------------------------------------
-
-    def _exec_expression(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Evaluate a mathematical or logical expression."""
-        expression = instance.properties.get("expression", "")
-        if not expression or not expression.strip():
-            raise ValueError("Expression node requires an expression string")
-        
-        # Create variables dictionary from inputs and variable_store
-        # Input ports provide values (a, b, c, etc.)
-        variables: Dict[str, Any] = {}
-        
-        # Add all inputs as variables (by port name)
-        for port_name, value in inputs.items():
-            variables[port_name] = value
-        
-        # Variable store variables are already available via expression_evaluator
-        # which has access to variable_store
-        
-        try:
-            result = self.expression_evaluator.evaluate(expression, variables)
-            return NodeExecutionResult(outputs={"result": result})
-        except Exception as e:
-            raise ValueError(f"Error evaluating expression '{expression}': {e}")
 
     def _exec_python_code(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute custom Python code in a restricted context with dynamic inputs/outputs/parameters."""
@@ -6971,8 +7491,7 @@ class PipelineExecutor:
     # Branch method --------------------------------------------------
 
     def _exec_branch(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute branch node - routes data based on condition."""
-        # Get condition from input port or expression property
+        """Execute branch node - routes data based on condition. Condition can be a boolean, any value (truthy/falsy), or an expression string (e.g. from Derived Expression node)."""
         condition = inputs.get("condition")
         
         # If condition not provided via port, try to evaluate from expression property
@@ -6981,16 +7500,23 @@ class PipelineExecutor:
             if condition_expr:
                 try:
                     variables: Dict[str, Any] = {}
-                    # Add variables from variable store and inputs
                     if inputs:
                         variables.update(inputs)
                     condition = self.expression_evaluator.evaluate(condition_expr, variables)
                 except Exception as e:
                     raise ValueError(f"Error evaluating branch condition '{condition_expr}': {e}")
             else:
-                raise ValueError("Branch node requires a condition input or condition expression")
+                raise ValueError("Branch node requires a condition input (e.g. from Derived Expression) or condition expression")
+        # If condition is an expression string (e.g. from Derived Expression node), evaluate it
+        elif isinstance(condition, str) and condition.strip():
+            try:
+                variables: Dict[str, Any] = {}
+                if inputs:
+                    variables.update(inputs)
+                condition = self.expression_evaluator.evaluate(condition, variables)
+            except Exception as e:
+                raise ValueError(f"Error evaluating branch condition from expression '{condition}': {e}")
         
-        # Ensure condition is boolean
         condition_bool = bool(condition)
         
         # Get optional data to pass through
@@ -7149,7 +7675,14 @@ class PipelineExecutor:
         )
 
     def _exec_group_by(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Group dataframe by columns and apply aggregations."""
+        """Tag a dataframe with group-by columns for downstream Aggregate.
+
+        Unlike the old implementation that collapsed to counts, this now
+        passes the **original dataframe through** with '_group_by_columns'
+        metadata.  This way:
+        - Downstream column selectors (in Aggregate) see ALL columns
+        - The Aggregate node performs the actual groupby + agg
+        """
         payload = inputs.get("dataframe")
         if payload is None:
             raise ValueError("Group By requires dataframe input")
@@ -7157,49 +7690,112 @@ class PipelineExecutor:
         df: pd.DataFrame = payload["data"].copy()
         
         group_by_cols_json = instance.properties.get("group_by_columns", "[]")
-        aggregations_json = instance.properties.get("aggregations", "{}")
-        
         try:
             group_by_cols = json.loads(group_by_cols_json)
-            aggregations = json.loads(aggregations_json)
         except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid JSON in Group By properties: {e}")
+            raise ValueError(f"Invalid JSON in Group By group_by_columns: {e}")
         
         if not isinstance(group_by_cols, list):
             raise ValueError("group_by_columns must be a list")
-        if not isinstance(aggregations, dict):
-            raise ValueError("aggregations must be a dictionary")
-        
         if not group_by_cols:
             raise ValueError("Group By requires at least one column to group by")
         
-        # Validate columns exist
         missing_cols = [col for col in group_by_cols if col not in df.columns]
         if missing_cols:
             raise ValueError(f"Group by columns not found: {missing_cols}")
         
-        # Group by columns
-        grouped = df.groupby(group_by_cols)
+        return NodeExecutionResult(
+            outputs={
+                "dataframe": {
+                    "data": df,  # Pass original data through
+                    "target": payload.get("target"),
+                    "problem_type": payload.get("problem_type"),
+                    "dataset_id": payload.get("dataset_id"),
+                    "dataset_name": payload.get("dataset_name"),
+                    "raw_schema": payload.get("raw_schema"),
+                    "preprocessors": payload.get("preprocessors", []),
+                    # Metadata for downstream Aggregate node
+                    "_group_by_columns": group_by_cols,
+                }
+            }
+        )
+
+    def _exec_aggregate(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Aggregate a specific column, optionally per group.
+
+        When the upstream node is Group By, the payload carries
+        '_group_by_columns' metadata.  The incoming 'data' is the full
+        original dataframe (Group By passes it through), so the column
+        selector sees all columns.
+        """
+        payload = inputs.get("dataframe")
+        if payload is None:
+            raise ValueError("Aggregate requires dataframe input")
         
-        # Apply aggregations if specified
-        if aggregations:
-            # Validate aggregation columns exist
-            agg_cols = list(aggregations.keys())
-            missing_agg_cols = [col for col in agg_cols if col not in df.columns]
-            if missing_agg_cols:
-                raise ValueError(f"Aggregation columns not found: {missing_agg_cols}")
-            
-            # Apply aggregations
-            result_df = grouped.agg(aggregations).reset_index()
+        df: pd.DataFrame = payload["data"]
+        method = (instance.properties.get("method") or "mean").strip().lower()
+        target_col = (instance.properties.get("target_column") or "").strip()
+        output_name = (instance.properties.get("output_column_name") or "").strip()
+
+        # --- Resolve target column ---
+        if not target_col:
+            raise ValueError("Aggregate requires a Target / Value Column to be selected.")
+
+        if target_col not in df.columns:
+            raise ValueError(
+                f"Target column '{target_col}' not found. "
+                f"Available columns: {list(df.columns)}"
+            )
+
+        # Detect group-by metadata injected by Group By node
+        group_cols: list = list(payload.get("_group_by_columns") or [])
+
+        # Remove target column from group cols to avoid duplicate column errors.
+        # You can't group by and aggregate the same column simultaneously.
+        group_cols = [c for c in group_cols if c != target_col]
+
+        # Build the output column name
+        # Default: keep the original column name so downstream nodes
+        # (scatter plot, line plot, etc.) that reference it still work.
+        if not output_name:
+            output_name = target_col
+
+        # --- Perform aggregation ---
+        agg_map = {
+            "mean": "mean",
+            "sum": "sum",
+            "count": "count",
+            "min": "min",
+            "max": "max",
+            "std": "std",
+            "median": "median",
+        }
+        pandas_method = agg_map.get(method)
+        if pandas_method is None:
+            raise ValueError(f"Unknown aggregation method: {method}")
+        
+        if group_cols:
+            # Per-group aggregation
+            missing = [c for c in group_cols if c not in df.columns]
+            if missing:
+                raise ValueError(f"Group-by columns not found in data: {missing}")
+            result_df = (
+                df.groupby(group_cols, sort=True)[target_col]
+                .agg(pandas_method)
+                .reset_index()
+                .rename(columns={target_col: output_name})
+            )
         else:
-            # Default: count rows
-            result_df = grouped.size().reset_index(name='count')
-        
+            # Whole-column aggregation → single-row result
+            series = df[target_col]
+            agg_value = getattr(series, pandas_method)()
+            result_df = pd.DataFrame({output_name: [agg_value]})
+
         return NodeExecutionResult(
             outputs={
                 "dataframe": {
                     "data": result_df,
-                    "target": None,  # Grouped data typically loses target
+                    "target": None,
                     "problem_type": payload.get("problem_type"),
                     "dataset_id": payload.get("dataset_id"),
                     "dataset_name": payload.get("dataset_name"),
@@ -7208,57 +7804,6 @@ class PipelineExecutor:
                 }
             }
         )
-
-    def _exec_aggregate(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Compute aggregate statistics on dataframe."""
-        payload = inputs.get("dataframe")
-        if payload is None:
-            raise ValueError("Aggregate requires dataframe input")
-        
-        df: pd.DataFrame = payload["data"]
-        method = instance.properties.get("method", "mean")
-        column = instance.properties.get("column", "")
-        
-        if column and column not in df.columns:
-            raise ValueError(f"Column '{column}' not found in dataframe")
-        
-        # Select column(s) to aggregate
-        if column:
-            data_to_agg = df[column]
-        else:
-            # Aggregate all numeric columns
-            data_to_agg = df.select_dtypes(include=[np.number])
-            if data_to_agg.empty:
-                raise ValueError("No numeric columns found for aggregation")
-        
-        # Apply aggregation method
-        method_lower = method.lower()
-        if method_lower == "mean":
-            result = data_to_agg.mean()
-        elif method_lower == "sum":
-            result = data_to_agg.sum()
-        elif method_lower == "count":
-            result = data_to_agg.count()
-        elif method_lower == "min":
-            result = data_to_agg.min()
-        elif method_lower == "max":
-            result = data_to_agg.max()
-        elif method_lower == "std":
-            result = data_to_agg.std()
-        elif method_lower == "median":
-            result = data_to_agg.median()
-        else:
-            raise ValueError(f"Unknown aggregation method: {method}")
-        
-        # Convert to dict if Series, or scalar if single value
-        if isinstance(result, pd.Series):
-            result = result.to_dict()
-        elif pd.isna(result):
-            result = None
-        else:
-            result = float(result)
-        
-        return NodeExecutionResult(outputs={"result": result})
 
     def _exec_create_column(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Create a new column using an expression."""
@@ -7275,7 +7820,7 @@ class PipelineExecutor:
         
         if not column_name:
             raise ValueError("Create Column requires a column name")
-
+        
         # Enforce safe column naming conventions
         # - Not empty (already checked)
         # - Must start with a letter
@@ -7319,7 +7864,7 @@ class PipelineExecutor:
                 precomputed_cum_sum[c].iloc[i] if c in precomputed_cum_sum else float("nan")
             )
             return self.expression_evaluator.evaluate(expression, variables)
-        
+            
         try:
             new_column = pd.Series(
                 [evaluate_for_row(i) for i in range(n_rows)],
@@ -10349,62 +10894,57 @@ class PipelineExecutor:
             }
         )
     
-    def _exec_base_model_selector(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Output model configuration for hyperparameter tuning.
-        
-        This node has no inputs - it just outputs the selected algorithm
-        and its properties for the Hyperparameter Tuner to use.
-        """
-        algorithm = instance.properties.get("algorithm", "random_forest")
-        
-        # Output the algorithm configuration (no training)
-        return NodeExecutionResult(
-            outputs={
-                "model_config": {
-                    "algorithm": algorithm,
-                    "properties": dict(instance.properties),
-                    "is_template": True,  # Flag to indicate this is not a trained model
-                }
-            }
-        )
-    
     def _exec_hyperparameter_tuner(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute hyperparameter tuner node."""
+        """Execute hyperparameter tuner node. Requires Target Feature and Base Model (properties)."""
         train_input = inputs.get("train", {})
         test_input = inputs.get("test", {})
-        
         if not isinstance(train_input, dict) or "X" not in train_input:
             raise ValueError("Hyperparameter Tuner requires train input")
         
+        target_column = instance.properties.get("target_column") or instance.properties.get("target_feature") or ""
+        if not target_column or not isinstance(target_column, str):
+            raise ValueError(
+                "Hyperparameter Tuner requires a Target Feature. "
+                "Select the target column in the node's Target Feature dropdown."
+            )
+
         X_train = train_input["X"]
-        y_train = train_input["y"]
+        y_train = train_input.get("y")
+        payload_target = train_input.get("target") or train_input.get("target_column")
+        if y_train is None and target_column in getattr(X_train, "columns", []):
+            y_train = X_train[target_column]
+            X_train = X_train.drop(columns=[target_column])
+        elif y_train is None and payload_target and getattr(X_train, "columns", None) and payload_target in X_train.columns:
+            y_train = X_train[payload_target]
+            X_train = X_train.drop(columns=[payload_target])
+        elif y_train is None:
+            raise ValueError(
+                f"Target feature '{target_column}' not found in train data. "
+                "Ensure the selected target column exists in the training data."
+            )
+
         X_test = test_input.get("X", X_train.iloc[:0].copy()) if isinstance(test_input, dict) else X_train.iloc[:0].copy()
-        y_test = test_input.get("y_true", test_input.get("y", y_train.iloc[:0] if hasattr(y_train, 'iloc') else [])) if isinstance(test_input, dict) else y_train.iloc[:0] if hasattr(y_train, 'iloc') else []
+        # Ensure test features match train: drop target if present so predict() sees same columns as fit()
+        if hasattr(X_test, "columns") and target_column in X_test.columns:
+            X_test = X_test.drop(columns=[target_column])
+        y_test = None
+        if isinstance(test_input, dict):
+            y_test = test_input.get("y_true") or test_input.get("y")
+        if y_test is None and hasattr(y_train, "iloc"):
+            y_test = y_train.iloc[:0] if hasattr(y_train, "iloc") else []
         problem_type = train_input.get("problem_type", "classification")
         
+        model_type = instance.properties.get("base_model", "random_forest")
         tuning_method = instance.properties.get("tuning_method", "grid_search")
-        
-        # Get model type from model_config input (from Base Model Selector)
-        model_config = inputs.get("model_config", {})
-        if isinstance(model_config, dict) and "algorithm" in model_config:
-            model_type = model_config["algorithm"]
-        else:
-            # Fallback to random_forest if no model_config connected
-            model_type = "random_forest"
-        
         cv_folds = int(instance.properties.get("cv_folds", "5"))
         scoring = instance.properties.get("scoring", "accuracy" if problem_type == "classification" else "r2")
         
-        # Create base model
         model = self._create_base_model(model_type, problem_type, {})
-        
-        # Parameter grid (simplified - can be enhanced)
         param_grid = self._get_default_param_grid(model_type, problem_type)
         
         if tuning_method == "grid_search":
             search = GridSearchCV(model, param_grid, cv=cv_folds, scoring=scoring, n_jobs=-1)
         elif tuning_method == "random_search":
-            from scipy.stats import randint, uniform
             n_iter = int(instance.properties.get("n_iter", "20"))
             search = RandomizedSearchCV(model, param_grid, n_iter=n_iter, cv=cv_folds, scoring=scoring, n_jobs=-1, random_state=42)
         else:
@@ -10413,11 +10953,7 @@ class PipelineExecutor:
         search.fit(X_train, y_train)
         best_model = search.best_estimator_
         predictions = best_model.predict(X_test)
-        
-        # Debug: Print best params to console
         best_params = search.best_params_
-        print(f"[DEBUG] Hyperparameter Tuner - best_params: {best_params}")
-        print(f"[DEBUG] Hyperparameter Tuner - best_params type: {type(best_params)}")
         
         return NodeExecutionResult(
             outputs={
@@ -10428,44 +10964,12 @@ class PipelineExecutor:
                     "predictions": predictions,
                     "problem_type": problem_type,
                     "algorithm": f"{model_type}_tuned",
-                    "best_params": best_params,  # Also include in model output
+                    "best_params": best_params,
                 },
                 "best_params": best_params,
+                "parameters": best_params,
             }
         )
-    
-    def _detect_model_type_from_graph(self, instance: NodeInstance, graph: GraphModel) -> Optional[str]:
-        """Detect model type from graph connections."""
-        MODEL_TYPE_MAP = {
-            "random_forest": "random_forest",
-            "svm": "svm",
-            "logistic_regression": "logistic_regression",
-            "linear_regression": "linear_regression",
-            "gradient_boosting": "gradient_boosting",
-            "adaboost": "adaboost",
-            "knn": "knn",
-            "naive_bayes": "naive_bayes",
-            "kmeans": "kmeans",
-        }
-        
-        # Check for connections to base_model input port
-        for connection in graph.connections:
-            if connection.target_node == instance.node_id and connection.target_port == "base_model":
-                source_node = graph.nodes.get(connection.source_node)
-                if source_node and source_node.definition.type_name in MODEL_TYPE_MAP:
-                    return MODEL_TYPE_MAP[source_node.definition.type_name]
-        
-        # Also check if any model node outputs to this node
-        for connection in graph.connections:
-            if connection.target_node == instance.node_id:
-                source_node = graph.nodes.get(connection.source_node)
-                if source_node and source_node.definition.type_name in MODEL_TYPE_MAP:
-                    # Check if this is a model output port
-                    for output_port in source_node.definition.outputs:
-                        if output_port.name == "model" and connection.source_port == "model":
-                            return MODEL_TYPE_MAP[source_node.definition.type_name]
-        
-        return None
     
     def _get_default_param_grid(self, model_type: str, problem_type: str) -> Dict[str, List]:
         """Get default parameter grid for hyperparameter tuning."""
@@ -10529,6 +11033,27 @@ class PipelineExecutor:
                 "init": ["k-means++", "random"],
                 "n_init": [10, 20],
             }
+        elif model_type == "xgboost":
+            return {
+                "n_estimators": [50, 100, 200],
+                "max_depth": [3, 6, 10],
+                "learning_rate": [0.01, 0.1, 0.2],
+                "random_state": [42],
+            }
+        elif model_type == "lightgbm":
+            return {
+                "n_estimators": [50, 100, 200],
+                "max_depth": [3, 6, -1],
+                "learning_rate": [0.01, 0.1, 0.2],
+                "random_state": [42],
+            }
+        elif model_type == "catboost":
+            return {
+                "iterations": [50, 100, 200],
+                "depth": [3, 6, 10],
+                "learning_rate": [0.01, 0.1, 0.2],
+                "random_seed": [42],
+            }
         else:
             return {}
     
@@ -10585,7 +11110,7 @@ class PipelineExecutor:
         
         if train_input is None:
             raise ValueError("XGBoost requires train input")
-        
+        effective = self._effective_params(instance, inputs)
         X_train, y_train, detected_problem_type, target_col = self._prepare_model_data(instance, train_input)
         
         if y_train is None:
@@ -10598,7 +11123,7 @@ class PipelineExecutor:
             y_test = y_train.iloc[:0].copy()
         
         # Use explicit regression checkbox from node properties, fallback to detected or auto-detect
-        is_regression = instance.properties.get("regression", "false") == "true"
+        is_regression = effective.get("regression", "false") == "true"
         if is_regression:
             problem_type = "regression"
         elif detected_problem_type:
@@ -10607,10 +11132,10 @@ class PipelineExecutor:
             unique_values = len(y_train.unique())
             problem_type = "classification" if unique_values <= 20 or y_train.dtype == "object" else "regression"
         
-        n_estimators = int(instance.properties.get("n_estimators", "100"))
-        max_depth = int(instance.properties.get("max_depth", "6")) if instance.properties.get("max_depth") else 6
-        learning_rate = float(instance.properties.get("learning_rate", "0.1"))
-        random_state = int(instance.properties.get("random_state", "42"))
+        n_estimators = int(effective.get("n_estimators", "100"))
+        max_depth = int(effective.get("max_depth", "6")) if effective.get("max_depth") else 6
+        learning_rate = float(effective.get("learning_rate", "0.1"))
+        random_state = int(effective.get("random_state", "42"))
         
         if problem_type == "classification":
             model = xgb.XGBClassifier(n_estimators=n_estimators, max_depth=max_depth, learning_rate=learning_rate, random_state=random_state)
@@ -10633,6 +11158,7 @@ class PipelineExecutor:
             "preprocessors": train_input.get("preprocessors", []),
             "algorithm": "XGBoost",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "XGBoost")
         
         return NodeExecutionResult(
@@ -10654,7 +11180,7 @@ class PipelineExecutor:
         
         if train_input is None:
             raise ValueError("LightGBM requires train input")
-        
+        effective = self._effective_params(instance, inputs)
         X_train, y_train, detected_problem_type, target_col = self._prepare_model_data(instance, train_input)
         
         if y_train is None:
@@ -10667,7 +11193,7 @@ class PipelineExecutor:
             y_test = y_train.iloc[:0].copy()
         
         # Use explicit regression checkbox from node properties, fallback to detected or auto-detect
-        is_regression = instance.properties.get("regression", "false") == "true"
+        is_regression = effective.get("regression", "false") == "true"
         if is_regression:
             problem_type = "regression"
         elif detected_problem_type:
@@ -10676,10 +11202,10 @@ class PipelineExecutor:
             unique_values = len(y_train.unique())
             problem_type = "classification" if unique_values <= 20 or y_train.dtype == "object" else "regression"
         
-        n_estimators = int(instance.properties.get("n_estimators", "100"))
-        max_depth = int(instance.properties.get("max_depth", "-1")) if instance.properties.get("max_depth") else -1
-        learning_rate = float(instance.properties.get("learning_rate", "0.1"))
-        random_state = int(instance.properties.get("random_state", "42"))
+        n_estimators = int(effective.get("n_estimators", "100"))
+        max_depth = int(effective.get("max_depth", "-1")) if effective.get("max_depth") else -1
+        learning_rate = float(effective.get("learning_rate", "0.1"))
+        random_state = int(effective.get("random_state", "42"))
         
         if problem_type == "classification":
             model = lgb.LGBMClassifier(n_estimators=n_estimators, max_depth=max_depth, learning_rate=learning_rate, random_state=random_state, verbose=-1)
@@ -10702,6 +11228,7 @@ class PipelineExecutor:
             "preprocessors": train_input.get("preprocessors", []),
                     "algorithm": "LightGBM",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "LightGBM")
         
         return NodeExecutionResult(
@@ -10723,7 +11250,7 @@ class PipelineExecutor:
         
         if train_input is None:
             raise ValueError("CatBoost requires train input")
-        
+        effective = self._effective_params(instance, inputs)
         X_train, y_train, detected_problem_type, target_col = self._prepare_model_data(instance, train_input)
         
         if y_train is None:
@@ -10736,7 +11263,7 @@ class PipelineExecutor:
             y_test = y_train.iloc[:0].copy()
         
         # Use explicit regression checkbox from node properties, fallback to detected or auto-detect
-        is_regression = instance.properties.get("regression", "false") == "true"
+        is_regression = effective.get("regression", "false") == "true"
         if is_regression:
             problem_type = "regression"
         elif detected_problem_type:
@@ -10745,10 +11272,11 @@ class PipelineExecutor:
             unique_values = len(y_train.unique())
             problem_type = "classification" if unique_values <= 20 or y_train.dtype == "object" else "regression"
         
-        n_estimators = int(instance.properties.get("n_estimators", "100"))
-        max_depth = int(instance.properties.get("max_depth", "6")) if instance.properties.get("max_depth") else 6
-        learning_rate = float(instance.properties.get("learning_rate", "0.1"))
-        random_state = int(instance.properties.get("random_state", "42"))
+        n_estimators = int(effective.get("n_estimators") or effective.get("iterations", "100"))
+        max_depth_raw = effective.get("max_depth") or effective.get("depth")
+        max_depth = int(max_depth_raw) if max_depth_raw not in (None, "") else 6
+        learning_rate = float(effective.get("learning_rate", "0.1"))
+        random_state = int(effective.get("random_state") or effective.get("random_seed", "42"))
         
         if problem_type == "classification":
             model = CatBoostClassifier(iterations=n_estimators, depth=max_depth, learning_rate=learning_rate, random_seed=random_state, verbose=False)
@@ -10771,6 +11299,7 @@ class PipelineExecutor:
             "preprocessors": train_input.get("preprocessors", []),
                     "algorithm": "CatBoost",
         }
+        self._record_property_updates_if_tuned(instance, effective, inputs)
         self._save_model_if_requested(instance, model_payload, "CatBoost")
         
         return NodeExecutionResult(
@@ -10932,6 +11461,30 @@ class PipelineExecutor:
             return KNeighborsClassifier(**{k: v for k, v in default_params.items() if k in ["n_neighbors", "weights"]})
         elif model_type_lower in ("naive_bayes", "nb"):
             return GaussianNB(**{k: v for k, v in default_params.items() if k == "var_smoothing"})
+        elif model_type_lower == "xgboost":
+            try:
+                import xgboost as xgb
+            except ImportError:
+                raise ValueError("Hyperparameter Tuner with XGBoost requires xgboost. Install with: pip install xgboost")
+            if problem_type == "regression":
+                return xgb.XGBRegressor(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]})
+            return xgb.XGBClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]})
+        elif model_type_lower == "lightgbm":
+            try:
+                import lightgbm as lgb
+            except ImportError:
+                raise ValueError("Hyperparameter Tuner with LightGBM requires lightgbm. Install with: pip install lightgbm")
+            if problem_type == "regression":
+                return lgb.LGBMRegressor(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]}, verbose=-1)
+            return lgb.LGBMClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]}, verbose=-1)
+        elif model_type_lower == "catboost":
+            try:
+                from catboost import CatBoostClassifier, CatBoostRegressor
+            except ImportError:
+                raise ValueError("Hyperparameter Tuner with CatBoost requires catboost. Install with: pip install catboost")
+            if problem_type == "regression":
+                return CatBoostRegressor(**{k: v for k, v in default_params.items() if k in ["iterations", "depth", "learning_rate", "random_seed"]}, verbose=False)
+            return CatBoostClassifier(**{k: v for k, v in default_params.items() if k in ["iterations", "depth", "learning_rate", "random_seed"]}, verbose=False)
         else:
             # Default to Random Forest
             if problem_type == "regression":

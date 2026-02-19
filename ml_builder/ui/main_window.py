@@ -10,7 +10,7 @@ import numpy as np
 from PySide6.QtCore import QPoint, QPointF, Qt, QTimer, QSize, QRect, Signal
 from PySide6.QtGui import QAction, QIcon, QPainter, QPen, QColor, QBrush
 from pathlib import Path
-from PySide6.QtWidgets import QApplication, QDockWidget, QInputDialog, QMainWindow, QMessageBox, QMenu, QSizePolicy, QSplitter, QTabWidget, QTabBar, QVBoxLayout, QWidget, QFileDialog, QStatusBar, QLabel, QPushButton, QDialog, QHBoxLayout, QProgressBar, QListWidget, QListWidgetItem, QTextEdit
+from PySide6.QtWidgets import QApplication, QDockWidget, QFrame, QInputDialog, QMainWindow, QMessageBox, QMenu, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTabBar, QVBoxLayout, QWidget, QFileDialog, QStatusBar, QLabel, QPushButton, QDialog, QHBoxLayout, QProgressBar, QListWidget, QListWidgetItem, QTextEdit
 from PySide6.QtCore import QThreadPool
 
 
@@ -171,6 +171,7 @@ from ..core.graph_manager import GraphManager
 from ..core.config_manager import ConfigManager, set_global_config_manager
 from ..core.resource_sampler import ResourceSampler, set_global_resource_sampler
 from ..core.model_store import ModelStore
+from ..core.chart_store import ChartStore
 from ..core.nodes import NodeDefinition, NodeInstance, build_default_registry
 from ..core.pipeline import PipelineExecutor
 from .dialogs import select_dataset_file, select_model_file, ArchivedItemsDialog
@@ -181,6 +182,7 @@ from .widgets import (
     DatasetPanel,
     NodePalette,
     SavedModelsPanel,
+    SavedChartsPanel,
     PROPERTY_SCHEMAS,
 )
 from .profiler_console import ProfilerConsole
@@ -222,6 +224,7 @@ class MainWindow(QMainWindow):
         set_dynamic_registry(self.dynamic_registry)
         
         self.model_store = ModelStore(Path(__file__).resolve().parents[2] / "saved_models")
+        self.chart_store = ChartStore(Path(__file__).resolve().parents[2] / "saved_charts")
         self.graph_manager = GraphManager()
         
         # --- Memory Cache Layer: trades RAM for performance ---
@@ -231,10 +234,13 @@ class MainWindow(QMainWindow):
         self._memory_cache.warm_up()  # Background import warming
         
         self.data_inspector = DataInspector()
+        # Wire the on-demand DataFrame provider so the inspector never stores DataFrames
+        self.data_inspector.set_dataframe_provider(self._provide_dataframe)
         
         # Track pipeline tabs (they'll be added directly to the main tab widget)
         self._pipeline_tabs: list = []
         self._dl_tabs: list = []
+        self._loading_project: bool = False  # Guard flag to prevent deactivation during load
         # Chart Renderer tab (created only when a Renderer Node is in the graph)
         self._chart_renderer_tab: Optional[QWidget] = None
         self._chart_renderer_tab_index: int = -1
@@ -245,7 +251,8 @@ class MainWindow(QMainWindow):
         
         self.dataset_panel = DatasetPanel()
         self.saved_models_panel = SavedModelsPanel(self.model_store)
-        
+        self.saved_charts_panel = SavedChartsPanel(self.chart_store)
+
         # Create settings panel (will be added as a closable tab)
         self.settings_panel = SettingsPanel(self.config_manager, self)
         self.settings_panel.settings_changed.connect(self._on_settings_changed)
@@ -318,10 +325,16 @@ class MainWindow(QMainWindow):
         self._autosave_timer.timeout.connect(self._on_autosave_timer_timeout) # Directly call handle save which checks project path
         self._update_autosave_timer()
 
-        # Auto-load last project
+        # Auto-load last project, or use default project so pipeline is always saved/restored
         last_project = self.config_manager.get_last_opened_project()
         if last_project and Path(last_project).exists():
             self._open_project(Path(last_project))
+        else:
+            # No project path yet: use a default project dir so autosave and restore work
+            default_project = self.config_manager.config_dir / "default_project"
+            default_project.mkdir(parents=True, exist_ok=True)
+            self.config_manager.set_last_opened_project(str(default_project))
+            self._open_project(default_project)
         
         # Defer refresh operations until after window is shown for faster startup
         QTimer.singleShot(0, self._refresh_dataset_views)
@@ -472,11 +485,11 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(self.scan_gpu_action)
 
         window_menu = self.menuBar().addMenu("&Window")
-        window_menu.addAction("Show Datasets Panel", lambda: self.dataset_dock.show())
-        window_menu.addAction("Show Saved Models Panel", lambda: self.models_dock.show())
+        window_menu.addAction("Show Left Panel", lambda: self.left_panel_dock.show())
         # Properties panel removed - properties are now inline on nodes
         window_menu.addSeparator()
         window_menu.addAction("Open Visualization Window", self._open_visualization_window_manual)
+        window_menu.addAction("Chart Renderer", self._open_chart_renderer_manual)
 
         pipeline_menu = self.menuBar().addMenu("&Pipeline")
         pipeline_menu.addAction(self.train_action)
@@ -488,32 +501,41 @@ class MainWindow(QMainWindow):
         settings_menu.addAction(self.settings_action)
 
     def _create_docks(self) -> None:
-        # Left side docks
-        dataset_dock = QDockWidget("Datasets", self)
-        dataset_dock.setWidget(self.dataset_panel)
-        dataset_dock.setMinimumWidth(220)
-        dataset_dock.setFeatures(
-            QDockWidget.DockWidgetFeature.DockWidgetMovable |
-            QDockWidget.DockWidgetFeature.DockWidgetFloatable |
-            QDockWidget.DockWidgetFeature.DockWidgetClosable
+        # Single left panel: Datasets, Saved Models, Saved Charts in one scrollable area
+        left_content = QWidget()
+        left_layout = QVBoxLayout(left_content)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(0)
+        # Give each section a minimum height so all three get proper space; scroll when needed
+        section_min_height = 220
+        self.dataset_panel.setMinimumHeight(section_min_height)
+        self.saved_models_panel.setMinimumHeight(section_min_height)
+        self.saved_charts_panel.setMinimumHeight(section_min_height)
+        left_layout.addWidget(self.dataset_panel)
+        left_layout.addWidget(self.saved_models_panel)
+        left_layout.addWidget(self.saved_charts_panel)
+        left_layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(left_content)
+        left_panel_dock = QDockWidget("Left Panel", self)
+        left_panel_dock.setWidget(scroll)
+        left_panel_dock.setMinimumWidth(240)
+        left_panel_dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable
+            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
+            | QDockWidget.DockWidgetFeature.DockWidgetClosable
         )
-        self.addDockWidget(Qt.LeftDockWidgetArea, dataset_dock)
-        self.dataset_dock = dataset_dock
+        self.addDockWidget(Qt.LeftDockWidgetArea, left_panel_dock)
+        self.left_panel_dock = left_panel_dock
+        # Keep refs for code that still expects these (e.g. Data Inspector hide/show)
+        self.dataset_dock = self.models_dock = self.charts_dock = left_panel_dock
 
-        models_dock = QDockWidget("Saved Models", self)
-        models_dock.setWidget(self.saved_models_panel)
-        models_dock.setMinimumWidth(220)
-        models_dock.setFeatures(
-            QDockWidget.DockWidgetFeature.DockWidgetMovable |
-            QDockWidget.DockWidgetFeature.DockWidgetFloatable |
-            QDockWidget.DockWidgetFeature.DockWidgetClosable
-        )
-        self.addDockWidget(Qt.LeftDockWidgetArea, models_dock)
-        self.models_dock = models_dock
-        
-
-        # Defer saved models refresh until after window is shown for faster startup
+        # Defer saved models and charts refresh until after window is shown for faster startup
         QTimer.singleShot(0, self.saved_models_panel.refresh_models)
+        QTimer.singleShot(0, self.saved_charts_panel.refresh_charts)
     
     def _connect_dock_visibility_signals(self) -> None:
         """Connect dock visibility changes to update menu checkboxes."""
@@ -820,10 +842,6 @@ class MainWindow(QMainWindow):
         self.dataset_panel.dataset_archived.connect(self._archive_dataset)
         self.dataset_panel.dataset_intent_changed.connect(self._set_dataset_intent)
         self.data_inspector.dataset_double_clicked.connect(self._create_dataset_node)
-        self.data_inspector.target_column_dropped.connect(self._handle_target_override)
-        self.data_inspector.problem_type_changed.connect(self._handle_problem_choice)
-        self.data_inspector.target_suggestions_requested.connect(self._handle_target_suggestions)
-        self.data_inspector.target_suggestions_requested.connect(self._handle_target_suggestions)
         # Node palette is now only in right-click popup, not bottom panel
         # Connections for popup palette are made when it's opened
         
@@ -1281,21 +1299,6 @@ class MainWindow(QMainWindow):
         )
         # Properties are now inline on nodes, no need to show panel
 
-    def _handle_connection_created_for_hyperparameter(self, connection) -> None:
-        """Handle connection creation to auto-update hyperparameter_tuner model_type."""
-        tab = self.current_pipeline_tab()
-        if not tab:
-            return
-            
-        # Check if the target node is a hyperparameter_tuner
-        target_node = tab.node_scene.graph_model.nodes.get(connection.target_node)
-        if target_node and target_node.definition.type_name == "hyperparameter_tuner":
-            # Refresh inline editors if this node is currently selected
-            if self._selected_node_id == connection.target_node:
-                node_item = tab.node_scene._node_items.get(connection.target_node)
-                if node_item:
-                    node_item.refresh_inline_editors()
-    
     def _handle_selection_changed(self, node_id: Optional[str]) -> None:
         self._selected_node_id = node_id
         # Properties are now inline on nodes, no panel needed
@@ -1671,7 +1674,8 @@ class MainWindow(QMainWindow):
         
         # Check if it's a visualization node
         viz_node_types = [
-            "histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot"
+            "histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot",
+            "roc_curve", "pr_curve", "confusion_matrix", "residual_plot", "prediction_vs_actual",
         ]
         if node.definition.type_name not in viz_node_types:
             QMessageBox.warning(self, "Error", "This node does not generate graphs")
@@ -1745,6 +1749,13 @@ class MainWindow(QMainWindow):
         self._open_project(Path(folder))
 
     def _open_project(self, folder: Path) -> None:
+        self._loading_project = True  # Prevent _on_tab_changed from deactivating tabs
+        try:
+            self._open_project_impl(folder)
+        finally:
+            self._loading_project = False
+    
+    def _open_project_impl(self, folder: Path) -> None:
         self._current_project_path = folder
         self.config_manager.set_last_opened_project(str(folder))
         self._update_window_title()
@@ -1892,19 +1903,32 @@ class MainWindow(QMainWindow):
         """Internal implementation of project saving."""
         if not self._current_project_path:
             return False
-            
+        if not self._current_project_path.exists():
+            if not silent:
+                QMessageBox.critical(
+                    self,
+                    "Save Failed",
+                    f"Project folder no longer exists:\n{self._current_project_path}\n\nUse Save Project As... to choose a new location.",
+                )
+            return False
         try:
+            self._current_project_path.mkdir(parents=True, exist_ok=True)
             pipeline_file = self._current_project_path / "pipeline.json"
-            
-            # Serialize all ML pipelines (use graph_model so dormant tabs are supported)
+
+            # Serialize all ML pipelines (use get_graph_model/get_graph_dict so dormant tabs are saved)
             pipelines_data = []
             for tab in self._pipeline_tabs:
                 idx = self.tab_widget.indexOf(tab)
                 name = self.tab_widget.tabText(idx) if idx >= 0 else "Pipeline"
-                gm = getattr(tab, "graph_model", None) or getattr(getattr(tab, "node_scene", None), "graph_model", None)
-                if not gm:
+                graph_dict = None
+                if hasattr(tab, "get_graph_dict") and callable(tab.get_graph_dict):
+                    graph_dict = tab.get_graph_dict()
+                elif hasattr(tab, "get_graph_model") and callable(tab.get_graph_model):
+                    gm = tab.get_graph_model()
+                    if gm:
+                        graph_dict = gm.to_dict()
+                if graph_dict is None:
                     continue
-                graph_dict = gm.to_dict()
                 pipelines_data.append(
                     {
                         "name": name,
@@ -1912,14 +1936,20 @@ class MainWindow(QMainWindow):
                         "graph": graph_dict,
                     }
                 )
-            
+
             # Serialize all DL pipelines
             for tab in self._dl_tabs:
                 idx = self.tab_widget.indexOf(tab)
                 name = self.tab_widget.tabText(idx) if idx >= 0 else "DL Pipeline"
-                if not getattr(tab, "node_scene", None):
+                graph_dict = None
+                if hasattr(tab, "get_graph_dict") and callable(tab.get_graph_dict):
+                    graph_dict = tab.get_graph_dict()
+                elif getattr(tab, "node_scene", None) is not None:
+                    gm = getattr(tab.node_scene, "graph_model", None)
+                    if gm is not None:
+                        graph_dict = gm.to_dict()
+                if graph_dict is None:
                     continue
-                graph_dict = tab.node_scene.graph_model.to_dict()
                 pipelines_data.append(
                     {
                         "name": name,
@@ -1927,11 +1957,11 @@ class MainWindow(QMainWindow):
                         "graph": graph_dict,
                     }
                 )
-            
+
             data = {"pipelines": pipelines_data}
-            
+
             import json
-            with open(pipeline_file, "w") as f:
+            with open(pipeline_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
 
             if not silent:
@@ -2047,6 +2077,11 @@ class MainWindow(QMainWindow):
         """Handle dataset deletion."""
         try:
             self.dataset_manager.remove_dataset(dataset_id)
+            # Invalidate the memory cache for this dataset
+            from ..core.memory_cache import get_global_memory_cache
+            cache = get_global_memory_cache()
+            if cache:
+                cache.invalidate_dataset(dataset_id)
             self._refresh_dataset_views()
             QMessageBox.information(self, "Success", "Dataset deleted permanently.")
         except Exception as e:
@@ -2090,6 +2125,29 @@ class MainWindow(QMainWindow):
         """Open archives panel with Models selected."""
         self._show_archives_tab(1)
 
+
+    def _provide_dataframe(self, dataset_id: str):
+        """On-demand DataFrame provider for the Data Inspector.
+
+        First checks the global memory cache; on miss, fetches from DatasetManager
+        and caches the result.
+        """
+        from ..core.memory_cache import get_global_memory_cache
+
+        cache = get_global_memory_cache()
+        if cache:
+            cached = cache.get_cached_dataset(dataset_id)
+            if cached is not None:
+                return cached
+
+        ref = self.dataset_manager.get_dataset(dataset_id)
+        if ref is None or ref.dataframe is None:
+            return None
+
+        df = ref.dataframe
+        if cache:
+            cache.cache_dataset(dataset_id, df)
+        return df
 
     def _refresh_dataset_views(self, focus_id: Optional[str] = None) -> None:
         datasets = self.dataset_manager.list_datasets()
@@ -2484,23 +2542,33 @@ class MainWindow(QMainWindow):
         """Handle tab change — manages lifecycle (activate/deactivate) for pipeline tabs."""
         current_widget = self.tab_widget.widget(index)
         
-        # --- Deactivate all other editor tabs ---
-        for tab in self._pipeline_tabs + self._dl_tabs:
-            if tab != current_widget and hasattr(tab, 'is_active') and tab.is_active():
-                tab.deactivate()
+        # --- Skip deactivation during project loading to prevent access violation ---
+        if not getattr(self, '_loading_project', False):
+            # --- Deactivate all other editor tabs ---
+            for tab in self._pipeline_tabs + self._dl_tabs:
+                if tab != current_widget and hasattr(tab, 'is_active') and tab.is_active():
+                    tab.deactivate()
         
         if current_widget == self.data_inspector:
-            # Hide the dock widgets
+            # Hide the left-panel docks for a clear Data Inspector view
             if hasattr(self, 'dataset_dock'):
                 self.dataset_dock.hide()
             if hasattr(self, 'models_dock'):
                 self.models_dock.hide()
+            if hasattr(self, 'charts_dock'):
+                self.charts_dock.hide()
+            # Lazy-load the preview when the Data Inspector becomes visible
+            self.data_inspector.on_tab_shown()
         else:
-            # Show the dock widgets for other tabs
+            # Show the left-panel docks for pipeline/Chart Renderer/etc.
             if hasattr(self, 'dataset_dock'):
                 self.dataset_dock.show()
             if hasattr(self, 'models_dock'):
                 self.models_dock.show()
+            if hasattr(self, 'charts_dock'):
+                self.charts_dock.show()
+            # Release the Data Inspector's preview DataFrame when leaving
+            self.data_inspector.on_tab_hidden()
         
         # --- Activate current editor tab ---
         if current_widget in self._pipeline_tabs or current_widget in self._dl_tabs:
@@ -2536,6 +2604,17 @@ class MainWindow(QMainWindow):
                 return True
         return False
     
+    def _wire_chart_renderer_tab(self) -> None:
+        """Set chart_store and connect chart_saved to refresh the Saved Charts panel."""
+        if self._chart_renderer_tab is None:
+            return
+        self._chart_renderer_tab.set_chart_store(self.chart_store)
+        try:
+            self._chart_renderer_tab.chart_saved.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+        self._chart_renderer_tab.chart_saved.connect(self.saved_charts_panel.refresh_charts)
+
     def _ensure_chart_renderer_tab_if_needed(self) -> None:
         """Create and add the Chart Renderer tab if any editor tab's graph contains a Renderer Node."""
         if self._chart_renderer_tab is not None:
@@ -2548,12 +2627,29 @@ class MainWindow(QMainWindow):
                 editor = self.current_editor_tab()
                 if editor and getattr(editor, "graph_manager", None):
                     self._chart_renderer_tab.set_graph_manager(editor.graph_manager)
+                self._wire_chart_renderer_tab()
                 self._chart_renderer_tab_index = self._insert_tab_before_data_inspector(
                     self._chart_renderer_tab, "Chart Renderer"
                 )
                 QTimer.singleShot(0, self._update_tab_close_buttons)
                 break
     
+    def _open_chart_renderer_manual(self) -> None:
+        """Open the Chart Renderer tab (create if needed). User can then drag saved charts into it."""
+        if self._chart_renderer_tab is None:
+            from .chart_renderer_tab import ChartRendererTab
+            self._chart_renderer_tab = ChartRendererTab()
+            self._chart_renderer_tab.set_charts([])
+            editor = self.current_editor_tab()
+            if editor and getattr(editor, "graph_manager", None):
+                self._chart_renderer_tab.set_graph_manager(editor.graph_manager)
+            self._wire_chart_renderer_tab()
+            self._chart_renderer_tab_index = self._insert_tab_before_data_inspector(
+                self._chart_renderer_tab, "Chart Renderer"
+            )
+            QTimer.singleShot(0, self._update_tab_close_buttons)
+        self.focus_chart_renderer_tab()
+
     def focus_chart_renderer_tab(self) -> None:
         """Switch to the Chart Renderer tab and give it focus (call after Render Node finishes in Phase 2)."""
         if self._chart_renderer_tab is None:

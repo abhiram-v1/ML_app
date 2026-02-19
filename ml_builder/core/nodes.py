@@ -66,6 +66,15 @@ class NodeInstance:
         if not self.definition.supports_dynamic_inputs:
             return self.definition.inputs
         
+        if self.definition.type_name == "spawn":
+            use_mode = self.properties.get("use_mode", "false") == "true"
+            if use_mode:
+                # Spawn Use mode: no inputs needed, pulls from spawn store
+                return []
+            else:
+                # Spawn mode: accepts any input
+                return [PortSpec("input", "any", PortDirection.INPUT)]
+        
         if self.definition.type_name == "data_split":
             merge_mode = self.properties.get("merge_mode", "false") == "true"
             if merge_mode:
@@ -153,6 +162,15 @@ class NodeInstance:
         if not self.definition.supports_dynamic_outputs:
             return self.definition.outputs
         
+        if self.definition.type_name == "spawn":
+            use_mode = self.properties.get("use_mode", "false") == "true"
+            if use_mode:
+                # Spawn Use mode: output the spawned data
+                return [PortSpec("output", "any", PortDirection.OUTPUT)]
+            else:
+                # Spawn mode: passthrough so it can be chained
+                return [PortSpec("passthrough", "any", PortDirection.OUTPUT)]
+        
         if self.definition.type_name == "data_split":
             merge_mode = self.properties.get("merge_mode", "false") == "true"
             if merge_mode:
@@ -225,6 +243,14 @@ class NodeInstance:
     
     def get_display_name(self) -> str:
         """Get the effective display name, which may be dynamic based on properties."""
+        # For spawn, show "Spawn Use" when in use mode
+        if self.definition.type_name == "spawn":
+            use_mode = self.properties.get("use_mode", "false") == "true"
+            channel = self.properties.get("spawn_channel", "1")
+            if use_mode:
+                return f"Spawn Use #{channel}"
+            return f"Spawn #{channel}"
+        
         # For data split, show "Data Merge" when in merge mode
         if self.definition.type_name == "data_split":
             merge_mode = self.properties.get("merge_mode", "false") == "true"
@@ -254,7 +280,6 @@ class NodeInstance:
         return self.definition.display_name
 
 
-@dataclass
 @dataclass
 class Connection:
     source_node: str
@@ -432,6 +457,31 @@ def build_default_registry() -> NodeRegistry:
     )
     registry.register(
         NodeDefinition(
+            type_name="spawn",
+            display_name="Spawn",
+            category="Processing",
+            inputs=[],   # Dynamic: input in Spawn mode, none in Spawn Use mode
+            outputs=[],  # Dynamic: passthrough in Spawn mode, output in Spawn Use mode
+            supports_dynamic_inputs=True,
+            supports_dynamic_outputs=True,
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="schema_converter",
+            display_name="Schema Converter",
+            category="Processing",
+            inputs=[
+                PortSpec("reference_data", "dataframe", PortDirection.INPUT),
+                PortSpec("target_data", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[
+                PortSpec("output", "dataframe", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
             type_name="combine_datasets",
             display_name="Combine Datasets",
             category="Processing",
@@ -440,33 +490,6 @@ def build_default_registry() -> NodeRegistry:
             ],
             outputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
-            type_name="combine_models",
-            display_name="Combine Models",
-            category="Processing",
-            inputs=[],  # Dynamic inputs
-            outputs=[
-                PortSpec("models", "models", PortDirection.OUTPUT),
-            ],
-            supports_dynamic_outputs=True,
-        )
-    )
-    registry.register(
-        NodeDefinition(
-            type_name="standard_scaler",
-            display_name="Standard Scaler",
-            category="Processing",
-            inputs=[
-                PortSpec("train", "dataframe", PortDirection.INPUT),
-                PortSpec("test", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("train", "dataframe", PortDirection.OUTPUT),
-                PortSpec("test", "dataframe", PortDirection.OUTPUT),
             ],
         )
     )
@@ -593,6 +616,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -607,6 +631,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -621,6 +646,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -635,6 +661,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -649,6 +676,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -663,6 +691,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -677,6 +706,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -691,6 +721,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -724,18 +755,6 @@ def build_default_registry() -> NodeRegistry:
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
             ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
-            type_name="metrics",
-            display_name="Metrics",
-            category="Outputs",
-            inputs=[
-                PortSpec("model", "model", PortDirection.INPUT),
-                PortSpec("test_data", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[],
         )
     )
     registry.register(
@@ -794,6 +813,66 @@ def build_default_registry() -> NodeRegistry:
     )
     registry.register(
         NodeDefinition(
+            type_name="roc_curve",
+            display_name="ROC Curve",
+            category="Visualization",
+            inputs=[
+                PortSpec("model", "model", PortDirection.INPUT),
+                PortSpec("test_data", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[PortSpec("graph_output", "plot_spec", PortDirection.OUTPUT)],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="pr_curve",
+            display_name="Precision-Recall Curve",
+            category="Visualization",
+            inputs=[
+                PortSpec("model", "model", PortDirection.INPUT),
+                PortSpec("test_data", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[PortSpec("graph_output", "plot_spec", PortDirection.OUTPUT)],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="confusion_matrix",
+            display_name="Confusion Matrix",
+            category="Visualization",
+            inputs=[
+                PortSpec("model", "model", PortDirection.INPUT),
+                PortSpec("test_data", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[PortSpec("graph_output", "plot_spec", PortDirection.OUTPUT)],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="residual_plot",
+            display_name="Residual Plot",
+            category="Visualization",
+            inputs=[
+                PortSpec("model", "model", PortDirection.INPUT),
+                PortSpec("test_data", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[PortSpec("graph_output", "plot_spec", PortDirection.OUTPUT)],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="prediction_vs_actual",
+            display_name="Prediction vs Actual",
+            category="Visualization",
+            inputs=[
+                PortSpec("model", "model", PortDirection.INPUT),
+                PortSpec("test_data", "dataframe", PortDirection.INPUT),
+            ],
+            outputs=[PortSpec("graph_output", "plot_spec", PortDirection.OUTPUT)],
+        )
+    )
+    registry.register(
+        NodeDefinition(
             type_name="render_plot",
             display_name="Chart Renderer",
             category="Visualization",
@@ -806,10 +885,9 @@ def build_default_registry() -> NodeRegistry:
             type_name="saved_model_ref",
             display_name="Saved Model",
             category="Models",
-            inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
+            inputs=[],
             outputs=[
-                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
-                PortSpec("model", "model", PortDirection.OUTPUT),  # Model metadata output for Extract node
+                PortSpec("model", "model", PortDirection.OUTPUT),
             ],
         )
     )
@@ -851,21 +929,6 @@ def build_default_registry() -> NodeRegistry:
         )
     )
 
-    # Expression node
-    registry.register(
-        NodeDefinition(
-            type_name="expression",
-            display_name="Expression",
-            category="Logic",
-            inputs=[
-                PortSpec("a", "any", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("result", "any", PortDirection.OUTPUT),
-            ],
-        )
-    )
-
     # Filter Rows node
     registry.register(
         NodeDefinition(
@@ -888,7 +951,7 @@ def build_default_registry() -> NodeRegistry:
             display_name="Branch",
             category="Logic",
             inputs=[
-                PortSpec("condition", "boolean", PortDirection.INPUT),
+                PortSpec("condition", "any", PortDirection.INPUT),  # Boolean or expression string (e.g. from Derived Expression)
                 PortSpec("data", "any", PortDirection.INPUT),  # Optional data to pass through
             ],
             outputs=[
@@ -967,7 +1030,7 @@ def build_default_registry() -> NodeRegistry:
                 PortSpec("dataframe", "dataframe", PortDirection.INPUT),
             ],
             outputs=[
-                PortSpec("result", "any", PortDirection.OUTPUT),
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
             ],
         )
     )
@@ -1119,21 +1182,6 @@ def build_default_registry() -> NodeRegistry:
     )
     
     # Model Comparison (moved to Outputs - compares already-trained models)
-    registry.register(
-        NodeDefinition(
-            type_name="model_comparison",
-            display_name="Model Comparison",
-            category="Outputs",
-            inputs=[
-                PortSpec("model", "model", PortDirection.INPUT),  # Can accept multiple model connections
-                PortSpec("test_data", "dataframe", PortDirection.INPUT),  # Optional test data for evaluation
-            ],
-            outputs=[
-                PortSpec("comparison_results", "any", PortDirection.OUTPUT),
-                PortSpec("best_model", "model", PortDirection.OUTPUT),  # Best model based on primary metric
-            ],
-        )
-    )
     registry.register(
         NodeDefinition(
             type_name="ensemble",
@@ -1312,20 +1360,7 @@ def build_default_registry() -> NodeRegistry:
     # Feature Encoder and specific Feature Selector removed as they were redundant
     # with Categorical Encoding and Feature Selection nodes.
     
-    # Base Model Selector - outputs model configuration for hyperparameter tuning
-    registry.register(
-        NodeDefinition(
-            type_name="base_model_selector",
-            display_name="Base Model",
-            category="Models",
-            inputs=[],  # No inputs - just configuration
-            outputs=[
-                PortSpec("model_config", "model", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    
-    # Hyperparameter Tuner
+    # Hyperparameter Tuner (base model and target are properties; outputs tuned parameters for algorithm nodes)
     registry.register(
         NodeDefinition(
             type_name="hyperparameter_tuner",
@@ -1334,11 +1369,11 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
-                PortSpec("model_config", "model", PortDirection.INPUT),  # From Base Model Selector
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
                 PortSpec("best_params", "any", PortDirection.OUTPUT),
+                PortSpec("parameters", "any", PortDirection.OUTPUT),
             ],
         )
     )
@@ -1368,6 +1403,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -1384,6 +1420,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -1400,6 +1437,7 @@ def build_default_registry() -> NodeRegistry:
             inputs=[
                 PortSpec("train", "dataframe", PortDirection.INPUT),
                 PortSpec("test", "dataframe", PortDirection.INPUT),
+                PortSpec("parameters", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("model", "model", PortDirection.OUTPUT),
@@ -1438,16 +1476,6 @@ def build_default_registry() -> NodeRegistry:
             ],
         )
     )
-    registry.register(
-        NodeDefinition(
-            type_name="prediction_output",
-            display_name="Prediction Output",
-            category="Outputs",
-            inputs=[PortSpec("predictions", "predictions", PortDirection.INPUT)],
-            outputs=[],
-        )
-    )
-    
     # Testing category nodes
     registry.register(
         NodeDefinition(
@@ -1527,39 +1555,15 @@ def build_sandbox_registry() -> NodeRegistry:
     )
     registry.register(
         NodeDefinition(
-            type_name="standard_scaler",
-            display_name="Standard Scaler",
-            category="Processing",
-            inputs=[
-                PortSpec("dataframe", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
             type_name="saved_model_ref",
             display_name="Saved Model",
             category="Models",
-            inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
+            inputs=[],
             outputs=[
-                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
-                PortSpec("model", "model", PortDirection.OUTPUT),  # Model metadata output for Extract node
+                PortSpec("model", "model", PortDirection.OUTPUT),
             ],
         )
     )
-    registry.register(
-        NodeDefinition(
-            type_name="prediction_output",
-            display_name="Prediction Output",
-            category="Outputs",
-            inputs=[PortSpec("predictions", "predictions", PortDirection.INPUT)],
-            outputs=[],
-        )
-    )
-    
     # Testing category nodes
     registry.register(
         NodeDefinition(

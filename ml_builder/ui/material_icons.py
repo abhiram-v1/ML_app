@@ -83,6 +83,11 @@ ICON_MAPPINGS = {
     
     # Visualization
     "histogram": "mdi.chart-bar",
+    "roc_curve": "mdi.chart-roc-curve",
+    "pr_curve": "mdi.chart-bell-curve",
+    "confusion_matrix": "mdi.grid",
+    "residual_plot": "mdi.chart-scatter-plot",
+    "prediction_vs_actual": "mdi.chart-line",
     "render_plot": "mdi.view-dashboard",
     "scatter_plot": "mdi.chart-scatter-plot",
     "line_chart": "mdi.chart-line",

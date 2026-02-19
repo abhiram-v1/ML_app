@@ -67,8 +67,8 @@ class ConfigManager:
             self._save_config()
 
     def get_autosave_enabled(self) -> bool:
-        """Get whether autosave is enabled."""
-        return self._config.get("autosave_enabled", False)
+        """Get whether autosave is enabled (default True so ML pipeline is saved automatically)."""
+        return self._config.get("autosave_enabled", True)
 
     def set_autosave_enabled(self, enabled: bool) -> None:
         """Set whether autosave is enabled."""

@@ -42,6 +42,7 @@ class NodePalettePopup(QDialog):
     def _on_node_activated(self, type_name: str) -> None:
         """Forward signal and close popup."""
         self.node_activated.emit(type_name)
+        self.accept()  # End exec() loop cleanly
     
     def _on_item_clicked(self, item) -> None:
         """Handle single click - select item for Enter key activation."""
@@ -63,6 +64,7 @@ class NodePalettePopup(QDialog):
                 type_name = current.data(0, Qt.UserRole)
                 if type_name:
                     self.node_activated.emit(type_name)
+                    self.accept()  # End exec() loop cleanly
         else:
             super().keyPressEvent(event)
 

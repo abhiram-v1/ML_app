@@ -273,6 +273,10 @@ class GraphManager:
             
             return widget
         return None
+
+    def get_widget_data(self, graph_id: str) -> Optional[Dict[str, Any]]:
+        """Return the stored plot_spec (or widget data) for a graph_id, for saving to ChartStore."""
+        return self._widget_data.get(graph_id)
     
     def _create_widget_from_data(self, graph_id: str, parent: Optional[Any] = None) -> Optional[Any]:
         """Create widget from stored data (must be called in main thread).
