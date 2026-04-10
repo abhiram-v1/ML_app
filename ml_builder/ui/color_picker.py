@@ -190,19 +190,18 @@ class ModernColorDialog(QDialog):
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self.setAttribute(Qt.WA_DeleteOnClose)
         
-        # Increase window size to prevent overlapping on high DPI displays
-        self.setFixedSize(640, 600)
-        
+        self.setFixedSize(460, 440)
+
         if not initial.isValid():
             initial = QColor("#007acc")
-            
+
         self._color = initial
-        
+
         # Main Layout
         self.main_layout = QHBoxLayout(self)
-        self.main_layout.setContentsMargins(20, 20, 20, 20)
-        self.main_layout.setSpacing(20)
-        
+        self.main_layout.setContentsMargins(14, 14, 14, 14)
+        self.main_layout.setSpacing(14)
+
         # Styling
         self.setStyleSheet(f"""
             QDialog {{
@@ -212,7 +211,7 @@ class ModernColorDialog(QDialog):
             QLabel {{
                 color: {DARK_THEME_COLORS.text_secondary};
                 font-family: 'Segoe UI', sans-serif;
-                font-size: 14px;
+                font-size: 12px;
                 font-weight: 500;
             }}
             QLineEdit {{
@@ -220,8 +219,8 @@ class ModernColorDialog(QDialog):
                 border: 1px solid {DARK_THEME_COLORS.input_border};
                 border-radius: 4px;
                 color: {DARK_THEME_COLORS.text_inverse};
-                padding: 8px;
-                font-size: 14px;
+                padding: 5px 6px;
+                font-size: 12px;
                 font-family: 'Consolas', monospace;
                 selection-background-color: {DARK_THEME_COLORS.accent_primary};
             }}
@@ -233,23 +232,23 @@ class ModernColorDialog(QDialog):
                 border: 1px solid {DARK_THEME_COLORS.input_border};
                 border-radius: 4px;
                 color: {DARK_THEME_COLORS.text_inverse};
-                padding: 8px;
-                font-size: 14px;
-                min-width: 80px;
-                min-height: 20px;
+                padding: 5px 6px;
+                font-size: 12px;
+                min-width: 60px;
+                min-height: 16px;
             }}
             QSpinBox::up-button, QSpinBox::down-button {{
                 background-color: transparent;
-                width: 0px; 
+                width: 0px;
             }}
             QPushButton {{
                 background-color: {DARK_THEME_COLORS.button_background};
                 color: white;
                 border: none;
                 border-radius: 4px;
-                padding: 8px 16px;
+                padding: 6px 14px;
                 font-weight: 600;
-                font-size: 13px;
+                font-size: 12px;
             }}
             QPushButton:hover {{
                 background-color: {DARK_THEME_COLORS.button_hover};
@@ -271,32 +270,31 @@ class ModernColorDialog(QDialog):
         # --- Left Col: Color Map ---
         self.color_map = ColorMapWidget(float(h))
         self.color_map.setSatVal(s/255.0, v/255.0)
-        # Slightly larger map since we have more vertical room
-        self.color_map.setFixedSize(320, 440)
-        
+        self.color_map.setFixedSize(220, 300)
+
         # --- Mid Col: Hue Slider ---
         self.hue_slider = HueSlider(float(h))
-        self.hue_slider.setMinimumHeight(440)
-        
+        self.hue_slider.setMinimumHeight(300)
+
         # --- Right Col: Controls ---
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(16)
-        
+        right_layout.setSpacing(10)
+
         # Preview Header
         preview_label = QLabel("Preview")
         right_layout.addWidget(preview_label)
-        
+
         preview_layout = QHBoxLayout()
         preview_layout.setSpacing(0)
-        
+
         self.preview_new = QLabel()
-        self.preview_new.setFixedSize(80, 50)
+        self.preview_new.setFixedSize(60, 36)
         self.preview_new.setStyleSheet(f"background-color: {self._color.name()}; border-top-left-radius: 4px; border-bottom-left-radius: 4px; border: 1px solid #444;")
-        
+
         self.preview_old = QLabel()
-        self.preview_old.setFixedSize(80, 50)
+        self.preview_old.setFixedSize(60, 36)
         self.preview_old.setStyleSheet(f"background-color: {self._color.name()}; border-top-right-radius: 4px; border-bottom-right-radius: 4px; border: 1px solid #444;")
         
         preview_layout.addWidget(self.preview_new)
@@ -318,9 +316,9 @@ class ModernColorDialog(QDialog):
         
         rgb_group = QWidget()
         rgb_layout = QGridLayout(rgb_group)
-        rgb_layout.setContentsMargins(0, 10, 0, 10) # Added vertical margins
-        rgb_layout.setVerticalSpacing(12) # Increased vertical spacing
-        rgb_layout.setHorizontalSpacing(10) # Increased horizontal spacing
+        rgb_layout.setContentsMargins(0, 4, 0, 4)
+        rgb_layout.setVerticalSpacing(6)
+        rgb_layout.setHorizontalSpacing(8)
         
         # RGB Labels with slightly distinct styling if needed, but main QLabel style covers it
         rgb_layout.addWidget(QLabel("R"), 0, 0)
@@ -335,18 +333,18 @@ class ModernColorDialog(QDialog):
         # Swatches
         right_layout.addWidget(QLabel("Presets"))
         swatches_layout = QGridLayout()
-        swatches_layout.setContentsMargins(0, 4, 0, 4)
-        swatches_layout.setHorizontalSpacing(8)
-        swatches_layout.setVerticalSpacing(8)
-        
+        swatches_layout.setContentsMargins(0, 2, 0, 2)
+        swatches_layout.setHorizontalSpacing(6)
+        swatches_layout.setVerticalSpacing(6)
+
         presets = [
-            "#ff4545", "#ffca28", "#8bc34a", "#29b6f6", 
+            "#ff4545", "#ffca28", "#8bc34a", "#29b6f6",
             "#ab47bc", "#ef5350", "#ffffff", "#1e1e1e"
         ]
-        
+
         for i, hex_code in enumerate(presets):
             btn = QPushButton()
-            btn.setFixedSize(26, 26)
+            btn.setFixedSize(22, 22)
             btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             btn.setCursor(Qt.PointingHandCursor)
             btn.setStyleSheet(f"background-color: {hex_code}; border: 1px solid #555; border-radius: 13px;")
@@ -359,7 +357,7 @@ class ModernColorDialog(QDialog):
         
         # Action Buttons
         btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(12)
+        btn_layout.setSpacing(8)
         self.btn_ok = QPushButton("OK")
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.setObjectName("CancelBtn")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import random
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -8,6 +9,23 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import joblib
+
+# Short abbreviations for algorithm names → readable model IDs
+_ALGORITHM_ABBREV = {
+    "RandomForest": "RF",
+    "GradientBoosting": "GBM",
+    "XGBoost": "XGB",
+    "LightGBM": "LGB",
+    "CatBoost": "CB",
+    "LinearRegression": "LR",
+    "LogisticRegression": "LOG",
+    "DecisionTree": "DT",
+    "SVM": "SVM",
+    "AdaBoost": "ADA",
+    "KNN": "KNN",
+    "NaiveBayes": "NB",
+    "KMeans": "KM",
+}
 
 
 @dataclass
@@ -39,7 +57,44 @@ class SavedModelMeta:
 class ModelStore:
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
+        self._existing_ids: set = set()  # cached for collision checking
         self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def _generate_model_id(self, algorithm: str) -> str:
+        """Generate a short, readable model ID like 'XGB1226' or 'RF4381'.
+        
+        Uses algorithm abbreviation + 4 random digits. Falls back to
+        first 3 uppercase chars of the algorithm name if no abbreviation exists.
+        """
+        # Get abbreviation (e.g. "XGBoost" → "XGB")
+        abbrev = _ALGORITHM_ABBREV.get(algorithm)
+        if not abbrev:
+            # Handle NeuralNetwork_3L style names
+            base = algorithm.split("_")[0] if "_" in algorithm else algorithm
+            if base.startswith("NeuralNetwork"):
+                abbrev = "NN"
+            else:
+                # Take uppercase letters, or first 3 chars
+                uppers = "".join(c for c in base if c.isupper())
+                abbrev = uppers[:3] if len(uppers) >= 2 else base[:3].upper()
+        
+        # Refresh existing IDs from disk
+        if not self._existing_ids:
+            try:
+                self._existing_ids = {d.name for d in self.base_dir.iterdir() if d.is_dir()}
+            except Exception:
+                self._existing_ids = set()
+        
+        # Generate unique ID with 4 random digits
+        for _ in range(100):  # safety limit
+            suffix = f"{random.randint(1000, 9999)}"
+            model_id = f"{abbrev}{suffix}"
+            if model_id not in self._existing_ids:
+                self._existing_ids.add(model_id)
+                return model_id
+        
+        # Extremely unlikely fallback
+        return f"{abbrev}{uuid.uuid4().hex[:6]}"
 
     def _meta_path(self, model_id: str) -> Path:
         return self.base_dir / model_id / "metadata.json"
@@ -103,7 +158,7 @@ class ModelStore:
         estimator,
         preprocessors: List[Dict[str, Any]],
     ) -> SavedModelMeta:
-        model_id = uuid.uuid4().hex
+        model_id = self._generate_model_id(algorithm)
         model_dir = self.base_dir / model_id
         model_dir.mkdir(parents=True, exist_ok=True)
         created_at = datetime.now(timezone.utc).isoformat()
@@ -268,7 +323,7 @@ class ModelStore:
         Returns:
             SavedModelMeta for the imported model
         """
-        model_id = uuid.uuid4().hex
+        model_id = self._generate_model_id(algorithm)
         model_dir = self.base_dir / model_id
         model_dir.mkdir(parents=True, exist_ok=True)
         created_at = datetime.now(timezone.utc).isoformat()

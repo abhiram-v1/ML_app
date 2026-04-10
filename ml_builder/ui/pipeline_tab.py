@@ -5,7 +5,7 @@ import uuid
 from enum import Enum, auto
 from typing import Optional, Dict, Any, List
 
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTabWidget
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTabWidget, QLabel, QSplitter
 from PySide6.QtCore import Qt, QTimer, Signal, QSize, QThreadPool, QPointF
 from PySide6.QtGui import QIcon, QAction
 
@@ -117,9 +117,9 @@ class PipelineTab(QWidget):
         layout.setSpacing(0)
         
         # --- Toolbar ---
-        toolbar = QWidget()
-        toolbar.setFixedHeight(58)
-        toolbar_layout = QHBoxLayout(toolbar)
+        self._toolbar = QWidget()
+        self._toolbar.setFixedHeight(56)
+        toolbar_layout = QHBoxLayout(self._toolbar)
         toolbar_layout.setContentsMargins(8, 4, 8, 4)
         toolbar_layout.setSpacing(8)
         
@@ -167,12 +167,14 @@ class PipelineTab(QWidget):
         self._is_paused = False
 
         from .resource_monitor_strip import ResourceMonitorStrip
+
         self._resource_monitor_strip = ResourceMonitorStrip()
+
         toolbar_layout.addWidget(self.run_button)
         toolbar_layout.addWidget(self._resource_monitor_strip, 1)
         toolbar_layout.addStretch()
         
-        layout.addWidget(toolbar)
+        layout.addWidget(self._toolbar)
         
         # --- Node Editor ---
         # DataInspector is passed to NodeGraphScene for inline viewing, 
@@ -202,48 +204,62 @@ class PipelineTab(QWidget):
         console_layout = QVBoxLayout(self.console_container)
         console_layout.setContentsMargins(0, 0, 0, 0)
         console_layout.setSpacing(0)
-        
-        self.console_toggle_btn = QPushButton("▼ Console")
+
+        self.console_toggle_btn = QPushButton("▼  Console")
         self.console_toggle_btn.setCheckable(True)
         self.console_toggle_btn.setChecked(True)
         self.console_toggle_btn.setStyleSheet("""
             QPushButton {
                 text-align: left;
-                padding: 5px 10px;
-                background-color: #2d2d30;
+                padding: 4px 10px;
+                background-color: #1a1a1a;
                 border: none;
-                border-top: 1px solid #3e3e42;
+                border-top: 1px solid #242424;
+                color: #666666;
+                font-size: 11px;
+                font-family: 'Segoe UI', sans-serif;
             }
             QPushButton:hover {
-                background-color: #3e3e42;
+                background-color: #1e1e1e;
+                color: #999999;
+            }
+            QPushButton:checked {
+                color: #888888;
             }
         """)
         self.console_toggle_btn.toggled.connect(self._toggle_console)
         
         # Tab widget for multiple consoles
         self.console_tabs = QTabWidget()
-        self.console_tabs.setMinimumHeight(200)
-        self.console_tabs.setMaximumHeight(400)
+        self.console_tabs.setMinimumHeight(80)  # Just enough to see the tab bar
         self.console_tabs.setTabPosition(QTabWidget.South)
         self.console_tabs.setStyleSheet("""
             QTabWidget::pane {
                 border: none;
-                background-color: #1e1e1e;
+                border-top: 1px solid #2a2a2a;
+                background-color: #141414;
+            }
+            QTabBar {
+                background-color: #1a1a1a;
             }
             QTabBar::tab {
-                background-color: #2d2d30;
-                color: #888888;
-                padding: 5px 10px;
-                margin-right: 2px;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
+                background-color: transparent;
+                color: #555555;
+                padding: 4px 14px;
+                margin-right: 1px;
+                border: none;
+                border-top: 2px solid transparent;
+                font-size: 11px;
+                font-family: 'Segoe UI', sans-serif;
             }
             QTabBar::tab:selected {
-                background-color: #1e1e1e;
                 color: #d4d4d4;
+                border-top: 2px solid #4da6ff;
+                background-color: #141414;
             }
-            QTabBar::tab:hover {
-                background-color: #3e3e42;
+            QTabBar::tab:hover:!selected {
+                color: #aaaaaa;
+                background-color: #1e1e1e;
             }
         """)
         
@@ -255,11 +271,36 @@ class PipelineTab(QWidget):
         self.console_tabs.addTab(self.main_console, "Main")
         self.console_instances["main"] = self.main_console
         
-        console_layout.addWidget(self.console_toggle_btn)
-        console_layout.addWidget(self.console_tabs, 1)  # Add stretch factor to expand
-        
-        # We add the view later in `initialize_scene` to handle dependency injection cleanly
-        # But to keep it simple, let's require data_inspector in init.
+        console_layout.addWidget(self.console_toggle_btn)  # Always at top of console panel
+        console_layout.addWidget(self.console_tabs, 1)
+
+        # --- Main Splitter: node view area (top) + console container (bottom) ---
+        self._view_placeholder = QWidget()  # Temporary placeholder until the scene is ready
+
+        self._main_splitter = QSplitter(Qt.Vertical)
+        self._main_splitter.setHandleWidth(4)
+        self._main_splitter.setStyleSheet("""
+            QSplitter::handle:vertical {
+                background-color: #2a2a2a;
+                border-top: 1px solid #3a3a3a;
+                height: 4px;
+            }
+            QSplitter::handle:vertical:hover {
+                background-color: #007acc;
+            }
+        """)
+        self._main_splitter.addWidget(self._view_placeholder)
+        self._main_splitter.addWidget(self.console_container)
+        # Default split: give canvas most space, console a reasonable default
+        self._main_splitter.setSizes([700, 250])
+        self._main_splitter.setCollapsible(0, False)  # Canvas cannot collapse
+        self._main_splitter.setCollapsible(1, False)  # Console container cannot fully collapse
+        #  The minimum height ensures the toggle button always stays visible
+        self.console_container.setMinimumHeight(self.console_toggle_btn.sizeHint().height() + 2)
+
+        layout.addWidget(self._main_splitter, 1)
+
+
     
     def initialize(self, data_inspector_ref):
         """Initialize the scene and view (backward compat — delegates to activate)."""
@@ -392,6 +433,13 @@ class PipelineTab(QWidget):
         if not self._dormant_console_visible:
             self.console_tabs.hide()
             self.console_toggle_btn.setChecked(False)
+            # Snap console container to just the toggle button height
+            btn_h = self.console_toggle_btn.sizeHint().height() + 2
+            total = sum(self._main_splitter.sizes())
+            self._main_splitter.setSizes([total - btn_h, btn_h])
+        elif hasattr(self, '_dormant_splitter_sizes') and self._dormant_splitter_sizes:
+            self._main_splitter.setSizes(self._dormant_splitter_sizes)
+            self._dormant_splitter_sizes = None
         
         # Restore console contents
         if self._dormant_console_contents:
@@ -413,13 +461,14 @@ class PipelineTab(QWidget):
             self.node_view.verticalScrollBar().setValue(v)
     
     def _insert_view_into_layout(self) -> None:
-        """Insert the node view and console into the layout."""
-        layout = self.layout()
-        # Remove console container first (re-add at bottom)
-        layout.removeWidget(self.console_container)
-        # Insert view at index 1 (after toolbar)
-        layout.insertWidget(1, self.node_view, 1)  # stretch=1
-        layout.addWidget(self.console_container)
+        """Insert the node view into the splitter (replacing the placeholder)."""
+        sizes = self._main_splitter.sizes()
+        self._view_placeholder.setParent(None)  # Remove placeholder from splitter
+        self._main_splitter.insertWidget(0, self.node_view)
+        if sizes and sizes[0] > 0:
+            self._main_splitter.setSizes(sizes)
+        else:
+            self._main_splitter.setSizes([700, 250])
     
     def _connect_scene_signals(self) -> None:
         """Connect scene/view signals. Called on every activation."""
@@ -458,6 +507,7 @@ class PipelineTab(QWidget):
         self._dormant_pipeline_executed = self._pipeline_executed
         self._dormant_last_model_artifacts = self.last_model_artifacts
         self._dormant_console_visible = self.console_tabs.isVisible()
+        self._dormant_splitter_sizes = self._main_splitter.sizes()
         
         # Capture view state for pixel-perfect restoration
         try:
@@ -590,25 +640,48 @@ class PipelineTab(QWidget):
         
         return console
 
+    def _get_or_create_debug_console(self) -> "ProfilerConsole":
+        """Return the Debugging tab, creating it lazily on first error."""
+        return self._get_or_create_console_tab("__debug__", "Debugging")
+
+    def _show_debug_error(self, source: str, message: str, severity: str = "critical") -> None:
+        """Append an error to the Debugging tab and make sure the console is open."""
+        debug = self._get_or_create_debug_console()
+        debug.append_error(source, message, severity=severity)
+        self.console_tabs.setCurrentWidget(debug)
+        # Auto-open the console panel if it is collapsed
+        if not self.console_tabs.isVisible():
+            self.console_toggle_btn.setChecked(True)
+
     def _reset_consoles(self) -> None:
         """Clear all consoles and remove extra tabs."""
         # Clear main console
         self.main_console.clear()
-        
+
         # Remove all other tabs
         while self.console_tabs.count() > 1:
             self.console_tabs.removeTab(1)
-            
+
         # Reset instances
         self.console_instances = {"main": self.main_console}
 
     def _toggle_console(self, checked: bool) -> None:
+        btn_h = self.console_toggle_btn.sizeHint().height() + 2  # minimum visible height
         if checked:
-            self.console_toggle_btn.setText("▼ Console")
+            self.console_toggle_btn.setText("▼  Console")
             self.console_tabs.show()
+            sizes = self._main_splitter.sizes()
+            total = sum(sizes)
+            # If it's currently at near-minimum, restore to a comfortable 250px
+            if sizes[1] <= btn_h + 4:
+                self._main_splitter.setSizes([max(total - 250, 200), 250])
         else:
-            self.console_toggle_btn.setText("▶ Console")
+            self.console_toggle_btn.setText("▶  Console")
             self.console_tabs.hide()
+            # Snap the bottom panel to just the toggle button height — button stays visible
+            sizes = self._main_splitter.sizes()
+            total = sum(sizes)
+            self._main_splitter.setSizes([total - btn_h, btn_h])
     
     def _handle_run_pause_click(self) -> None:
         """Handle run/pause button click - toggles between run and resume."""
@@ -660,9 +733,9 @@ class PipelineTab(QWidget):
         # Validation
         errors = self._collect_validation_errors()
         if errors:
-            message = "Please complete the required settings before training:\n\n" + "\n".join(errors)
-            QMessageBox.warning(self, "Missing configuration", message)
-            self.status_message.emit("Waiting for required inputs", False)
+            message = "\n".join(errors)
+            self._show_debug_error("Missing Configuration", message, severity="warning")
+            self.status_message.emit("Configuration incomplete — see Debugging tab", False)
             return
 
         self.run_button.setEnabled(False)
@@ -691,14 +764,18 @@ class PipelineTab(QWidget):
         
         # Enter training mode for reduced UI updates
         pm = get_performance_manager()
-        pm.enter_training_mode(intensity=0.5)  # Moderate intensity for most pipelines
+        pm.enter_training_mode(intensity=0.5)
+        
+        # Slow down resource monitor during training to reduce UI repaints
+        if hasattr(self, '_resource_monitor_strip'):
+            self._resource_monitor_strip.set_training_mode(True)
         
         # Check for pause after starting
-        QTimer.singleShot(100, self._check_for_pause)
+        QTimer.singleShot(500, self._check_for_pause)
     
     def _check_for_pause(self) -> None:
         """Check if pipeline execution is paused and update UI."""
-        if self.executor.is_paused():
+        if self.executor and self.executor.is_paused():
             self._is_paused = True
             self.run_button.setIcon(self._pause_icon)
             self.run_button.setToolTip("Resume Pipeline")
@@ -712,7 +789,7 @@ class PipelineTab(QWidget):
                     node_item.update()
         elif not self.run_button.isEnabled():
             # Pipeline is still running, check again later
-            QTimer.singleShot(100, self._check_for_pause)
+            QTimer.singleShot(500, self._check_for_pause)
 
     def _collect_validation_errors(self) -> List[str]:
         errors: List[str] = []
@@ -740,7 +817,7 @@ class PipelineTab(QWidget):
             # Check for target_column in ML model nodes
             if node.definition.type_name in ml_nodes_requiring_target:
                 target_col = node.properties.get("target_column", "")
-                print(f"[DEBUG] Validation: {node.definition.type_name} target_column='{target_col}'")
+
                 if not target_col or str(target_col).strip() == "":
                     errors.append(f"{node.definition.display_name}: Target Column is required.")
             
@@ -757,7 +834,7 @@ class PipelineTab(QWidget):
                 # If specific checks needed for balancer, add here
                 pass
         
-        print(f"[DEBUG] Validation errors: {errors}")
+
         return errors
     
     def _setup_nn_training_callback(self) -> None:
@@ -830,6 +907,13 @@ class PipelineTab(QWidget):
         if item:
             item.update_status(NodeStatus.SUCCESS if success else NodeStatus.ERROR)
 
+        if not success:
+            node = self.node_scene.graph_model.nodes.get(node_id)
+            if node:
+                msg = node.error_message or "An unexpected error occurred."
+                self._show_debug_error(node.definition.display_name, msg, severity="critical")
+            return
+
         # Handle console/profiler outputs
         node = self.node_scene.graph_model.nodes.get(node_id)
         if node and success:
@@ -849,21 +933,21 @@ class PipelineTab(QWidget):
                         console_tab = self._get_or_create_console_tab(node_id, f"Profiler: {node.get_display_name()}")
                         console_tab.display_findings(findings)
 
-                # 2. Handle Text Output (Statistics, Console, Log, Inspect, Profiler)
-                # We check for console output for ALL these types
-                if node.definition.type_name in ("console", "log", "inspect", "statistics", "data_profiler"):
+                # 2. Handle Text Output (Statistics, Console, Log, Inspect, Profiler, SHAP)
+                if node.definition.type_name in ("console", "log", "inspect", "statistics", "data_profiler", "shap_explainer"):
                     console_key = (node_id, "console_output")
                     console_output = self.executor._current_port_values.get(console_key)
                     
-                    print(f"[DEBUG] pipeline_tab: node_type={node.definition.type_name}, console_key={console_key}")
-                    print(f"[DEBUG] pipeline_tab: console_output found={console_output is not None}, length={len(console_output) if console_output else 0}")
+
                     
                     if console_output:
                         if console_tab is None:
-                             # Use simple name for non-profiler
-                             title = f"{node.definition.display_name}: {node.get_display_name()}"
-                             console_tab = self._get_or_create_console_tab(node_id, title)
-                        
+                            if node.definition.type_name == "shap_explainer":
+                                title = f"SHAP: {node.get_display_name()}"
+                            else:
+                                title = f"{node.definition.display_name}: {node.get_display_name()}"
+                            console_tab = self._get_or_create_console_tab(node_id, title)
+
                         console_tab.append_text(console_output)
             
             # Switch to the updated tab
@@ -888,6 +972,10 @@ class PipelineTab(QWidget):
         # Exit training mode to restore normal UI performance
         pm = get_performance_manager()
         pm.exit_training_mode()
+        
+        # Restore resource monitor to normal update rate
+        if hasattr(self, '_resource_monitor_strip'):
+            self._resource_monitor_strip.set_training_mode(False)
         
         # Check if paused (breakpoint hit)
         if self.executor.is_paused():
@@ -940,24 +1028,32 @@ class PipelineTab(QWidget):
                     gm.set_last_render_graph_ids([])
                 QTimer.singleShot(0, emit_charts_ready)
         else:
-            self.status_message.emit("Training failed - see error dialog for details", False)
-            self.pipeline_failed.emit(outcome.message)
+            self.status_message.emit("Pipeline failed — see Debugging tab", False)
+            # If no specific node captured the error (e.g. cycle detection, pre-run failures),
+            # surface it in the Debugging tab. Node-level errors are already shown via
+            # _on_node_finished, so only handle the pipeline-wide case here.
+            if not getattr(outcome, "failed_node_id", None):
+                self._show_debug_error("Pipeline", outcome.message, severity="warning")
         
         # If we had metrics/artifacts, they would be in results
         # We can emit them if needed for a shared metrics panel if one existed
         # But now we only use console.
 
-    def _on_pipeline_error(self, error: Exception) -> None:
+    def _on_pipeline_error(self, error: str) -> None:
         self.run_button.setEnabled(True)
         self.training_finished.emit()
-        
+
         # Exit training mode to restore normal UI performance
         pm = get_performance_manager()
         pm.exit_training_mode()
-        
-        error_message = str(error)
-        self.status_message.emit("Pipeline error - see error dialog for details", False)
-        self.pipeline_failed.emit(error_message)
+
+        # error is the full traceback string from the worker — extract the last meaningful line
+        lines = [l.strip() for l in error.strip().split("\n") if l.strip()]
+        # Strip exception-type prefix (e.g. "ValueError: ") to get a plain message
+        raw = lines[-1] if lines else "An internal error occurred."
+        msg = raw.split(": ", 1)[-1] if ": " in raw else raw
+        self._show_debug_error("Pipeline", msg, severity="critical")
+        self.status_message.emit("Pipeline error — see Debugging tab", False)
 
     def _clear_execution_outlines(self) -> None:
         if self._pipeline_executed:
@@ -1209,9 +1305,9 @@ class PipelineTab(QWidget):
                     return self._trace_upstream_for_dataframe(conn.source_node, visited)
         
         # For other nodes that pass through dataframes, trace their dataframe input
-        passthrough_nodes = {"data_cleaner", "missing_value_handler", "outlier_treatment", 
+        passthrough_nodes = {"missing_values", "missing_value_handler", "outlier_treatment", 
                             "feature_scaling", "categorical_encoding", "train_test_split",
-                            "data_split", "statistics", "console", "save_dataset"}
+                            "statistics", "console", "save_dataset"}
         if node.definition.type_name in passthrough_nodes:
             for conn in graph.connections:
                 if conn.target_node == node_id and conn.target_port == "dataframe":
@@ -1379,8 +1475,8 @@ class PipelineTab(QWidget):
         
         # Passthrough nodes: same columns as upstream
         passthrough = {
-            "data_profiler", "data_cleaner", "missing_value_handler", "outlier_treatment",
-            "feature_scaling", "categorical_encoding", "train_test_split", "data_split",
+            "data_profiler", "missing_values", "missing_value_handler", "outlier_treatment",
+            "feature_scaling", "categorical_encoding", "train_test_split",
             "statistics", "console", "save_dataset", "combine_datasets",
             "group_by", "breakpoint",
         }

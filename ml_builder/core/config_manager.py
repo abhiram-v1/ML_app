@@ -66,6 +66,20 @@ class ConfigManager:
             del self._config["last_opened_project"]
             self._save_config()
 
+    def get_recent_projects(self) -> list:
+        """Return list of recent project paths (most recent first, max 10)."""
+        return self._config.get("recent_projects", [])
+
+    def add_recent_project(self, path: str) -> None:
+        """Add a project path to the recent list, deduplicating and capping at 10."""
+        recents = self._config.get("recent_projects", [])
+        path = str(path)
+        if path in recents:
+            recents.remove(path)
+        recents.insert(0, path)
+        self._config["recent_projects"] = recents[:10]
+        self._save_config()
+
     def get_autosave_enabled(self) -> bool:
         """Get whether autosave is enabled (default True so ML pipeline is saved automatically)."""
         return self._config.get("autosave_enabled", True)
@@ -220,4 +234,69 @@ class ConfigManager:
 
     def set_realtime_training_graphs(self, value: bool) -> None:
         self._config["realtime_training_graphs"] = bool(value)
+        self._save_config()
+
+    # --- Canvas & graph settings ---
+
+    def get_canvas_show_grid(self) -> bool:
+        """Whether to draw grid lines on the node canvas (default: True)."""
+        return self._config.get("canvas_show_grid", True)
+
+    def set_canvas_show_grid(self, value: bool) -> None:
+        self._config["canvas_show_grid"] = bool(value)
+        self._save_config()
+
+    def get_canvas_snap_to_grid(self) -> bool:
+        """Whether nodes snap to the grid when dragged (default: False)."""
+        return self._config.get("canvas_snap_to_grid", False)
+
+    def set_canvas_snap_to_grid(self, value: bool) -> None:
+        self._config["canvas_snap_to_grid"] = bool(value)
+        self._save_config()
+
+    def get_canvas_antialiasing(self) -> bool:
+        """Whether antialiasing is enabled on the canvas (default: True)."""
+        return self._config.get("canvas_antialiasing", True)
+
+    def set_canvas_antialiasing(self, value: bool) -> None:
+        self._config["canvas_antialiasing"] = bool(value)
+        self._save_config()
+
+    def get_connection_style(self) -> str:
+        """Connection line style: 'bezier', 'straight', or 'step' (default: 'bezier')."""
+        v = self._config.get("connection_style", "bezier")
+        return v if v in ("bezier", "straight", "step") else "bezier"
+
+    def set_connection_style(self, style: str) -> None:
+        if style not in ("bezier", "straight", "step"):
+            style = "bezier"
+        self._config["connection_style"] = style
+        self._save_config()
+
+    # --- Workflow & data settings ---
+
+    def get_startup_behavior(self) -> str:
+        """What to do on startup: 'last_project', 'new_project', or 'blank' (default: 'last_project')."""
+        v = self._config.get("startup_behavior", "last_project")
+        return v if v in ("last_project", "new_project", "blank") else "last_project"
+
+    def set_startup_behavior(self, behavior: str) -> None:
+        if behavior not in ("last_project", "new_project", "blank"):
+            behavior = "last_project"
+        self._config["startup_behavior"] = behavior
+        self._save_config()
+
+    def get_max_preview_rows(self) -> int:
+        """Maximum rows to load in the Data Inspector preview (default: 1000)."""
+        return max(100, min(10000, self._config.get("max_preview_rows", 1000)))
+
+    def set_max_preview_rows(self, value: int) -> None:
+        self._config["max_preview_rows"] = max(100, min(10000, int(value)))
+        self._save_config()
+
+    # --- Reset ---
+
+    def reset_to_defaults(self) -> None:
+        """Clear all persisted settings, reverting every value to its coded default."""
+        self._config = {}
         self._save_config()

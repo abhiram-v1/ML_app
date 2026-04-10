@@ -118,7 +118,7 @@ class TypeDetector(BaseDetector):
                         "Separate numeric and text values",
                         "Use appropriate encoding strategy"
                     ],
-                    suggested_nodes=["Categorical Feature Encoding", "Data Cleaner"]
+                    suggested_nodes=["Categorical Feature Encoding", "Missing Values"]
                 ))
         
         return findings
@@ -384,7 +384,7 @@ class InvalidRangeDetector(BaseDetector):
                                 "Remove or replace infinite values",
                                 "Check data source"
                             ],
-                            suggested_nodes=["Data Cleaner", "Outlier Treatment"]
+                            suggested_nodes=["Missing Values", "Outlier Treatment"]
                         ))
                 continue
             
@@ -456,7 +456,7 @@ class DuplicateRowDetector(BaseDetector):
                     "Remove duplicate rows",
                     "Investigate source of duplicates"
                 ],
-                suggested_nodes=["Data Cleaner"]
+                suggested_nodes=["Missing Values"]
             ))
         
         return findings

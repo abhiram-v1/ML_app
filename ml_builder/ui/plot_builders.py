@@ -71,6 +71,8 @@ def build_widget_from_spec(spec: Dict[str, Any], parent: Optional[QWidget] = Non
         return build_prediction_vs_actual(spec, parent)
     if plot_type == "placeholder_message":
         return build_placeholder_message(spec, parent)
+    if plot_type == "canvas":
+        return build_canvas_widget(spec, parent)
     if pg is None:
         placeholder = QLabel("PyQtGraph not available")
         placeholder.setStyleSheet("color: #808080; padding: 16px;")
@@ -116,8 +118,12 @@ def build_histogram(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> Q
     plot.getAxis("bottom").setTextPen(TEXT_COLOR)
     plot.getAxis("left").setTextPen(TEXT_COLOR)
 
-    # Bar color from spec (default teal)
-    bar_color = spec.get("bar_color", "#4ec9b0")
+    # Bar color: prefer palette_colors[0], then bar_color field, then default
+    palette_colors = spec.get("palette_colors")
+    if palette_colors and isinstance(palette_colors, list) and len(palette_colors) > 0:
+        bar_color = palette_colors[0]
+    else:
+        bar_color = spec.get("bar_color", "#4ec9b0")
     if not isinstance(bar_color, str) or not bar_color.strip().startswith("#"):
         bar_color = "#4ec9b0"
     bar_color = str(bar_color).strip()
@@ -318,7 +324,14 @@ def build_boxplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
         return container
 
     title = spec.get("title", "Box Plot")
-    box_color = spec.get("box_color", "#4ec9b0")
+    
+    # Extract color for the single-box fallback if a palette is provided
+    palette_colors = spec.get("palette_colors")
+    if palette_colors and len(palette_colors) > 0:
+        box_color = palette_colors[0]
+    else:
+        box_color = spec.get("box_color", "#4ec9b0")
+        
     if not isinstance(box_color, str) or not (box_color or "").strip().startswith("#"):
         box_color = "#4ec9b0"
     box_color = (box_color or "#4ec9b0").strip()
@@ -333,16 +346,26 @@ def build_boxplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
 
     groups = spec.get("groups")
     if groups and len(groups) > 0:
+        # Use user-defined spectrum palette if available, otherwise fall back to default
+        palette_colors = spec.get("palette_colors")
+        if not palette_colors or len(palette_colors) < len(groups):
+            palette_colors = None  # Use default BOX_PALETTE cycling
+
         # Grouped: one box per group at x = 0, 1, 2, ...
         width = 0.35
         all_ymin, all_ymax = float("inf"), float("-inf")
+        group_color_map = {}  # label -> color hex for legend
         for i, g in enumerate(groups):
             q1 = float(g.get("q1", 0))
             q2 = float(g.get("q2", 0))
             q3 = float(g.get("q3", 0))
             low = float(g.get("whisker_low", 0))
             high = float(g.get("whisker_high", 0))
-            color = BOX_PALETTE[i % len(BOX_PALETTE)]
+            if palette_colors:
+                color = palette_colors[i]
+            else:
+                color = BOX_PALETTE[i % len(BOX_PALETTE)]
+            group_color_map[g.get("label", str(i))] = color
             brush = pg.mkBrush(color)
             x_center = float(i)
             box = pg.PlotCurveItem(
@@ -461,6 +484,8 @@ def build_lineplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QW
 
     series_list = spec.get("series")
     if series_list and len(series_list) > 0:
+        spec_palette = spec.get("palette_colors")
+        active_palette = spec_palette if (spec_palette and len(spec_palette) > 0) else LINE_PALETTE
         x_min, x_max = float("inf"), float("-inf")
         y_min, y_max = float("inf"), float("-inf")
         for i, s in enumerate(series_list):
@@ -468,7 +493,7 @@ def build_lineplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QW
             y_vals = s.get("y") or []
             if len(x_vals) != len(y_vals) or len(x_vals) == 0:
                 continue
-            color = LINE_PALETTE[i % len(LINE_PALETTE)]
+            color = active_palette[i % len(active_palette)]
             curve = add_line_curve(x_vals, y_vals, color, line_width)
             if curve is not None:
                 plot.addItem(curve)
@@ -988,4 +1013,601 @@ def build_placeholder_message(spec: Dict[str, Any], parent: Optional[QWidget] = 
     layout.addWidget(label)
     if title:
         label.setToolTip(title)
+    return container
+
+
+# ── Canvas builder ────────────────────────────────────────────────────────────
+
+# Default palette cycled when a layer has no explicit color
+_CANVAS_PALETTE = [
+    "#4ec9b0", "#007acc", "#e74c3c", "#c586c0",
+    "#ce9178", "#569cd6", "#dcdcaa", "#9b59b6",
+    "#2ecc71", "#e67e22",
+]
+
+# English symbol name → pyqtgraph symbol char
+_SYMBOL_MAP: Dict[str, str] = {
+    "circle":   "o",
+    "square":   "s",
+    "triangle": "t",
+    "diamond":  "d",
+    "cross":    "+",
+}
+
+
+# ── Pre-render data decimation ────────────────────────────────────────────────
+#
+# PyQtGraph's built-in setDownsampling/setClipToView on PlotDataItem crash
+# inside GraphicsLayoutWidget (GLW resolves view → GLW instead of ViewBox,
+# causing AttributeError on autoRangeEnabled).
+#
+# Instead we decimate data *before* creating any PyQtGraph item.  This is the
+# same peak-preserving algorithm that setDownsampling(method='peak') uses
+# internally, but applied at the numpy level — zero interaction with PyQtGraph
+# view hierarchy, works identically for PlotWidget and GLW subplots.
+#
+# The algorithm divides data into bins and keeps the min and max y-value per
+# bin, preserving all peaks and valleys.  Visual fidelity is indistinguishable
+# from the full series at typical screen resolutions.
+
+_DECIMATE_THRESHOLD = 4000  # Don't decimate below this many points
+
+
+def _decimate_peak(x, y, max_points: int = _DECIMATE_THRESHOLD):
+    """Peak-preserving decimation: keeps min and max per bin.
+
+    Returns (x_dec, y_dec) with at most ~max_points entries.
+    If len(x) <= max_points, returns the originals unchanged.
+    """
+    import numpy as np
+    n = len(x)
+    if n <= max_points:
+        return x, y
+
+    # Each bin produces 2 points (min, max), so we need max_points/2 bins
+    n_bins = max(1, max_points // 2)
+    bin_size = n / n_bins
+
+    indices = []
+    for b in range(n_bins):
+        start = int(b * bin_size)
+        end   = min(int((b + 1) * bin_size), n)
+        if start >= end:
+            continue
+        chunk = y[start:end]
+        idx_min = start + int(np.argmin(chunk))
+        idx_max = start + int(np.argmax(chunk))
+        # Always add in order so x stays monotonic
+        if idx_min <= idx_max:
+            indices.append(idx_min)
+            if idx_min != idx_max:
+                indices.append(idx_max)
+        else:
+            indices.append(idx_max)
+            indices.append(idx_min)
+
+    # Deduplicate and sort
+    indices = sorted(set(indices))
+    idx_arr = np.array(indices, dtype=np.intp)
+    return x[idx_arr], y[idx_arr]
+
+
+# Scatter data doesn't have the same min/max structure as lines,
+# so we use uniform random sampling instead.
+
+def _decimate_scatter(x, y, max_points: int = _DECIMATE_THRESHOLD):
+    """Uniform random subsample for scatter data."""
+    import numpy as np
+    n = len(x)
+    if n <= max_points:
+        return x, y
+    rng = np.random.default_rng(42)  # deterministic for consistency
+    idx = np.sort(rng.choice(n, size=max_points, replace=False))
+    return x[idx], y[idx]
+
+
+def _canvas_zoom_limits(plot_item: Any, subplot_dict: Dict[str, Any]) -> None:
+    """Apply ViewBox zoom constraints after all layers have been rendered.
+
+    Zoom-out wall  — view is hard-locked to the data bounds.  A 2 % edge
+                     buffer is added purely so points sitting on the axis
+                     border are not clipped; users cannot zoom or pan beyond
+                     the data extent.  Both xMin/xMax walls *and* maxXRange
+                     are set so the constraint holds regardless of how the
+                     user interacts (scroll, drag, or reset).
+
+    Zoom-in floor  — minimum visible range is 2 % of the total data span.
+                     Enough to inspect fine detail; prevents zooming into
+                     floating-point noise.
+    """
+    import numpy as np
+
+    layers  = subplot_dict.get("layers") or []
+    x_range = subplot_dict.get("x_range")
+    y_range = subplot_dict.get("y_range")
+
+    xs: list = []
+    ys: list = []
+
+    for layer in layers:
+        t = layer.get("type", "")
+        try:
+            if t in ("line", "scatter", "bar"):
+                xs.extend(layer.get("x") or [])
+                ys.extend(layer.get("y") or [])
+            elif t == "area":
+                xs.extend(layer.get("x")       or [])
+                ys.extend(layer.get("y_upper") or [])
+                ys.extend(layer.get("y_lower") or [])
+            elif t == "error_bar":
+                x_arr    = np.asarray(layer.get("x")     or [], dtype=float)
+                y_arr    = np.asarray(layer.get("y")     or [], dtype=float)
+                yerr_arr = np.asarray(layer.get("y_err") or [], dtype=float)
+                xs.extend(x_arr.tolist())
+                if y_arr.size and yerr_arr.size == y_arr.size:
+                    ys.extend((y_arr - yerr_arr).tolist())
+                    ys.extend((y_arr + yerr_arr).tolist())
+                else:
+                    ys.extend(y_arr.tolist())
+            elif t == "text":
+                xs.append(float(layer.get("x", 0)))
+                ys.append(float(layer.get("y", 0)))
+            # hline / vline are infinite lines — intentionally excluded
+        except Exception:
+            continue
+
+    xs_arr = np.asarray([v for v in xs if v is not None and np.isfinite(float(v))], dtype=float)
+    ys_arr = np.asarray([v for v in ys if v is not None and np.isfinite(float(v))], dtype=float)
+
+    if xs_arr.size < 2 or ys_arr.size < 2:
+        return  # not enough finite data to derive meaningful limits
+
+    xmin, xmax = float(xs_arr.min()), float(xs_arr.max())
+    ymin, ymax = float(ys_arr.min()), float(ys_arr.max())
+
+    x_span = (xmax - xmin) if xmax != xmin else (abs(xmax) * 0.1 or 1.0)
+    y_span = (ymax - ymin) if ymax != ymin else (abs(ymax) * 0.1 or 1.0)
+
+    # ── Zoom-out walls: locked to data, 2 % edge buffer only ─────────────
+    # EDGE_BUF prevents axis border from clipping points at the extremes.
+    # maxXRange / maxYRange enforce the same limit from the range side so
+    # scroll-to-zoom-out is also blocked (not just panning).
+    EDGE_BUF = 0.02
+    if x_range and len(x_range) == 2:
+        ref_xmin, ref_xmax = float(x_range[0]), float(x_range[1])
+        ref_xspan = (ref_xmax - ref_xmin) if ref_xmax != ref_xmin else x_span
+    else:
+        ref_xmin, ref_xmax, ref_xspan = xmin, xmax, x_span
+
+    if y_range and len(y_range) == 2:
+        ref_ymin, ref_ymax = float(y_range[0]), float(y_range[1])
+        ref_yspan = (ref_ymax - ref_ymin) if ref_ymax != ref_ymin else y_span
+    else:
+        ref_ymin, ref_ymax, ref_yspan = ymin, ymax, y_span
+
+    outer_xmin = ref_xmin - ref_xspan * EDGE_BUF
+    outer_xmax = ref_xmax + ref_xspan * EDGE_BUF
+    outer_ymin = ref_ymin - ref_yspan * EDGE_BUF
+    outer_ymax = ref_ymax + ref_yspan * EDGE_BUF
+
+    max_x_range = ref_xspan * (1.0 + 2 * EDGE_BUF)
+    max_y_range = ref_yspan * (1.0 + 2 * EDGE_BUF)
+
+    # ── Zoom-in floor: 2 % of the total data span ────────────────────────
+    MIN_RANGE_FRAC = 0.02
+    min_x_range = x_span * MIN_RANGE_FRAC
+    min_y_range = y_span * MIN_RANGE_FRAC
+
+    try:
+        vb = plot_item.getViewBox()
+        vb.setLimits(
+            xMin=outer_xmin,   xMax=outer_xmax,
+            yMin=outer_ymin,   yMax=outer_ymax,
+            maxXRange=max_x_range, maxYRange=max_y_range,
+            minXRange=min_x_range, minYRange=min_y_range,
+        )
+    except Exception:
+        pass  # non-critical — just skip if ViewBox is unavailable
+
+
+def _canvas_pen_style(style_name: str):
+    """Convert 'solid'/'dash'/'dot' to a Qt.PenStyle enum value."""
+    try:
+        from pyqtgraph.Qt import QtCore
+        return {
+            "solid": QtCore.Qt.PenStyle.SolidLine,
+            "dash":  QtCore.Qt.PenStyle.DashLine,
+            "dot":   QtCore.Qt.PenStyle.DotLine,
+        }.get(style_name, QtCore.Qt.PenStyle.SolidLine)
+    except Exception:
+        return None
+
+
+def _render_layers_onto_plot(plot_item: Any, subplot_dict: Dict[str, Any]) -> None:
+    """Render all layers from a subplot dict onto a PlotWidget or PlotItem.
+
+    Both ``pg.PlotWidget`` and ``pg.PlotItem`` (returned by
+    ``GraphicsLayoutWidget.addPlot``) expose the same ``addItem``,
+    ``setLabel``, ``showGrid``, ``getAxis``, and ``addLegend`` API, so this
+    function works with either.
+
+    Malformed individual layers are skipped silently.
+    """
+    import numpy as np
+    from PySide6.QtGui import QColor
+
+    x_label     = subplot_dict.get("x_label", "")
+    y_label     = subplot_dict.get("y_label", "")
+    show_grid   = bool(subplot_dict.get("grid", True))
+    show_legend = bool(subplot_dict.get("legend", True))
+    x_range     = subplot_dict.get("x_range")
+    y_range     = subplot_dict.get("y_range")
+    layers      = subplot_dict.get("layers") or []
+
+    # Axis styling
+    for axis_name in ("bottom", "left"):
+        ax = plot_item.getAxis(axis_name)
+        ax.setPen(AXIS_PEN)
+        ax.setTextPen(TEXT_COLOR)
+
+    if x_label:
+        plot_item.setLabel("bottom", x_label, color=TEXT_COLOR)
+    if y_label:
+        plot_item.setLabel("left", y_label, color=TEXT_COLOR)
+    if show_grid:
+        plot_item.showGrid(x=True, y=True, alpha=0.25)
+
+    legend_item = plot_item.addLegend(
+        offset=(10, 10),
+        pen=pg.mkPen(AXIS_PEN),
+        labelTextColor=TEXT_COLOR,
+    ) if show_legend else None
+
+    # Palette cycling per panel (independent per subplot)
+    _palette_idx = [0]
+
+    def _resolve(explicit: str) -> str:
+        if explicit:
+            return explicit
+        c = _CANVAS_PALETTE[_palette_idx[0] % len(_CANVAS_PALETTE)]
+        _palette_idx[0] += 1
+        return c
+
+    for layer in layers:
+        layer_type = layer.get("type", "")
+        label      = layer.get("label", "") or ""
+        color      = _resolve(layer.get("color", "") or "")
+
+        try:
+            if layer_type == "line":
+                x = np.asarray(layer["x"], dtype=np.float64)
+                y = np.asarray(layer["y"], dtype=np.float64)
+                if x.size == 0 or x.size != y.size:
+                    continue
+                # Pre-render decimation: reduce large series to ~4k points
+                # using peak-preserving binning (keeps all peaks/valleys).
+                x, y = _decimate_peak(x, y)
+                pen   = pg.mkPen(color,
+                                 width=layer.get("width", 2),
+                                 style=_canvas_pen_style(layer.get("style", "solid")))
+                curve = pg.PlotCurveItem(x=x, y=y, pen=pen)
+                # Skip per-point isfinite() check — data is already float64
+                if hasattr(curve, 'setSkipFiniteCheck'):
+                    curve.setSkipFiniteCheck(True)
+                plot_item.addItem(curve)
+                if legend_item and label:
+                    legend_item.addItem(curve, label)
+
+            elif layer_type == "scatter":
+                x = np.asarray(layer["x"], dtype=np.float64)
+                y = np.asarray(layer["y"], dtype=np.float64)
+                if x.size == 0 or x.size != y.size:
+                    continue
+                # Subsample large scatter clouds to keep rendering snappy
+                x, y = _decimate_scatter(x, y)
+                pg_sym = _SYMBOL_MAP.get(layer.get("symbol", "circle"), "o")
+                item   = pg.ScatterPlotItem(
+                    x=x, y=y,
+                    size=layer.get("size", 8),
+                    symbol=pg_sym,
+                    brush=pg.mkBrush(color),
+                    pen=pg.mkPen(None),
+                )
+                plot_item.addItem(item)
+                if legend_item and label:
+                    legend_item.addItem(item, label)
+
+            elif layer_type == "bar":
+                x_pos  = np.asarray(layer["x"], dtype=np.float64)
+                y_vals = np.asarray(layer["y"], dtype=np.float64)
+                if x_pos.size == 0 or x_pos.size != y_vals.size:
+                    continue
+                bar_width  = float(layer.get("bar_width", 0.7))
+                horizontal = bool(layer.get("horizontal", False))
+                cat_labels = layer.get("labels", [])
+
+                if not horizontal:
+                    bar_item = pg.BarGraphItem(
+                        x=x_pos, height=y_vals, width=bar_width,
+                        brush=pg.mkBrush(color),
+                        pen=pg.mkPen(AXIS_PEN, width=1),
+                    )
+                    plot_item.addItem(bar_item)
+                    if cat_labels:
+                        ticks = [(int(i), str(cat_labels[i]))
+                                 for i in range(len(cat_labels))]
+                        plot_item.getAxis("bottom").setTicks([ticks])
+                else:
+                    bar_item = pg.BarGraphItem(
+                        x0=np.zeros_like(x_pos), x1=y_vals,
+                        y=x_pos, height=bar_width,
+                        brush=pg.mkBrush(color),
+                        pen=pg.mkPen(AXIS_PEN, width=1),
+                    )
+                    plot_item.addItem(bar_item)
+                    if cat_labels:
+                        ticks = [(int(i), str(cat_labels[i]))
+                                 for i in range(len(cat_labels))]
+                        plot_item.getAxis("left").setTicks([ticks])
+
+                if legend_item and label:
+                    legend_item.addItem(bar_item, label)
+
+            elif layer_type == "area":
+                x       = np.asarray(layer["x"],       dtype=np.float64)
+                y_upper = np.asarray(layer["y_upper"], dtype=np.float64)
+                y_lower = np.asarray(layer["y_lower"], dtype=np.float64)
+                if x.size == 0:
+                    continue
+                # Decimate area boundaries together with shared x
+                x, y_upper = _decimate_peak(x, y_upper)
+                # Re-sample y_lower to match the same x indices
+                x_full  = np.asarray(layer["x"],       dtype=np.float64)
+                y_low_f = np.asarray(layer["y_lower"], dtype=np.float64)
+                if len(x) < len(x_full):
+                    # Use numpy interp to get y_lower at the decimated x positions
+                    y_lower = np.interp(x, x_full, y_low_f)
+                alpha_int = int(float(layer.get("alpha", 0.3)) * 255)
+                qc = QColor(color)
+                qc.setAlpha(alpha_int)
+                curve_top = pg.PlotCurveItem(x=x, y=y_upper, pen=pg.mkPen(None))
+                curve_bot = pg.PlotCurveItem(x=x, y=y_lower, pen=pg.mkPen(None))
+                if hasattr(curve_top, 'setSkipFiniteCheck'):
+                    curve_top.setSkipFiniteCheck(True)
+                    curve_bot.setSkipFiniteCheck(True)
+                fill      = pg.FillBetweenItem(curve_top, curve_bot,
+                                               brush=pg.mkBrush(qc))
+                plot_item.addItem(curve_top)
+                plot_item.addItem(curve_bot)
+                plot_item.addItem(fill)
+                border = pg.PlotCurveItem(x=x, y=y_upper,
+                                          pen=pg.mkPen(color, width=1.5))
+                if hasattr(border, 'setSkipFiniteCheck'):
+                    border.setSkipFiniteCheck(True)
+                plot_item.addItem(border)
+                if legend_item and label:
+                    legend_item.addItem(border, label)
+
+            elif layer_type == "hline":
+                pen   = pg.mkPen(color,
+                                 width=layer.get("width", 1),
+                                 style=_canvas_pen_style(layer.get("style", "dash")))
+                iline = pg.InfiniteLine(
+                    pos=float(layer["y"]), angle=0, pen=pen,
+                    label=label if label else None,
+                    labelOpts={"color": TEXT_COLOR, "movable": False} if label else {},
+                )
+                plot_item.addItem(iline)
+
+            elif layer_type == "vline":
+                pen   = pg.mkPen(color,
+                                 width=layer.get("width", 1),
+                                 style=_canvas_pen_style(layer.get("style", "dash")))
+                iline = pg.InfiniteLine(
+                    pos=float(layer["x"]), angle=90, pen=pen,
+                    label=label if label else None,
+                    labelOpts={"color": TEXT_COLOR, "movable": False} if label else {},
+                )
+                plot_item.addItem(iline)
+
+            elif layer_type == "text":
+                txt_color  = layer.get("color") or TEXT_COLOR
+                anchor_raw = layer.get("anchor", [0, 1])
+                size_pt    = int(layer.get("size", 11))
+                html = (f'<span style="font-size:{size_pt}pt; color:{txt_color};">'
+                        f'{layer["text"]}</span>')
+                ti = pg.TextItem(html=html,
+                                 anchor=(float(anchor_raw[0]), float(anchor_raw[1])))
+                ti.setPos(float(layer["x"]), float(layer["y"]))
+                plot_item.addItem(ti)
+
+            elif layer_type == "error_bar":
+                x    = np.asarray(layer["x"],     dtype=np.float64)
+                y    = np.asarray(layer["y"],     dtype=np.float64)
+                yerr = np.asarray(layer["y_err"], dtype=np.float64)
+                if x.size == 0:
+                    continue
+                beam = (float(np.min(np.diff(np.sort(x))) * 0.15)
+                        if x.size > 1
+                        else float(layer.get("cap_size", 5)) * 0.01)
+                eb   = pg.ErrorBarItem(x=x, y=y, top=yerr, bottom=yerr,
+                                       beam=beam,
+                                       pen=pg.mkPen(color, width=1.5))
+                dots = pg.ScatterPlotItem(x=x, y=y, size=6,
+                                          brush=pg.mkBrush(color),
+                                          pen=pg.mkPen(None))
+                plot_item.addItem(eb)
+                plot_item.addItem(dots)
+                if legend_item and label:
+                    legend_item.addItem(dots, label)
+
+        except (KeyError, ValueError, TypeError):
+            continue  # skip malformed layer, keep rendering the rest
+
+    if x_range and len(x_range) == 2:
+        plot_item.setXRange(float(x_range[0]), float(x_range[1]), padding=0)
+    if y_range and len(y_range) == 2:
+        plot_item.setYRange(float(y_range[0]), float(y_range[1]), padding=0)
+
+    _canvas_zoom_limits(plot_item, subplot_dict)
+
+
+def build_canvas_widget(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:
+    """Build a PyQtGraph widget from a ``plot_type="canvas"`` spec.
+
+    Dispatches to either a single ``pg.PlotWidget`` (one panel) or a
+    ``pg.GraphicsLayoutWidget`` grid (multiple subplots) depending on
+    whether the spec contains more than one subplot entry.
+
+    Backward-compatible: specs that pre-date the subplot format (with a
+    top-level ``layers`` list instead of ``subplots``) are handled
+    transparently by wrapping them in a single-subplot envelope.
+    """
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QSizePolicy
+
+    container = QWidget(parent)
+    layout = QVBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+
+    if pg is None:
+        layout.addWidget(QLabel("PyQtGraph not available — cannot render canvas chart."))
+        return container
+
+    # ── Normalise spec to subplot list ────────────────────────────────────
+    # New format:  spec["subplots"] = [{row, col, title, layers, ...}, ...]
+    # Legacy format: spec["layers"] = [...]  (single chart, no subplots key)
+    subplots = spec.get("subplots")
+    if not subplots:
+        # Legacy or empty — wrap top-level fields into a single subplot dict
+        subplots = [{
+            "row":     0,
+            "col":     0,
+            "title":   spec.get("title", ""),
+            "x_label": spec.get("x_label", ""),
+            "y_label": spec.get("y_label", ""),
+            "grid":    spec.get("grid", True),
+            "legend":  spec.get("legend", True),
+            "x_range": spec.get("x_range"),
+            "y_range": spec.get("y_range"),
+            "layers":  spec.get("layers") or [],
+        }]
+
+    # Check for any actual content
+    has_layers = any(s.get("layers") for s in subplots)
+    if not has_layers:
+        lbl = QLabel(f"Canvas chart \"{spec.get('title', '')}\" has no layers.")
+        lbl.setStyleSheet("color: #808080; padding: 16px;")
+        layout.addWidget(lbl)
+        return container
+
+    # ── Single chart path ─────────────────────────────────────────────────
+    if len(subplots) == 1:
+        s      = subplots[0]
+        title  = s.get("title") or spec.get("title", "")
+        aspect = spec.get("aspect", "auto")
+
+        plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+        if title:
+            plot.setTitle(title, color=TEXT_COLOR, size="12pt")
+        if aspect == "equal":
+            plot.setAspectLocked(True)
+
+        _render_layers_onto_plot(plot, s)
+        layout.addWidget(plot)
+
+        # Defer autoRange so it fires after the widget is visible and sized.
+        # When the plot lives in a hidden QStackedWidget page the ViewBox
+        # has zero geometry at construction time — autoRange() at that point
+        # does nothing.  The QTimer fires on the next event-loop iteration
+        # after Qt has given the widget its real size.
+        try:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, plot.autoRange)
+        except Exception:
+            pass
+
+        return container
+
+    # ── Subplot grid path ─────────────────────────────────────────────────
+    overall_title = spec.get("title", "")
+    rows = spec.get("rows", 1)
+    cols = spec.get("cols", 1)
+
+    # Optional overall title label above the grid
+    if overall_title:
+        title_lbl = QLabel(overall_title)
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setStyleSheet(
+            f"color: {TEXT_COLOR}; background: transparent; "
+            f"font-size: 13pt; font-weight: 600; padding: 6px 0 2px 0;"
+        )
+        layout.addWidget(title_lbl)
+
+    glw = pg.GraphicsLayoutWidget(parent=container)
+    glw.setBackground(PLOT_BG)
+    glw.setSizePolicy(
+        QSizePolicy.Policy.Expanding,
+        QSizePolicy.Policy.Expanding,
+    )
+    # Spacing between subplot cells
+    glw.ci.layout.setSpacing(10)
+    glw.ci.layout.setContentsMargins(8, 8, 8, 8)
+
+    layout.addWidget(glw)
+
+    # Sort subplots so they are added row-first (ensures correct grid layout)
+    ordered = sorted(subplots, key=lambda s: (s.get("row", 0), s.get("col", 0)))
+
+    # Build all subplot panels. setUpdatesEnabled is intentionally NOT used
+    # here: GraphicsLayoutWidget is a QGraphicsView and disabling updates on
+    # it also blocks the viewport geometry/resize events that PyQtGraph's
+    # ViewBox needs for its initial auto-range calculation — the plots render
+    # into a zero-size space and show nothing.  The real throughput wins are
+    # setClipToView + setDownsampling inside _render_layers_onto_plot.
+    seen_cols: set = set()
+    plot_items: list = []
+    for s in ordered:
+        row   = s.get("row", 0)
+        col   = s.get("col", 0)
+        title = s.get("title", "")
+
+        plot_item = glw.addPlot(row=row, col=col)
+
+        if title:
+            plot_item.setTitle(title, color=TEXT_COLOR, size="11pt")
+
+        _render_layers_onto_plot(plot_item, s)
+        seen_cols.add(col)
+        plot_items.append(plot_item)
+
+    # ── Apply stretch factors in a single pass after all plots are placed ─
+    # Setting these inside the loop triggers a QGraphicsGridLayout
+    # invalidation on every iteration; one pass after all plots are placed
+    # is equivalent and avoids repeated recalculation overhead.
+    grid_layout = glw.ci.layout
+    for col in seen_cols:
+        grid_layout.setColumnStretchFactor(col, 1)
+    for r in range(rows):
+        grid_layout.setRowStretchFactor(r, 1)
+
+    # ── Deferred autoRange for every subplot ─────────────────────────────
+    # When the GLW lives in a hidden QStackedWidget page the ViewBox geometry
+    # is zero at construction time, so autoRange() called during rendering
+    # maps all data into a zero-size viewport and the charts appear blank.
+    # Scheduling via QTimer(0) defers the call to the next event-loop tick,
+    # by which point Qt has given the widget its real on-screen size.
+    try:
+        from PySide6.QtCore import QTimer
+        def _deferred_autorange():
+            for pi in plot_items:
+                try:
+                    pi.autoRange()
+                except Exception:
+                    pass
+        QTimer.singleShot(0, _deferred_autorange)
+    except Exception:
+        pass
+
     return container

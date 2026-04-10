@@ -71,5 +71,6 @@ class PipelineWorker(QRunnable):
             self.signals.finished.emit(outcome)
             
         except Exception:
-            self.signals.error.emit(traceback.format_exc())
-            self.signals.finished.emit(ExecutionOutcome(False, "Internal Error"))
+            tb = traceback.format_exc()
+            self.signals.error.emit(tb)
+            self.signals.finished.emit(ExecutionOutcome(False, "Internal Error", traceback_str=tb))

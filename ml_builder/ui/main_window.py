@@ -31,11 +31,14 @@ class CustomTabBar(QTabBar):
     
     def set_tab_closable(self, index: int, closable: bool):
         """Set whether a specific tab should show its close button."""
+        changed = (index in self._closable_tabs) != closable
         if closable:
             self._closable_tabs.add(index)
         else:
             self._closable_tabs.discard(index)
-        self.update()
+        if changed:
+            self.updateGeometry()   # tab width depends on closable state
+            self.update()
     
     def _get_close_button_rect(self, index: int) -> QRect:
         """Get the rectangle for the close button of a tab."""
@@ -143,13 +146,46 @@ class CustomTabBar(QTabBar):
 
 class CustomTabWidget(QTabWidget):
     """Tab widget using our custom tab bar with visible close buttons."""
-    
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._custom_tab_bar = CustomTabBar(self)
         self.setTabBar(self._custom_tab_bar)
         # Don't use Qt's built-in close buttons - we draw our own
         self.setTabsClosable(False)
+        self.setStyleSheet("""
+            QTabWidget::pane {
+                border: none;
+                border-top: 1px solid #2a2a2a;
+                background-color: #1e1e1e;
+            }
+            QTabBar {
+                background-color: #252526;
+            }
+            QTabBar::tab {
+                background-color: #2d2d30;
+                color: #9e9e9e;
+                padding: 9px 18px;
+                border: none;
+                border-right: 1px solid #1e1e1e;
+                font-size: 12px;
+                font-weight: 500;
+                min-width: 90px;
+            }
+            QTabBar::tab:selected {
+                background-color: #1e1e1e;
+                color: #ffffff;
+                border-top: 2px solid #4ec9b0;
+                font-weight: 600;
+            }
+            QTabBar::tab:hover:!selected {
+                background-color: #37373d;
+                color: #cccccc;
+            }
+            QTabBar::scroller {
+                width: 20px;
+            }
+        """)
     
     def set_tab_closable(self, index: int, closable: bool):
         """Set whether a specific tab should show its close button."""
@@ -218,10 +254,7 @@ class MainWindow(QMainWindow):
         self.dataset_manager = DatasetManager()
         self.registry = build_default_registry()
         
-        # Initialize dynamic node registry for code-to-node transformation
-        from ..core.node_sdk.dynamic_registry import DynamicNodeRegistry, set_dynamic_registry
-        self.dynamic_registry = DynamicNodeRegistry(self.registry)
-        set_dynamic_registry(self.dynamic_registry)
+
         
         self.model_store = ModelStore(Path(__file__).resolve().parents[2] / "saved_models")
         self.chart_store = ChartStore(Path(__file__).resolve().parents[2] / "saved_charts")
@@ -231,7 +264,6 @@ class MainWindow(QMainWindow):
         from ..core.memory_cache import MemoryCacheLayer, set_global_memory_cache
         self._memory_cache = MemoryCacheLayer(budget_mb=2048)
         set_global_memory_cache(self._memory_cache)
-        self._memory_cache.warm_up()  # Background import warming
         
         self.data_inspector = DataInspector()
         # Wire the on-demand DataFrame provider so the inspector never stores DataFrames
@@ -240,6 +272,9 @@ class MainWindow(QMainWindow):
         # Track pipeline tabs (they'll be added directly to the main tab widget)
         self._pipeline_tabs: list = []
         self._dl_tabs: list = []
+        # Scripting tabs: node_id (or standalone key) → ScriptingTab widget
+        self._scripting_tabs: dict = {}
+        self._script_tab_counter: int = 0
         self._loading_project: bool = False  # Guard flag to prevent deactivation during load
         # Chart Renderer tab (created only when a Renderer Node is in the graph)
         self._chart_renderer_tab: Optional[QWidget] = None
@@ -281,14 +316,18 @@ class MainWindow(QMainWindow):
         self._add_tab_btn.setToolTip("New Pipeline Tab")
         self._add_tab_btn.setStyleSheet("""
             QToolButton {
-                background-color: transparent;
+                background-color: #252526;
                 border: none;
-                font-size: 16px;
-                font-weight: bold;
-                padding: 4px 8px;
+                border-left: 1px solid #1e1e1e;
+                font-size: 18px;
+                font-weight: 400;
+                color: #7a7a7a;
+                padding: 4px 12px;
+                min-height: 34px;
             }
             QToolButton:hover {
-                background-color: #3e3e42;
+                background-color: #37373d;
+                color: #cccccc;
             }
         """)
         self._add_tab_btn.clicked.connect(self._add_new_pipeline_tab)
@@ -382,6 +421,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ UI setup
     def _create_actions(self) -> None:
+        self.new_project_action = QAction("New Project", self)
+        self.new_project_action.setShortcut("Ctrl+N")
+        self.new_project_action.triggered.connect(self._handle_new_project)
+
         self.import_action = QAction("Import Dataset", self)
         self.import_action.setShortcut("Ctrl+O")
         self.import_action.triggered.connect(self._handle_import)
@@ -415,14 +458,6 @@ class MainWindow(QMainWindow):
         self.save_project_as_action.setShortcut("Ctrl+Shift+S")
         self.save_project_as_action.triggered.connect(self._handle_save_project_as)
 
-        self.demo_action = QAction("Load Phase 1 Demo", self)
-        self.demo_action.setShortcut("Ctrl+D")
-        self.demo_action.triggered.connect(self._load_phase1_demo)
-
-        self.export_code_action = QAction("Export to Python Code...", self)
-        self.export_code_action.setShortcut("Ctrl+E")
-        self.export_code_action.triggered.connect(self._handle_export_code)
-
         self.undo_action = QAction("Undo", self)
         self.undo_action.setShortcut("Ctrl+Z")
         self.undo_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -452,23 +487,44 @@ class MainWindow(QMainWindow):
         self.scan_gpu_action = QAction("Scan for GPU", self)
         self.scan_gpu_action.triggered.connect(self._handle_scan_gpu)
 
+        self.select_all_action = QAction("Select All", self)
+        self.select_all_action.setShortcut("Ctrl+A")
+        self.select_all_action.setShortcutContext(Qt.ShortcutContext.ApplicationShortcut)
+        self.select_all_action.triggered.connect(self._handle_select_all)
+
+        self.clear_pipeline_action = QAction("Clear Pipeline", self)
+        self.clear_pipeline_action.triggered.connect(self._handle_clear_pipeline)
+
+        self.stop_training_action = QAction("Stop Training", self)
+        self.stop_training_action.setEnabled(False)
+        self.stop_training_action.triggered.connect(self._handle_stop_training)
+
+        self.clear_run_markers_action = QAction("Clear Run Markers", self)
+        self.clear_run_markers_action.triggered.connect(self._handle_clear_run_markers)
+
+        self.toggle_left_panel_action = QAction("Toggle Left Panel", self)
+        self.toggle_left_panel_action.triggered.connect(self._handle_toggle_left_panel)
+
+        self.reset_layout_action = QAction("Reset Layout", self)
+        self.reset_layout_action.triggered.connect(self._reset_layout)
+
     def _create_menus(self) -> None:
         file_menu = self.menuBar().addMenu("&File")
+        file_menu.addAction(self.new_project_action)
         file_menu.addAction(self.open_project_action)
+        self._recent_projects_menu = file_menu.addMenu("Recent Projects")
         file_menu.addSeparator()
         file_menu.addAction(self.save_project_action)
         file_menu.addAction(self.save_project_as_action)
         file_menu.addSeparator()
-        file_menu.addAction(self.export_code_action)
-        file_menu.addSeparator()
         file_menu.addAction(self.import_action)
         file_menu.addAction(self.import_model_action)
         file_menu.addSeparator()
-        
+
         archive_menu = file_menu.addMenu("Archived Items")
         archive_menu.addAction(self.archived_datasets_action)
         archive_menu.addAction(self.archived_models_action)
-        
+
         file_menu.addSeparator()
         quit_action = QAction("Exit", self)
         quit_action.triggered.connect(QApplication.instance().quit)
@@ -480,47 +536,61 @@ class MainWindow(QMainWindow):
         # Add the alternative redo action (hidden but active for Ctrl+Shift+Z)
         self.addAction(self.redo_alt_action)
         edit_menu.addSeparator()
+        edit_menu.addAction(self.select_all_action)
         edit_menu.addAction(self.delete_action)
+        edit_menu.addAction(self.clear_pipeline_action)
         edit_menu.addSeparator()
         edit_menu.addAction(self.scan_gpu_action)
 
         window_menu = self.menuBar().addMenu("&Window")
-        window_menu.addAction("Show Left Panel", lambda: self.left_panel_dock.show())
-        # Properties panel removed - properties are now inline on nodes
+        window_menu.addAction("New Pipeline Tab", self._add_new_pipeline_tab)
         window_menu.addSeparator()
-        window_menu.addAction("Open Visualization Window", self._open_visualization_window_manual)
+        window_menu.addAction(self.toggle_left_panel_action)
+        window_menu.addAction(self.reset_layout_action)
+        window_menu.addSeparator()
+        window_menu.addAction("Open Plots Window", self._open_visualization_window_manual)
         window_menu.addAction("Chart Renderer", self._open_chart_renderer_manual)
+        window_menu.addSeparator()
+        window_menu.addAction("New Script", lambda: self._open_scripting_tab(node_instance=None))
 
         pipeline_menu = self.menuBar().addMenu("&Pipeline")
         pipeline_menu.addAction(self.train_action)
+        pipeline_menu.addAction(self.stop_training_action)
         pipeline_menu.addAction(self.save_model_action)
         pipeline_menu.addSeparator()
-        pipeline_menu.addAction(self.demo_action)
+        pipeline_menu.addAction(self.clear_run_markers_action)
 
         settings_menu = self.menuBar().addMenu("&Settings")
         settings_menu.addAction(self.settings_action)
 
+        # Populate recent projects from config
+        self._populate_recent_projects_menu()
+
     def _create_docks(self) -> None:
-        # Single left panel: Datasets, Saved Models, Saved Charts in one scrollable area
+        # Single left panel: Datasets, Saved Models, Saved Charts in one scrollable area.
+        # Each section is a CollapsibleSection with an _AutoResizeList that grows to show
+        # all items. The single outer QScrollArea is the only scrolling mechanism.
         left_content = QWidget()
+        # Preferred vertical policy: content reports its natural height so the
+        # scroll area can scroll when sections overflow the viewport.
+        from PySide6.QtWidgets import QSizePolicy as _SP
+        left_content.setSizePolicy(_SP.Policy.Expanding, _SP.Policy.Preferred)
         left_layout = QVBoxLayout(left_content)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(0)
-        # Give each section a minimum height so all three get proper space; scroll when needed
-        section_min_height = 220
-        self.dataset_panel.setMinimumHeight(section_min_height)
-        self.saved_models_panel.setMinimumHeight(section_min_height)
-        self.saved_charts_panel.setMinimumHeight(section_min_height)
         left_layout.addWidget(self.dataset_panel)
         left_layout.addWidget(self.saved_models_panel)
         left_layout.addWidget(self.saved_charts_panel)
-        left_layout.addStretch()
+        # Stretch absorbs leftover space so collapsed sections stay compact
+        # instead of spreading out with empty gaps.
+        left_layout.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidget(left_content)
-        left_panel_dock = QDockWidget("Left Panel", self)
+        left_panel_dock = QDockWidget("Explorer", self)
         left_panel_dock.setWidget(scroll)
         left_panel_dock.setMinimumWidth(240)
         left_panel_dock.setFeatures(
@@ -528,6 +598,32 @@ class MainWindow(QMainWindow):
             | QDockWidget.DockWidgetFeature.DockWidgetFloatable
             | QDockWidget.DockWidgetFeature.DockWidgetClosable
         )
+        left_panel_dock.setStyleSheet("""
+            QDockWidget {
+                color: #cccccc;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.5px;
+                text-transform: uppercase;
+            }
+            QDockWidget::title {
+                background-color: #252526;
+                padding: 6px 10px;
+                border-bottom: 1px solid #1e1e1e;
+                text-align: left;
+            }
+            QDockWidget::close-button,
+            QDockWidget::float-button {
+                background: transparent;
+                border: none;
+                padding: 2px;
+            }
+            QDockWidget::close-button:hover,
+            QDockWidget::float-button:hover {
+                background-color: #3e3e42;
+                border-radius: 3px;
+            }
+        """)
         self.addDockWidget(Qt.LeftDockWidgetArea, left_panel_dock)
         self.left_panel_dock = left_panel_dock
         # Keep refs for code that still expects these (e.g. Data Inspector hide/show)
@@ -545,27 +641,11 @@ class MainWindow(QMainWindow):
             self.models_dock.visibilityChanged.connect(self.models_toggle.setChecked)
     
     def _create_status_bar(self) -> None:
-        """Create status bar with double-clickable training status and GPU widget."""
+        """Create status bar with training status label."""
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
 
-        # GPU status widget (below editors): pill button + label, left of training status
-        self._gpu_status_container = QWidget()
-        gpu_layout = QHBoxLayout(self._gpu_status_container)
-        gpu_layout.setContentsMargins(0, 0, 8, 0)
-        gpu_layout.setSpacing(6)
-        self._gpu_status_btn = QPushButton("CPU")
-        self._gpu_status_btn.setFixedHeight(24)
-        self._gpu_status_btn.setCursor(Qt.PointingHandCursor)
-        self._gpu_status_btn.setToolTip("Click to scan for GPU")
-        self._gpu_status_btn.clicked.connect(self._handle_scan_gpu)
-        self._gpu_status_label = QLabel("GPU inactive")
-        self._gpu_status_label.setStyleSheet("color: #888888;")
-        gpu_layout.addWidget(self._gpu_status_btn)
-        gpu_layout.addWidget(self._gpu_status_label)
-        self.status_bar.addPermanentWidget(self._gpu_status_container)
-
-        # Training status label (double-clickable)
+        # Training status label
         self.training_status_label = QLabel("Ready")
         self.training_status_label.setStyleSheet("""
             QLabel {
@@ -574,23 +654,13 @@ class MainWindow(QMainWindow):
                 border: 1px solid #3e3e42;
                 border-radius: 3px;
             }
-            QLabel:hover {
-                background-color: #3e3e42;
-                border-color: #007acc;
-            }
         """)
-        self.training_status_label.setCursor(Qt.PointingHandCursor)
-        self.training_status_label.mouseDoubleClickEvent = self._on_status_double_click
         self.status_bar.addPermanentWidget(self.training_status_label)
-        
+
         # Default status message
         self.status_bar.showMessage("Ready")
 
         self._gpu_scan_overlay: Optional[QDialog] = None
-        self._gpu_status_refresh_timer = QTimer(self)
-        self._gpu_status_refresh_timer.setInterval(500)
-        self._gpu_status_refresh_timer.timeout.connect(self._update_gpu_status_widget)
-        self._update_gpu_status_widget()
     
     def _update_training_status(self, message: str, completed: bool = False) -> None:
         """Update the training status label."""
@@ -604,10 +674,6 @@ class MainWindow(QMainWindow):
                     border-radius: 3px;
                     color: #ffffff;
                 }
-                QLabel:hover {
-                    background-color: #2ea043;
-                    border-color: #3fc653;
-                }
             """)
         else:
             self.training_status_label.setStyleSheet("""
@@ -617,108 +683,13 @@ class MainWindow(QMainWindow):
                     border: 1px solid #3e3e42;
                     border-radius: 3px;
                 }
-                QLabel:hover {
-                    background-color: #3e3e42;
-                    border-color: #007acc;
-                }
             """)
     
-    def _on_status_double_click(self, event) -> None:
-        """Handle double-click on status label."""
-        # No longer opens metrics tab as it has been removed
-        pass
-
-    def _update_gpu_status_widget(self) -> None:
-        """Refresh GPU status from config and runtime device. Uses last_compute_device when set (during DL run)."""
-        last = self.config_manager.get_last_compute_device()
-        if last == "cuda":
-            name = self.config_manager.get_gpu_device_name() or "GPU"
-            self._gpu_status_btn.setText("GPU")
-            self._gpu_status_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #1e7e34;
-                    border: 1px solid #2ea043;
-                    border-radius: 4px;
-                    color: #ffffff;
-                    padding: 2px 8px;
-                    min-width: 36px;
-                }
-                QPushButton:hover { background-color: #2ea043; }
-            """)
-            self._gpu_status_btn.setToolTip(f"Using: {name}")
-            self._gpu_status_label.setText(f"Using: {name}")
-            self._gpu_status_label.setStyleSheet("color: #4ec9b0;")
-            return
-        if last == "cpu":
-            self._gpu_status_btn.setText("CPU")
-            self._gpu_status_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #2d2d30;
-                    border: 1px solid #3e3e42;
-                    border-radius: 4px;
-                    color: #888888;
-                    padding: 2px 8px;
-                    min-width: 36px;
-                }
-                QPushButton:hover { background-color: #3e3e42; }
-            """)
-            self._gpu_status_btn.setToolTip("Using: CPU")
-            self._gpu_status_label.setText("Using: CPU")
-            self._gpu_status_label.setStyleSheet("color: #888888;")
-            return
-
-        active = self.config_manager.get_use_gpu() and self.config_manager.get_gpu_detected()
-        name = self.config_manager.get_gpu_device_name()
-        if active:
-            self._gpu_status_btn.setText("GPU")
-            self._gpu_status_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #1e7e34;
-                    border: 1px solid #2ea043;
-                    border-radius: 4px;
-                    color: #ffffff;
-                    padding: 2px 8px;
-                    min-width: 36px;
-                }
-                QPushButton:hover { background-color: #2ea043; }
-            """)
-            self._gpu_status_btn.setToolTip(name or "GPU active (ready)")
-            self._gpu_status_label.setText("GPU active")
-            self._gpu_status_label.setStyleSheet("color: #4ec9b0;")
-        else:
-            self._gpu_status_btn.setText("CPU")
-            self._gpu_status_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: #2d2d30;
-                    border: 1px solid #3e3e42;
-                    border-radius: 4px;
-                    color: #888888;
-                    padding: 2px 8px;
-                    min-width: 36px;
-                }
-                QPushButton:hover { background-color: #3e3e42; }
-            """)
-            self._gpu_status_btn.setToolTip("Click to scan for GPU")
-            self._gpu_status_label.setText("CPU")
-            self._gpu_status_label.setStyleSheet("color: #888888;")
-
-    def _on_training_started_for_gpu_status(self) -> None:
-        """Start refreshing GPU status during DL training (device reported via last_compute_device)."""
-        if not self._gpu_status_refresh_timer.isActive():
-            self._gpu_status_refresh_timer.start()
-
-    def _on_training_finished_for_gpu_status(self) -> None:
-        """Stop refresh, clear runtime device, restore GPU widget to config-based state."""
-        self._gpu_status_refresh_timer.stop()
-        self.config_manager.set_last_compute_device(None)
-        self._update_gpu_status_widget()
-
     def _handle_scan_gpu(self) -> None:
-        """Show overlay, run GPU scan worker, then update config and GPU widget."""
+        """Show overlay, run GPU scan worker, then update config."""
         if self._gpu_scan_overlay is not None:
             return
         self.scan_gpu_action.setEnabled(False)
-        self._gpu_status_btn.setEnabled(False)
         overlay = GPUScanOverlay(self)
         self._gpu_scan_overlay = overlay
         center = self.mapToGlobal(self.rect().center())
@@ -729,7 +700,7 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(worker)
 
     def _on_gpu_scan_finished(self, success: bool, device_name: str) -> None:
-        """Close overlay, persist result, update GPU widget. Runs on main thread (QueuedConnection)."""
+        """Close overlay, persist result. Runs on main thread (QueuedConnection)."""
         overlay = self._gpu_scan_overlay
         self._gpu_scan_overlay = None
         if overlay:
@@ -738,9 +709,7 @@ class MainWindow(QMainWindow):
         self.config_manager.set_gpu_detected(success)
         self.config_manager.set_use_gpu(success)
         self.config_manager.set_gpu_device_name(device_name if success else "")
-        self._update_gpu_status_widget()
         self.scan_gpu_action.setEnabled(True)
-        self._gpu_status_btn.setEnabled(True)
         if success:
             self.status_bar.showMessage(f"GPU detected: {device_name}", 4000)
         else:
@@ -803,10 +772,6 @@ class MainWindow(QMainWindow):
             self.models_dock.show()
             self.models_toggle.setChecked(True)
     
-    def _toggle_properties_dock(self) -> None:
-        """Toggle Properties dock visibility - removed, properties are now inline."""
-        pass
-    
     def _reset_layout(self) -> None:
         """Reset the window layout to default."""
         reply = QMessageBox.question(
@@ -837,7 +802,6 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.dataset_panel.dataset_double_clicked.connect(self._create_dataset_node)
-        self.dataset_panel.dataset_double_clicked.connect(self._create_dataset_node)
         self.dataset_panel.dataset_deleted.connect(self._delete_dataset)
         self.dataset_panel.dataset_archived.connect(self._archive_dataset)
         self.dataset_panel.dataset_intent_changed.connect(self._set_dataset_intent)
@@ -866,10 +830,9 @@ class MainWindow(QMainWindow):
         # Connect signals that don't depend on scene/view existing
         tab.save_model_requested.connect(self._update_save_model_action)
         tab.status_message.connect(self._update_training_status)
-        tab.training_started.connect(self._on_training_started_for_gpu_status)
-        tab.training_finished.connect(self._on_training_finished_for_gpu_status)
+        tab.training_started.connect(lambda: self.stop_training_action.setEnabled(True))
+        tab.training_finished.connect(lambda: self.stop_training_action.setEnabled(False))
         tab.training_finished.connect(self._refresh_dataset_views)
-        tab.pipeline_failed.connect(lambda msg: self._show_copyable_error("Pipeline Failed", msg))
         tab.state_changed.connect(self._update_undo_redo_actions)
         tab.state_changed.connect(self._ensure_chart_renderer_tab_if_needed)
         tab.charts_ready.connect(self._on_charts_ready)
@@ -879,6 +842,8 @@ class MainWindow(QMainWindow):
         tab.view_node_drop_requested.connect(self._on_node_drop)
         
         return tab
+
+
 
     def _insert_tab_before_data_inspector(self, widget: QWidget, name: str) -> int:
         """Insert a tab before the Data Inspector tab."""
@@ -935,6 +900,177 @@ class MainWindow(QMainWindow):
         
         return tab
 
+    # ------------------------------------------------------------------ Scripting Tab
+
+    def _open_scripting_tab(self, node_instance=None) -> None:
+        """
+        Open (or focus) a scripting tab.
+
+        node_instance=None  → standalone tab named "Script", "Script (1)", …
+        node_instance=<obj> → node-linked tab named with the node's short UUID;
+                              if already open, focus the existing tab.
+        """
+        from .scripting_tab import ScriptingTab
+
+        # --- node-linked: reuse existing tab if already open -------------
+        if node_instance is not None:
+            node_id = node_instance.node_id
+            if node_id in self._scripting_tabs:
+                tab = self._scripting_tabs[node_id]
+                idx = self.tab_widget.indexOf(tab)
+                if idx >= 0:
+                    self.tab_widget.setCurrentIndex(idx)
+                    return
+            # Build short display name: "node_" + first 8 hex chars of UUID
+            short = "node_" + node_id.replace("-", "")[:8]
+            tab = ScriptingTab(
+                node_short_id=short,
+                node_instance=node_instance,
+                main_window=self,
+                parent=self,
+            )
+            self._scripting_tabs[node_id] = tab
+            tab_title = short
+        else:
+            # --- standalone: generate a unique name ----------------------
+            if self._script_tab_counter == 0:
+                tab_title = "Script"
+            else:
+                tab_title = f"Script ({self._script_tab_counter})"
+            self._script_tab_counter += 1
+            standalone_key = f"__standalone_{self._script_tab_counter}"
+            tab = ScriptingTab(
+                node_short_id=tab_title,
+                node_instance=None,
+                main_window=self,
+                parent=self,
+            )
+            self._scripting_tabs[standalone_key] = tab
+
+        # When Run is pressed, refresh the node's ports/editors in its pipeline tab
+        tab.run_requested.connect(self._on_script_run_committed)
+        # When script submits pipeline blueprints, create the tabs
+        tab.pipeline_blueprint_ready.connect(self._on_pipeline_blueprints_ready)
+
+        idx = self._insert_tab_before_data_inspector(tab, tab_title)
+        self.tab_widget.setCurrentIndex(idx)
+        QTimer.singleShot(0, self._update_tab_close_buttons)
+
+    def focus_node_in_pipeline(self, node_id: str) -> None:
+        """
+        Switch to the pipeline tab that contains *node_id*, then center and
+        select the node so the user can see it immediately after a Run.
+        """
+        from .pipeline_tab import PipelineTab
+
+        # Find which pipeline tab owns this node
+        for i in range(self.tab_widget.count()):
+            widget = self.tab_widget.widget(i)
+            if not isinstance(widget, PipelineTab):
+                continue
+            gm = widget.get_graph_model()
+            if gm is None:
+                continue
+            if node_id not in gm.nodes:
+                continue
+
+            # Switch to this tab — activates it if dormant
+            self.tab_widget.setCurrentIndex(i)
+
+            # Center + select the node after the scene has been activated
+            def _center_node(nid=node_id, tab=widget):
+                if not hasattr(tab, "node_scene") or tab.node_scene is None:
+                    return
+                scene = tab.node_scene
+                item = scene._node_items.get(nid)
+                if item is None:
+                    return
+                # Clear old selection, select this node
+                scene.clearSelection()
+                item.setSelected(True)
+                # Centre the view on it
+                views = scene.views()
+                if views:
+                    views[0].centerOn(item)
+
+            QTimer.singleShot(100, _center_node)
+            return
+
+    def _on_script_run_committed(self, node_id: str) -> None:
+        """Called when ScriptingTab.run_requested fires. Refreshes the node item."""
+        if not node_id:
+            return
+        from .pipeline_tab import PipelineTab
+        for i in range(self.tab_widget.count()):
+            widget = self.tab_widget.widget(i)
+            if not isinstance(widget, PipelineTab):
+                continue
+            if not hasattr(widget, "node_scene") or widget.node_scene is None:
+                continue
+            item = widget.node_scene._node_items.get(node_id)
+            if item is not None:
+                item.refresh_ports()
+                item.refresh_inline_editors()
+                item.update()
+                break
+
+    def _on_pipeline_blueprints_ready(self, blueprints: list) -> None:
+        """
+        Called when a scripting tab emits pipeline_blueprint_ready.
+        Materialises each blueprint as a new pipeline tab with pre-placed nodes
+        and connections drawn from the blueprint spec.
+        """
+        import uuid as _uuid
+        from ..core.nodes import NodeInstance, Connection
+        from ..core.pipeline import GraphModel
+
+        for bp in blueprints:
+            tab = self._add_pipeline_tab(bp.name)
+            if not hasattr(tab, "node_scene") or tab.node_scene is None:
+                continue
+
+            # Build a fresh GraphModel from the blueprint
+            gm = GraphModel()
+
+            # --- Add nodes --------------------------------------------------
+            id_map = {}  # blueprint short_id -> real NodeInstance
+            for spec in bp._nodes:
+                definition = self.registry.get(spec.type_name)
+                if definition is None:
+                    # Case-insensitive fallback
+                    for tn, defn in self.registry._definitions.items():
+                        if tn.lower() == spec.type_name.lower():
+                            definition = defn
+                            break
+                if definition is None:
+                    continue  # unknown type — skip
+                instance = NodeInstance(
+                    node_id=_uuid.uuid4().hex,
+                    definition=definition,
+                    properties=dict(spec.properties),
+                    position=spec.position,
+                )
+                gm.add_node(instance)
+                id_map[spec.node_id] = instance
+
+            # --- Add connections --------------------------------------------
+            for conn_spec in bp._connections:
+                src = id_map.get(conn_spec.source_id)
+                tgt = id_map.get(conn_spec.target_id)
+                if src is None or tgt is None:
+                    continue
+                gm.add_connection(Connection(
+                    source_node=src.node_id,
+                    source_port=conn_spec.source_port,
+                    target_node=tgt.node_id,
+                    target_port=conn_spec.target_port,
+                ))
+
+            # Load the graph model into the scene (rebuilds all node items)
+            tab.node_scene.set_graph_model(gm)
+            tab.undo_manager.clear()
+            tab.undo_manager.save_initial_state(gm, self.registry)
+
     def _build_dl_tab(self) -> QWidget:
         """Create a DL tab without inserting it into the tab widget."""
         from .dl_pipeline_tab import DLPipelineTab
@@ -949,8 +1085,8 @@ class MainWindow(QMainWindow):
             tab.node_view.right_clicked.connect(self._show_popup_palette)
             tab.node_view.node_drop_requested.connect(self._on_node_drop)
         tab.status_message.connect(self._update_training_status)
-        tab.training_started.connect(self._on_training_started_for_gpu_status)
-        tab.training_finished.connect(self._on_training_finished_for_gpu_status)
+        tab.training_started.connect(lambda: self.stop_training_action.setEnabled(True))
+        tab.training_finished.connect(lambda: self.stop_training_action.setEnabled(False))
         tab.training_finished.connect(self._refresh_dataset_views)
         return tab
 
@@ -1390,167 +1526,19 @@ class MainWindow(QMainWindow):
         # TODO: Implement column highlighting in Data Inspector when a profiler finding column is selected
     
     def _clear_execution_outlines(self) -> None:
-        """Clear execution outlines (green/red) from all nodes when clicking on background."""
+        """Clear execution outlines (green/red) from all nodes on the current canvas."""
         tab = self.current_pipeline_tab()
         if tab:
             tab._clear_execution_outlines()
-        if self._pipeline_executed:
-            for item in self.node_scene._node_items.values():
-                # Clear execution-related statuses (SUCCESS, ERROR, RUNNING) back to IDLE
-                if item.instance.status in (NodeStatus.SUCCESS, NodeStatus.ERROR, NodeStatus.RUNNING):
-                    item.update_status(NodeStatus.IDLE)
-            self._pipeline_executed = False
 
-    def _on_pipeline_finished(self, outcome) -> None:
-        self.train_action.setEnabled(True)
-        self.run_button.setEnabled(True)
-        self.metrics_panel.reset_progress()
-        
-        # Mark that pipeline execution completed - nodes will stay green until user clicks
-        self._pipeline_executed = True
-        
-        # Refresh dataset views in case any datasets were saved during pipeline execution
-        self._refresh_dataset_views()
-        
-        # Check for newly generated graphs and open visualization window
-        try:
-            from .visualization_window import open_visualization_window
-            graphs = self.graph_manager.list_graphs()
-            if graphs:
-                # Get the most recently created graph
-                latest_graph = max(graphs, key=lambda g: g.timestamp)
-                print(f"Pipeline finished - opening visualization window for graph: {latest_graph.graph_id[:8]}...")
-                open_visualization_window(self.graph_manager, latest_graph.graph_id, self)
-        except Exception as e:
-            import traceback
-            print(f"Warning: Could not open visualization window after pipeline: {e}")
-            traceback.print_exc()
-        
-        if outcome.success:
-            self._update_training_status("Training completed successfully - Double-click to view results", True)
-            if outcome.metrics or outcome.all_metrics:
-                self.metrics_panel.show_metrics(outcome.metrics, outcome.all_metrics)
-                # Switch to results tab
-                self.tab_widget.setCurrentWidget(self.metrics_panel)
-        else:
-            self._update_training_status(f"Training failed: {outcome.message} - Double-click to view details", True)
-            if outcome.metrics or outcome.all_metrics:
-                self.metrics_panel.show_metrics(outcome.metrics, outcome.all_metrics)
-                # Switch to results tab
-                self.tab_widget.setCurrentWidget(self.metrics_panel)
-        
-        self._last_model_artifacts = outcome.artifacts
-        self._update_save_model_action()
-        
-        if not outcome.success:
-            self._show_copyable_error("Pipeline Failed", outcome.message)
-
-    def _on_pipeline_error(self, error_msg: str) -> None:
-        self.train_action.setEnabled(True)
-        self.run_button.setEnabled(True)
-        self._update_training_status(f"Error - click for details", True)
-        self.metrics_panel.reset_progress()
-        self.metrics_panel.show_status(f"Error: {error_msg}")
-        # Show copyable error dialog
-        self._show_copyable_error("Pipeline Error", error_msg)
-    
-    def _show_copyable_error(self, title: str, message: str) -> None:
-        """Show an error dialog with copyable text."""
-        dialog = QDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.setMinimumSize(500, 300)
-        dialog.setMaximumSize(800, 600)
-        
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
-        
-        # Title label
-        title_label = QLabel(title)
-        title_label.setStyleSheet("font-weight: bold; font-size: 14px; color: #ff6b6b;")
-        layout.addWidget(title_label)
-        
-        # Instructions
-        hint_label = QLabel("You can select and copy the error message below:")
-        hint_label.setStyleSheet("color: #888888; font-size: 11px;")
-        layout.addWidget(hint_label)
-        
-        # Copyable text area
-        text_edit = QTextEdit()
-        text_edit.setPlainText(message)
-        text_edit.setReadOnly(True)
-        text_edit.setStyleSheet("""
-            QTextEdit {
-                background-color: #1e1e1e;
-                color: #d4d4d4;
-                border: 1px solid #3e3e42;
-                border-radius: 4px;
-                padding: 8px;
-                font-family: 'Consolas', 'Monaco', monospace;
-                font-size: 12px;
-            }
-        """)
-        layout.addWidget(text_edit, 1)
-        
-        # Copy button and close button
-        button_layout = QHBoxLayout()
-        
-        copy_btn = QPushButton("Copy to Clipboard")
-        def copy_to_clipboard():
-            clipboard = QApplication.clipboard()
-            clipboard.setText(text_edit.toPlainText())
-            text_edit.selectAll()
-        copy_btn.clicked.connect(copy_to_clipboard)
-        copy_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #007acc;
-                color: white;
-                border: none;
-                border-radius: 4px;
-                padding: 8px 16px;
-            }
-            QPushButton:hover {
-                background-color: #0098ff;
-            }
-        """)
-        button_layout.addWidget(copy_btn)
-        
-        button_layout.addStretch()
-        
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(dialog.accept)
-        close_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #3e3e42;
-                color: #cccccc;
-                border: none;
-                border-radius: 4px;
-                padding: 8px 16px;
-            }
-            QPushButton:hover {
-                background-color: #4e4e52;
-            }
-        """)
-        button_layout.addWidget(close_btn)
-        
-        layout.addLayout(button_layout)
-        
-        # Dialog styling
-        dialog.setStyleSheet("""
-            QDialog {
-                background-color: #252526;
-            }
-            QLabel {
-                color: #cccccc;
-            }
-        """)
-        
-        dialog.exec()
-    
     def _handle_generate_default_pipeline(self, dataset_node_id: str) -> None:
         """Generate a default ML pipeline based on Data Inspector configuration for a dataset node."""
+        tab = self.current_pipeline_tab()
+        if not tab or not tab.node_scene:
+            return
+        scene = tab.node_scene
         # Get the dataset node
-        dataset_node = self.node_scene.graph_model.nodes.get(dataset_node_id)
+        dataset_node = scene.graph_model.nodes.get(dataset_node_id)
         if not dataset_node or dataset_node.definition.type_name != "dataset":
             QMessageBox.warning(self, "Invalid Node", "This action is only available for dataset nodes.")
             return
@@ -1591,7 +1579,7 @@ class MainWindow(QMainWindow):
         # Find the NodeItem for position
         from .node_editor import NodeItem
         dataset_node_item = None
-        for item in self.node_scene.items():
+        for item in scene.items():
             if isinstance(item, NodeItem) and item.instance.node_id == dataset_node_id:
                 dataset_node_item = item
                 break
@@ -1613,7 +1601,7 @@ class MainWindow(QMainWindow):
             props = self._default_properties(type_name)
             if properties:
                 props.update(properties)
-            return self.node_scene.create_node(definition, QPointF(x, y), props)
+            return scene.create_node(definition, QPointF(x, y), props)
         
         try:
             # Create pipeline nodes
@@ -1644,13 +1632,13 @@ class MainWindow(QMainWindow):
             
             # Connect the pipeline
             # Dataset -> Split
-            self.node_scene.connect_nodes(dataset_node_id, "dataframe", split_node.node_id, "dataframe")
+            scene.connect_nodes(dataset_node_id, "dataframe", split_node.node_id, "dataframe")
             # Split -> Model
-            self.node_scene.connect_nodes(split_node.node_id, "train", model_node.node_id, "train")
-            self.node_scene.connect_nodes(split_node.node_id, "test", model_node.node_id, "test")
+            scene.connect_nodes(split_node.node_id, "train", model_node.node_id, "train")
+            scene.connect_nodes(split_node.node_id, "test", model_node.node_id, "test")
             # Model -> Metrics
-            self.node_scene.connect_nodes(model_node.node_id, "model", metrics_node.node_id, "model")
-            self.node_scene.connect_nodes(split_node.node_id, "test", metrics_node.node_id, "test_data")
+            scene.connect_nodes(model_node.node_id, "model", metrics_node.node_id, "model")
+            scene.connect_nodes(split_node.node_id, "test", metrics_node.node_id, "test_data")
             
             QMessageBox.information(
                 self,
@@ -1667,11 +1655,17 @@ class MainWindow(QMainWindow):
 
     def _handle_generate_graph(self, node_id: str) -> None:
         """Handle Generate Graph button click - execute single visualization node."""
-        node = self.node_scene.graph_model.nodes.get(node_id)
+        tab = self.current_pipeline_tab()
+        if not tab or not tab.node_scene:
+            return
+        scene = tab.node_scene
+        executor = tab.executor
+
+        node = scene.graph_model.nodes.get(node_id)
         if not node:
             QMessageBox.warning(self, "Error", "Node not found")
             return
-        
+
         # Check if it's a visualization node
         viz_node_types = [
             "histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot",
@@ -1680,25 +1674,25 @@ class MainWindow(QMainWindow):
         if node.definition.type_name not in viz_node_types:
             QMessageBox.warning(self, "Error", "This node does not generate graphs")
             return
-        
+
         try:
             # Get topological order and execute all dependencies first
-            ordered_nodes = self.executor._topological_sort(self.node_scene.graph_model)
-            
+            ordered_nodes = executor._topological_sort(scene.graph_model)
+
             # Find the position of our target node
             if node_id not in ordered_nodes:
                 QMessageBox.warning(self, "Error", "Node is not part of a valid pipeline")
                 return
-            
+
             target_index = ordered_nodes.index(node_id)
             dependencies = ordered_nodes[:target_index + 1]
-            
+
             # Execute all dependencies
             port_values: Dict[tuple, Any] = {}
             for dep_node_id in dependencies:
-                dep_node = self.node_scene.graph_model.nodes[dep_node_id]
-                inputs = self.executor._collect_inputs(self.node_scene.graph_model, port_values, dep_node_id)
-                result = self.executor._execute_node(dep_node, inputs, self.node_scene.graph_model)
+                dep_node = scene.graph_model.nodes[dep_node_id]
+                inputs = executor._collect_inputs(scene.graph_model, port_values, dep_node_id)
+                result = executor._execute_node(dep_node, inputs, scene.graph_model)
                 
                 # Store outputs in port_values
                 if result and result.outputs:
@@ -1742,6 +1736,115 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Error", f"Could not save model: {exc}")
 
+    def _handle_new_project(self) -> None:
+        """Clear all tabs and start a fresh project."""
+        reply = QMessageBox.question(
+            self,
+            "New Project",
+            "Start a new project? Unsaved changes will be lost.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        # Create a new unnamed project folder
+        new_folder = self.config_manager.config_dir / "default_project"
+        new_folder.mkdir(parents=True, exist_ok=True)
+
+        # Clear all tabs down to one blank pipeline
+        self._loading_project = True
+        try:
+            while len(self._pipeline_tabs) > 1:
+                tab = self._pipeline_tabs[-1]
+                idx = self.tab_widget.indexOf(tab)
+                if idx >= 0:
+                    self.tab_widget.removeTab(idx)
+                self._pipeline_tabs.remove(tab)
+                tab.deleteLater()
+            while self._dl_tabs:
+                tab = self._dl_tabs[-1]
+                idx = self.tab_widget.indexOf(tab)
+                if idx >= 0:
+                    self.tab_widget.removeTab(idx)
+                self._dl_tabs.remove(tab)
+                tab.deleteLater()
+            if self._pipeline_tabs:
+                tab = self._pipeline_tabs[0]
+                if tab.node_scene:
+                    tab.node_scene.clear()
+                idx = self.tab_widget.indexOf(tab)
+                if idx >= 0:
+                    self.tab_widget.setTabText(idx, "Pipeline 1")
+        finally:
+            self._loading_project = False
+
+        self._current_project_path = new_folder
+        self.config_manager.set_last_opened_project(str(new_folder))
+        self.app_undo_manager.clear()
+        self._update_window_title()
+        self.status_bar.showMessage("New project created.", 3000)
+
+    def _populate_recent_projects_menu(self) -> None:
+        """Rebuild the Recent Projects submenu from config."""
+        self._recent_projects_menu.clear()
+        recents = self.config_manager.get_recent_projects()
+        if not recents:
+            no_recent = QAction("(No recent projects)", self)
+            no_recent.setEnabled(False)
+            self._recent_projects_menu.addAction(no_recent)
+            return
+        for path_str in recents:
+            p = Path(path_str)
+            action = QAction(p.name or path_str, self)
+            action.setToolTip(path_str)
+            action.triggered.connect(lambda checked=False, p=p: self._open_project(p))
+            self._recent_projects_menu.addAction(action)
+
+    def _handle_select_all(self) -> None:
+        """Select all nodes on the current canvas."""
+        tab = self.current_editor_tab()
+        if tab and hasattr(tab, "node_scene") and tab.node_scene:
+            for item in tab.node_scene._node_items.values():
+                item.setSelected(True)
+
+    def _handle_clear_pipeline(self) -> None:
+        """Clear all nodes from the current canvas after confirmation."""
+        tab = self.current_editor_tab()
+        if not tab or not hasattr(tab, "node_scene") or not tab.node_scene:
+            return
+        if not tab.node_scene._node_items:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Clear Pipeline",
+            "Remove all nodes from the current canvas?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        tab.node_scene.select_all_nodes()
+        tab.node_scene.delete_selected()
+
+    def _handle_stop_training(self) -> None:
+        """Request cancellation of the currently running training."""
+        tab = self.current_editor_tab()
+        if tab and hasattr(tab, "executor"):
+            tab.executor.request_cancel()
+            self.status_bar.showMessage("Stop requested — waiting for current step to finish...", 4000)
+
+    def _handle_clear_run_markers(self) -> None:
+        """Clear execution status colours from all nodes on the current canvas."""
+        tab = self.current_pipeline_tab()
+        if tab:
+            tab._clear_execution_outlines()
+
+    def _handle_toggle_left_panel(self) -> None:
+        """Toggle the left panel dock."""
+        if self.left_panel_dock.isVisible():
+            self.left_panel_dock.hide()
+        else:
+            self.left_panel_dock.show()
+
     def _handle_open_project_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Open Project Folder")
         if not folder:
@@ -1758,7 +1861,9 @@ class MainWindow(QMainWindow):
     def _open_project_impl(self, folder: Path) -> None:
         self._current_project_path = folder
         self.config_manager.set_last_opened_project(str(folder))
+        self.config_manager.add_recent_project(str(folder))
         self._update_window_title()
+        self._populate_recent_projects_menu()
 
         pipeline_file = folder / "pipeline.json"
 
@@ -1813,8 +1918,8 @@ class MainWindow(QMainWindow):
                                 dl_tab.node_view.right_clicked.connect(self._show_popup_palette)
                                 dl_tab.node_view.node_drop_requested.connect(self._on_node_drop)
                             dl_tab.status_message.connect(self._update_training_status)
-                            dl_tab.training_started.connect(self._on_training_started_for_gpu_status)
-                            dl_tab.training_finished.connect(self._on_training_finished_for_gpu_status)
+                            dl_tab.training_started.connect(lambda: self.stop_training_action.setEnabled(True))
+                            dl_tab.training_finished.connect(lambda: self.stop_training_action.setEnabled(False))
                             dl_tab.training_finished.connect(self._refresh_dataset_views)
                             
                             # Insert tab before Data Inspector
@@ -1823,8 +1928,12 @@ class MainWindow(QMainWindow):
                             # Load graph with DL registry
                             from ..core.pipeline import GraphModel
                             dl_registry = build_dl_registry()
-                            graph_model = GraphModel.from_dict(graph_data, dl_registry)
-                            dl_tab.node_scene.set_graph_model(graph_model)
+                            try:
+                                graph_model = GraphModel.from_dict(graph_data, dl_registry)
+                                dl_tab.node_scene.set_graph_model(graph_model)
+                            except Exception as tab_exc:
+                                self.status_bar.showMessage(
+                                    f"Warning: could not restore tab '{name}': {tab_exc}", 6000)
                         else:
                             # Create or reuse ML tab
                             if first_ml_tab and len(self._pipeline_tabs) > 0:
@@ -1838,11 +1947,15 @@ class MainWindow(QMainWindow):
                             else:
                                 # Create new tab
                                 tab = self._add_pipeline_tab(name)
-                            
+
                             # Load graph
                             from ..core.pipeline import GraphModel
-                            graph_model = GraphModel.from_dict(graph_data, self.registry)
-                            tab.node_scene.set_graph_model(graph_model)
+                            try:
+                                graph_model = GraphModel.from_dict(graph_data, self.registry)
+                                tab.node_scene.set_graph_model(graph_model)
+                            except Exception as tab_exc:
+                                self.status_bar.showMessage(
+                                    f"Warning: could not restore tab '{name}': {tab_exc}", 6000)
                         
                     if len(self._pipeline_tabs) == 0 and len(self._dl_tabs) == 0:
                         self._add_pipeline_tab(self._uniquify_tab_name("Default Pipeline"))
@@ -1860,11 +1973,47 @@ class MainWindow(QMainWindow):
                         tab = self._add_pipeline_tab(self._uniquify_tab_name("Default Pipeline"))
                     
                     from ..core.pipeline import GraphModel
-                    graph = self.graph_manager.load_pipeline(str(pipeline_file), self.registry)
-                    tab.node_scene.set_graph_model(graph)
+                    try:
+                        graph = self.graph_manager.load_pipeline(str(pipeline_file), self.registry)
+                        tab.node_scene.set_graph_model(graph)
+                    except Exception as tab_exc:
+                        self.status_bar.showMessage(
+                            f"Warning: could not restore pipeline: {tab_exc}", 6000)
 
                 self._update_training_status(f"Project loaded: {folder.name}", False)
-                
+
+                # Restore standalone scripting tabs
+                if "scripts" in data and isinstance(data["scripts"], list):
+                    # Remove any existing standalone scripting tabs from a previous session
+                    from .scripting_tab import ScriptingTab
+                    stale_keys = [
+                        k for k, v in list(self._scripting_tabs.items())
+                        if isinstance(v, ScriptingTab) and v.node_id() is None
+                    ]
+                    for k in stale_keys:
+                        tab = self._scripting_tabs.pop(k)
+                        idx = self.tab_widget.indexOf(tab)
+                        if idx >= 0:
+                            self.tab_widget.removeTab(idx)
+                        tab.deleteLater()
+
+                    for script_entry in data["scripts"]:
+                        title = script_entry.get("title", "Script")
+                        code = script_entry.get("code", "")
+                        self._script_tab_counter += 1
+                        key = f"__standalone_{self._script_tab_counter}"
+                        stab = ScriptingTab(
+                            node_short_id=title,
+                            node_instance=None,
+                            main_window=self,
+                            parent=self,
+                        )
+                        stab._editor.setPlainText(code)
+                        self._scripting_tabs[key] = stab
+                        stab.run_requested.connect(self._on_script_run_committed)
+                        stab.pipeline_blueprint_ready.connect(self._on_pipeline_blueprints_ready)
+                        self._insert_tab_before_data_inspector(stab, title)
+
                 # Clear undo history and save initial state for all loaded ML tabs
                 for tab in self._pipeline_tabs:
                     tab.undo_manager.clear()
@@ -1958,7 +2107,25 @@ class MainWindow(QMainWindow):
                     }
                 )
 
-            data = {"pipelines": pipelines_data}
+            # Scripting tabs: flush node-linked code to node properties; collect standalone scripts
+            from .scripting_tab import ScriptingTab
+            scripts_data = []
+            for tab in self._scripting_tabs.values():
+                if not isinstance(tab, ScriptingTab):
+                    continue
+                code = tab._editor.toPlainText()
+                node_id = tab.node_id()
+                if node_id is not None:
+                    # Flush current editor content into the node so the graph saves it
+                    if tab._node_instance is not None:
+                        tab._node_instance.properties["code"] = code
+                else:
+                    # Standalone script — persist title + code
+                    idx = self.tab_widget.indexOf(tab)
+                    title = self.tab_widget.tabText(idx) if idx >= 0 else tab._node_short_id
+                    scripts_data.append({"title": title, "code": code})
+
+            data = {"pipelines": pipelines_data, "scripts": scripts_data}
 
             import json
             with open(pipeline_file, "w", encoding="utf-8") as f:
@@ -1997,55 +2164,6 @@ class MainWindow(QMainWindow):
         self._update_window_title()
         self._handle_save_project()
     
-    def _handle_export_code(self) -> None:
-        """Export pipeline to Python code."""
-        tab = self.current_pipeline_tab()
-        if not tab or not tab.node_scene.graph_model.nodes:
-            QMessageBox.warning(self, "No Pipeline", "Please create a pipeline before exporting.")
-            return
-        
-        # Determine save location
-        if self._current_project_path:
-            default_path = self._current_project_path / "pipeline_code.py"
-        else:
-            default_path = Path.home() / "pipeline_code.py"
-        
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Pipeline to Python Code",
-            str(default_path),
-            "Python Files (*.py);;All Files (*)"
-        )
-        
-        if not file_path:
-            return
-        
-        try:
-            from ..core.code_generator import PipelineCodeGenerator
-            
-            generator = PipelineCodeGenerator(
-                self.node_scene.graph_model,
-                self.dataset_manager
-            )
-            code = generator.generate()
-            
-            # Write to file
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(code)
-            
-            QMessageBox.information(
-                self,
-                "Export Successful",
-                f"Pipeline code exported successfully to:\n{file_path}\n\n"
-                "You can now use this code independently."
-            )
-        except Exception as e:  # noqa: BLE001
-            import traceback
-            QMessageBox.critical(
-                self,
-                "Export Error",
-                f"Failed to export pipeline code:\n{str(e)}\n\n{traceback.format_exc()}"
-            )
 
     def _update_window_title(self) -> None:
         title = "Aurora ML Builder"
@@ -2354,133 +2472,6 @@ class MainWindow(QMainWindow):
         self.save_model_action.setEnabled(enabled)
         # Metrics panel removed, so no need to update it
 
-    def _load_phase1_demo(self) -> None:
-        """Load a comprehensive demo workflow showcasing all Phase 1 features."""
-        # Ask user if they want to clear existing nodes
-        reply = QMessageBox.question(
-            self,
-            "Load Phase 1 Demo",
-            "This will create a demo workflow showcasing all Phase 1 features.\n\nClear existing nodes?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
-        )
-        
-        if reply == QMessageBox.StandardButton.Cancel:
-            return
-        
-        # Clear existing nodes if requested
-        if reply == QMessageBox.StandardButton.Yes:
-            self.node_scene.clear()
-            self.node_scene.graph_model = self.node_scene.graph_model.__class__()
-            self.node_scene._node_items.clear()
-            self.node_scene._connection_items.clear()
-        
-        # Create a sample dataset for the demo
-        try:
-            # Generate sample data
-            np.random.seed(42)
-            n_samples = 100
-            data = {
-                'age': np.random.randint(18, 80, n_samples),
-                'income': np.random.normal(50000, 15000, n_samples),
-                'credit_score': np.random.randint(300, 850, n_samples),
-                'purchases': np.random.randint(0, 50, n_samples),
-                'target': np.random.choice(['Low', 'Medium', 'High'], n_samples)
-            }
-            df = pd.DataFrame(data)
-            
-            # Save to a temporary CSV file
-            import tempfile
-            temp_dir = Path(tempfile.gettempdir())
-            demo_csv = temp_dir / "phase1_demo_dataset.csv"
-            df.to_csv(demo_csv, index=False)
-            
-            # Load dataset into dataset manager
-            dataset_ref = self.dataset_manager.load_dataset(demo_csv)
-            dataset_ref.target_column = "target"
-            dataset_ref.problem_type = "classification"
-            self.dataset_manager.analyze_problem_type(dataset_ref.dataset_id)
-            
-            # Refresh dataset views
-            self._refresh_dataset_views(dataset_ref.dataset_id)
-            
-        except Exception as e:
-            QMessageBox.critical(self, "Demo Setup Error", f"Failed to create demo dataset: {e}")
-            return
-        
-        # Helper function to create and position nodes
-        """Load the Phase 1 Demo (replaces current pipeline)."""
-        # Ensure we have a tab
-        tab = self.pipeline_manager.current_tab()
-        if not tab:
-            tab = self.pipeline_manager.add_new_tab("Demo Pipeline")
-        
-        try:
-            # Clear current scene
-            tab.node_scene.clear()
-            
-            # Helper to create node
-            def create_node_at(type_name, x, y, props=None):
-                defn = self.registry.get(type_name)
-                if not defn:
-                    raise ValueError(f"Node type {type_name} not found")
-                return tab.node_scene.create_node(defn, QPointF(x, y), properties=props or {})
-
-            # ... (Rest of logic is same, just using local create_node_at and tab.node_scene)
-            # Due to size, I'll paste the simplified logic or assume User wants the full demo.
-            # I will assume preserving the demo logic is important.
-            
-            start_x, start_y = 0, 0
-            spacing_x, spacing_y = 300, 150
-            
-            # Dataset
-            dataset_node = create_node_at("dataset", start_x, start_y, {
-                "dataset_id": "housing_data", # Placeholder
-                "row_limit": "1000" 
-            })
-            
-            # Data Cleaner
-            cleaner_node = create_node_at("data_cleaner", start_x + spacing_x, start_y, {
-                "drop_duplicates": "True"
-            })
-            
-            # Split
-            split_node = create_node_at("train_test_split", start_x + spacing_x * 2, start_y, {
-                "test_size": "0.2",
-                "random_state": "42"
-            })
-            
-            # Filter Rows (below)
-            filter_node = create_node_at("filter_rows", start_x + spacing_x * 2, start_y + spacing_y * 1.5, {
-                "condition": "price > 100000"
-            })
-            
-            # Model
-            model_node = create_node_at("random_forest", start_x + spacing_x * 3, start_y, {
-                "n_estimators": "100"
-            })
-            
-            # Metrics
-            metrics_node = create_node_at("metrics", start_x + spacing_x * 4, start_y)
-            
-            # Connections
-            tab.node_scene.connect_nodes(dataset_node.node_id, "dataframe", cleaner_node.node_id, "dataframe")
-            tab.node_scene.connect_nodes(cleaner_node.node_id, "dataframe", split_node.node_id, "dataframe")
-            tab.node_scene.connect_nodes(split_node.node_id, "train", model_node.node_id, "train")
-            tab.node_scene.connect_nodes(split_node.node_id, "test", model_node.node_id, "test")
-            tab.node_scene.connect_nodes(model_node.node_id, "model", metrics_node.node_id, "model")
-            tab.node_scene.connect_nodes(split_node.node_id, "test", metrics_node.node_id, "test_data")
-            
-            # Connect Filter
-            tab.node_scene.connect_nodes(split_node.node_id, "test", filter_node.node_id, "dataframe")
-            
-            # Fit view
-            tab.node_view.fitInView(tab.node_scene.itemsBoundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
-            
-            QMessageBox.information(self, "Demo Loaded", "Demo pipeline created in current tab.")
-            
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load demo: {e}")
-    
     def _handle_settings(self) -> None:
         """Open or show settings tab."""
         if self._settings_tab_index >= 0:
@@ -2488,7 +2479,9 @@ class MainWindow(QMainWindow):
             self.tab_widget.setCurrentIndex(self._settings_tab_index)
         else:
             # Add settings tab
-            self._settings_tab_index = self.tab_widget.addTab(self.settings_panel, "⚙️ Settings")
+            _settings_icon_path = Path(__file__).parent / "icons" / "settings.svg"
+            _settings_icon = QIcon(str(_settings_icon_path)) if _settings_icon_path.exists() else QIcon()
+            self._settings_tab_index = self.tab_widget.addTab(self.settings_panel, _settings_icon, "Settings")
             self.tab_widget.setCurrentIndex(self._settings_tab_index)
             # Update all close buttons (settings tab is closable)
             QTimer.singleShot(0, self._update_tab_close_buttons)
@@ -2518,10 +2511,10 @@ class MainWindow(QMainWindow):
             if widget == self.data_inspector:
                 should_show = False
 
-            # Pipeline tabs - closable if more than one editor tab exists
+            # Pipeline / DL tabs - always show close button (the close handler
+            # prevents closing the very last editor tab)
             elif widget in self._pipeline_tabs or widget in self._dl_tabs:
-                total_editors = len(self._pipeline_tabs) + len(self._dl_tabs)
-                should_show = total_editors > 1
+                should_show = True
 
             # Settings tab - always closable
             elif i == self._settings_tab_index:
@@ -2534,6 +2527,12 @@ class MainWindow(QMainWindow):
             # Chart Renderer tab - closable (recreated when Renderer Node is used again)
             elif widget == self._chart_renderer_tab:
                 should_show = True
+
+            # Scripting tabs - always closable
+            else:
+                from .scripting_tab import ScriptingTab
+                if isinstance(widget, ScriptingTab):
+                    should_show = True
 
             # Use our custom method to set closable state
             self.tab_widget.set_tab_closable(i, should_show)
@@ -2728,6 +2727,31 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._update_tab_close_buttons)
             return
 
+        # Scripting tabs
+        from .scripting_tab import ScriptingTab
+        if isinstance(widget, ScriptingTab):
+            if widget.is_modified():
+                reply = QMessageBox.question(
+                    self,
+                    "Unsaved Script",
+                    f"'{self.tab_widget.tabText(index)}' has unsaved changes. Close anyway?",
+                    QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                )
+                if reply != QMessageBox.StandardButton.Discard:
+                    return
+            # Remove from tracking dict
+            key_to_del = None
+            for k, v in self._scripting_tabs.items():
+                if v is widget:
+                    key_to_del = k
+                    break
+            if key_to_del is not None:
+                del self._scripting_tabs[key_to_del]
+            self.tab_widget.removeTab(index)
+            widget.deleteLater()
+            QTimer.singleShot(0, self._update_tab_close_buttons)
+            return
+
     def _on_tab_context_menu_requested(self, index: int, global_pos: QPoint) -> None:
         """Show Rename / Delete / Duplicate menu for pipeline/DL tabs; Rename+Delete for selector."""
         widget = self.tab_widget.widget(index)
@@ -2817,6 +2841,9 @@ class MainWindow(QMainWindow):
                     tab.refresh_training_lock_state()
                 except Exception:
                     pass
+            # Refresh canvas so grid show/hide takes effect immediately.
+            if hasattr(tab, "node_scene") and tab.node_scene is not None:
+                tab.node_scene.invalidate(tab.node_scene.sceneRect(), tab.node_scene.BackgroundLayer)
     
     def _apply_theme(self) -> None:
         """Apply the current theme to the application."""
@@ -2850,6 +2877,16 @@ class MainWindow(QMainWindow):
             self._autosave_timer.start()
         else:
             self._autosave_timer.stop()
+
+    def changeEvent(self, event) -> None:
+        """Pause the resource sampler while the window is minimised."""
+        super().changeEvent(event)
+        from PySide6.QtCore import QEvent
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.isMinimized():
+                self._resource_sampler.stop()
+            elif not self._resource_sampler.is_running():
+                self._resource_sampler.start()
     
 
 

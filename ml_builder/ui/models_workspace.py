@@ -144,8 +144,11 @@ class SavedModelList(QListWidget):
     def populate(self, models: List[SavedModelMeta]) -> None:
         self.clear()
         for meta in models:
-            item = QListWidgetItem(f"{meta.name} ({meta.algorithm})")
+            ptype = meta.problem_type.capitalize() if meta.problem_type else "Unknown"
+            display = f"{meta.model_id} · {meta.algorithm} [{ptype}]"
+            item = QListWidgetItem(display)
             item.setData(Qt.UserRole, meta)
+            item.setToolTip(f"{meta.name}\nDataset: {meta.dataset_name}\nType: {ptype}")
             self.addItem(item)
 
     def selected_meta(self) -> Optional[SavedModelMeta]:

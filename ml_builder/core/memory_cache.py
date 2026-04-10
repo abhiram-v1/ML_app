@@ -2,9 +2,7 @@
 
 Provides:
 - Dataset LRU cache: keeps loaded DataFrames in memory (~512MB budget)
-- Executor warm pool: pre-warmed PipelineExecutor for instant tab activation
 - Execution results cache: port_values from completed runs, per tab
-- Import warmth: heavy modules pre-imported at startup
 
 Budget: ~2GB total (app baseline <1GB, target ceiling ~3GB)
 """
@@ -12,11 +10,9 @@ Budget: ~2GB total (app baseline <1GB, target ceiling ~3GB)
 from __future__ import annotations
 
 import logging
-import sys
 import threading
-import time
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -45,49 +41,9 @@ class MemoryCacheLayer:
         self._execution_cache: Dict[str, Dict] = {}
         self._execution_cache_limit_mb: float = 500.0
 
-        # --- Import Warmth ---
-        self._warmed_imports: Set[str] = set()
-        self._warmup_done = threading.Event()
-
         # --- Stats ---
         self._cache_hits = 0
         self._cache_misses = 0
-
-    # -------------------------------------------------------------- Warmup
-    def warm_up(self) -> None:
-        """Background warm-up at app startup. Non-blocking."""
-        t = threading.Thread(target=self._background_warmup, daemon=True, name="MemoryWarmup")
-        t.start()
-
-    def _background_warmup(self) -> None:
-        """Import heavy modules in background thread."""
-        import importlib
-
-        heavy_modules = [
-            "numpy",
-            "pandas",
-            "sklearn",
-            "sklearn.ensemble",
-            "sklearn.model_selection",
-            "sklearn.preprocessing",
-            "scipy",
-            "scipy.stats",
-        ]
-        for mod in heavy_modules:
-            try:
-                importlib.import_module(mod)
-                self._warmed_imports.add(mod)
-            except ImportError:
-                pass
-            except Exception:
-                pass
-
-        self._warmup_done.set()
-        logger.debug("Memory cache warmup complete: %s modules loaded", len(self._warmed_imports))
-
-    def is_warm(self) -> bool:
-        """Check if background warmup is complete."""
-        return self._warmup_done.is_set()
 
     # -------------------------------------------------------- Dataset cache
     def cache_dataset(self, dataset_id: str, df: Any) -> None:
@@ -178,10 +134,8 @@ class MemoryCacheLayer:
                 "dataset_cache_count": len(self._dataset_cache),
                 "dataset_cache_limit_mb": self._dataset_cache_limit_mb,
                 "execution_cache_count": len(self._execution_cache),
-                "warmed_imports": len(self._warmed_imports),
                 "cache_hits": self._cache_hits,
                 "cache_misses": self._cache_misses,
-                "warmup_done": self._warmup_done.is_set(),
             }
 
     def get_total_usage_mb(self) -> float:

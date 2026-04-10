@@ -73,13 +73,13 @@ def exec_dataset(executor: Any, instance: NodeInstance) -> NodeExecutionResult:
     )
 
 
-def exec_data_cleaner(
+def exec_missing_values(
     executor: Any, instance: NodeInstance, inputs: Dict[str, Any]
 ) -> NodeExecutionResult:
-    """Executor logic for the 'data_cleaner' node."""
+    """Executor logic for the 'missing_values' node."""
     payload = inputs.get("dataframe")
     if payload is None:
-        raise ValueError("Data Cleaner requires dataframe input")
+        raise ValueError("Missing Values requires dataframe input")
     df: pd.DataFrame = payload["data"].copy()
     strategy = (instance.properties.get("strategy") or "auto").lower()
     fill_value = instance.properties.get("fill_value", "")

@@ -10,6 +10,7 @@ Chart Renderer tab: displays charts produced by the Chart Renderer node.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, List, Optional, TYPE_CHECKING
 
 from PySide6.QtCore import Qt, Signal, QSize
@@ -120,7 +121,7 @@ class ChartRendererTab(QWidget):
         self._current_index = 0
         self._dot_buttons: List[DotButton] = []
         self._stack = QStackedWidget()
-        self._empty_label: Optional[QLabel] = None
+        self._empty_label: Optional[QWidget] = None
         self._toolbar: Optional[QWidget] = None
         self._content_container: Optional[QWidget] = None
         self._setup_ui()
@@ -184,13 +185,21 @@ class ChartRendererTab(QWidget):
         self._stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         content_layout.addWidget(self._stack)
 
-        empty = QLabel(
-            "Connect visualization nodes (e.g. Histogram) to the Chart Renderer node, set their options (e.g. Column), then run the pipeline. Charts will appear here and the tab will focus automatically."
-        )
-        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty.setWordWrap(True)
-        empty.setStyleSheet("color: #a0a0a0; font-size: 13px; padding: 24px;")
-        empty.setMinimumHeight(120)
+        from PySide6.QtSvgWidgets import QSvgWidget
+        empty = QWidget()
+        empty_layout = QVBoxLayout(empty)
+        empty_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.setSpacing(12)
+        _chart_svg = QSvgWidget()
+        _chart_svg.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        _chart_svg_path = Path(__file__).parent / "icons" / "charts.svg"
+        _chart_svg.load(str(_chart_svg_path))
+        _chart_svg.setFixedSize(120, 120)
+        empty_layout.addWidget(_chart_svg, 0, Qt.AlignmentFlag.AlignCenter)
+        _hint = QLabel("Drop your charts here")
+        _hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        _hint.setStyleSheet("color: #6e6e6e; font-size: 12px;")
+        empty_layout.addWidget(_hint, 0, Qt.AlignmentFlag.AlignCenter)
         self._stack.addWidget(empty)
         self._empty_label = empty
 

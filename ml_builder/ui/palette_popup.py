@@ -14,8 +14,8 @@ class NodePalettePopup(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Node Palette")
         self.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setMinimumSize(300, 400)
-        self.setMaximumSize(400, 600)
+        self.setMinimumSize(280, 460)
+        self.setMaximumSize(380, 680)
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -31,11 +31,11 @@ class NodePalettePopup(QDialog):
         # Connect Enter key on tree to activate selected item
         self.palette.tree.itemClicked.connect(self._on_item_clicked)
         
-        # Style
         self.setStyleSheet("""
             QDialog {
                 background-color: #1e1e1e;
-                border: 2px solid #007acc;
+                border: 1px solid #3c3c3c;
+                border-radius: 6px;
             }
         """)
     

@@ -250,21 +250,33 @@ class ResourceMonitorStrip(QWidget):
 
     def pause(self) -> None:
         """Pause updates (disconnect from sampler). Used when tab goes dormant."""
-        if not getattr(self, '_sampler_connected', True):
-            return
+        from ..core.resource_sampler import get_global_resource_sampler
         sampler = get_global_resource_sampler()
-        if sampler is not None:
-            try:
-                sampler.metrics_updated.disconnect(self._on_metrics_updated)
-            except (RuntimeError, TypeError):
-                pass
-        self._sampler_connected = False
+        if sampler is None:
+            return
+        try:
+            sampler.metrics_updated.disconnect(self._on_metrics_updated)
+        except RuntimeError:
+            pass
 
     def resume(self) -> None:
         """Resume updates (reconnect to sampler). Used when tab becomes active."""
-        if getattr(self, '_sampler_connected', False):
-            return  # Already connected
+        from ..core.resource_sampler import get_global_resource_sampler
         sampler = get_global_resource_sampler()
-        if sampler is not None:
+        if sampler is None:
+            return
+        try:
             sampler.metrics_updated.connect(self._on_metrics_updated)
-            self._sampler_connected = True
+        except RuntimeError:
+            pass
+
+    def set_training_mode(self, training: bool) -> None:
+        """Slow down or restore the resource sampler interval during training."""
+        from ..core.resource_sampler import get_global_resource_sampler
+        sampler = get_global_resource_sampler()
+        if sampler is None:
+            return
+        if training:
+            sampler._timer.setInterval(2000)  # 0.5 Hz during training
+        else:
+            sampler._timer.setInterval(sampler._interval_ms)  # restore default

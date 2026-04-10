@@ -471,6 +471,12 @@ class PaintedSlider(PaintedEditorBase):
             node_item.update()
 
         line_edit.editingFinished.connect(finish)
+        # Commit on focus loss even when text is unchanged.
+        original_focus_out = line_edit.focusOutEvent
+        def _focus_out(event):
+            original_focus_out(event)
+            finish()
+        line_edit.focusOutEvent = _focus_out
         line_edit.setFocus()
         node_item.update()
 
@@ -1191,6 +1197,13 @@ class PaintedTextInput(PaintedEditorBase):
             node_item.update()
 
         line_edit.editingFinished.connect(finish)
+        # Also commit on focus loss even when text is unchanged (editingFinished
+        # only fires on content change, leaving stale proxies otherwise).
+        original_focus_out = line_edit.focusOutEvent
+        def _focus_out(event):
+            original_focus_out(event)
+            finish()
+        line_edit.focusOutEvent = _focus_out
         line_edit.setFocus()
         node_item.update()  # repaint to hide the painted rect behind the proxy
 
@@ -1306,12 +1319,122 @@ class PaintedDatasetSelector(PaintedEditorBase):
                 self._notify_changed()
 
 
+# ── PaintedSpawnSelector ──────────────────────────────────────────────────────
+
+class PaintedSpawnSelector(PaintedEditorBase):
+    """Painted spawn channel selector — lazily queries the graph for Spawn nodes.
+
+    Follows the same callable-source pattern as PaintedDatasetSelector so the
+    dropdown is always fresh when clicked, even after new Spawn nodes are added.
+    """
+
+    def __init__(
+        self,
+        prop_key: str,
+        label: str,
+        default: str = "",
+        spawn_source: Optional[Callable[[], List[Tuple[str, str]]]] = None,
+        on_value_changed: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        """
+        Args:
+            spawn_source: callable returning list of (channel_id, display_label) tuples.
+        """
+        super().__init__(prop_key, label, on_value_changed)
+        self._value = default or ""  # raw channel id (first 6 hex chars)
+        self._display_name = ""
+        self._spawn_source = spawn_source
+
+    def get_value(self) -> str:
+        return self._value
+
+    def set_value(self, value: str) -> None:
+        self._value = value or ""
+        self._display_name = ""
+
+    def paint(self, painter: QPainter, x: float, y: float, w: float) -> float:
+        self._paint_label(painter, x, y, w)
+
+        ctrl_y = y + _LABEL_HEIGHT + _GAP
+        ctrl_rect = QRectF(x, ctrl_y, w, _CTRL_HEIGHT)
+        self._ctrl_rect = ctrl_rect
+
+        bg = _BG_HOVER if self._hovered else _BG_IDLE
+        border = _BORDER_HOVER if self._hovered else _BORDER_IDLE
+        self._draw_rounded_control(painter, ctrl_rect, bg, border)
+        self._draw_inner_shadow(painter, ctrl_rect)
+
+        # Resolve display name
+        display = self._display_name or "— Select Spawn —"
+        if not self._display_name and self._value and self._spawn_source:
+            for sid, name in self._spawn_source():
+                if sid == self._value:
+                    self._display_name = name
+                    display = name
+                    break
+
+        if len(display) > 24:
+            display = display[:21] + "..."
+        color = _TEXT_PRIMARY if self._value else _TEXT_SECONDARY
+        painter.setPen(color)
+        painter.setFont(_value_font)
+        text_rect = ctrl_rect.adjusted(8, 0, -22, 0)
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, display)
+
+        PaintedDropdown._draw_chevron(painter, ctrl_rect)
+        return self.TOTAL_HEIGHT
+
+    def handle_press(self, pos: QPointF, node_item: "QGraphicsItem") -> bool:
+        if not self.hit_test(pos):
+            return False
+        self._show_spawn_menu(node_item)
+        return True
+
+    def _show_spawn_menu(self, node_item: "QGraphicsItem") -> None:
+        spawns = self._spawn_source() if self._spawn_source else []
+
+        menu = QMenu()
+        menu.setWindowFlags(menu.windowFlags() | Qt.WindowStaysOnTopHint)
+        menu.setStyleSheet(_MENU_STYLESHEET)
+
+        if not spawns:
+            no_action = menu.addAction("— No Spawn nodes —")
+            no_action.setEnabled(False)
+        else:
+            for sid, name in spawns:
+                action = menu.addAction(name)
+                action.setData(sid)
+                action.setCheckable(True)
+                action.setChecked(sid == self._value)
+
+        scene = node_item.scene()
+        if scene and scene.views():
+            view = scene.views()[0]
+            scene_pos = node_item.mapToScene(self._ctrl_rect.bottomLeft())
+            view_pos = view.mapFromScene(scene_pos)
+            screen_pos = view.viewport().mapToGlobal(view_pos)
+        else:
+            screen_pos = None
+
+        chosen = menu.exec(screen_pos) if screen_pos else menu.exec()
+        if chosen is not None and chosen.data():
+            new_id = chosen.data()
+            if new_id != self._value:
+                self._value = new_id
+                self._display_name = ""
+                for sid, name in spawns:
+                    if sid == new_id:
+                        self._display_name = name
+                        break
+                self._notify_changed()
+
+
 # ── PaintedPortCounter ─────────────────────────────────────────────────────────
 
 class PaintedPortCounter(PaintedEditorBase):
     """Painted port counter with up/down arrows and centered value.
 
-    Used for dynamic-port nodes (breakpoint, data_split). Clamped 1-10.
+    Used for dynamic-port nodes (breakpoint). Clamped 1-10.
     """
 
     TOTAL_HEIGHT = 42  # label + button row
@@ -1397,7 +1520,7 @@ class PaintedPortCounter(PaintedEditorBase):
 # ── PaintedColorPicker ─────────────────────────────────────────────────────────
 
 class PaintedColorPicker(PaintedEditorBase):
-    """Painted color swatch — click opens QColorDialog."""
+    """Painted color swatch — click opens the modern HSV color dialog."""
 
     def __init__(
         self,
@@ -1468,6 +1591,147 @@ class PaintedColorPicker(PaintedEditorBase):
         color = ModernColorDialog.getColor(current, parent_widget, "Pick Color")
         if color.isValid():
             self._color_hex = color.name()
+            self._notify_changed()
+
+
+# ── PaintedSpectrumPalette ────────────────────────────────────────────────────
+
+class PaintedSpectrumPalette(PaintedEditorBase):
+    """Painted spectrum palette editor — shows a mini gradient bar with
+    color swatches inline on the node. Click opens a SpectrumPaletteDialog
+    for interactive hue-range selection.
+
+    Value is stored as JSON: {"hue_start": 0.0, "hue_end": 270.0, "num_colors": 5}
+    """
+
+    TOTAL_HEIGHT = _LABEL_HEIGHT + 36 + _GAP  # taller to fit gradient + swatches
+
+    def __init__(
+        self,
+        prop_key: str,
+        label: str = "Color Palette",
+        default: str = "",
+        on_value_changed: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        super().__init__(prop_key, label, on_value_changed)
+        import json as _json
+        self._raw = default or ""
+        try:
+            d = _json.loads(self._raw) if self._raw else {}
+        except Exception:
+            d = {}
+        self._hue_start: float = float(d.get("hue_start", 180.0))
+        self._hue_end: float = float(d.get("hue_end", 300.0))
+        self._num_colors: int = int(d.get("num_colors", 6))
+        self._brightness: float = float(d.get("brightness", 0.90))
+
+    def get_value(self) -> str:
+        import json as _json
+        return _json.dumps({
+            "hue_start": round(self._hue_start, 1),
+            "hue_end": round(self._hue_end, 1),
+            "num_colors": self._num_colors,
+            "brightness": round(self._brightness, 3),
+        })
+
+    def set_value(self, value: str) -> None:
+        import json as _json
+        self._raw = value or ""
+        try:
+            d = _json.loads(self._raw) if self._raw else {}
+        except Exception:
+            d = {}
+        self._hue_start = float(d.get("hue_start", self._hue_start))
+        self._hue_end = float(d.get("hue_end", self._hue_end))
+        self._num_colors = int(d.get("num_colors", self._num_colors))
+        self._brightness = float(d.get("brightness", self._brightness))
+
+    def _generate_colors(self, n: int) -> list:
+        """Generate n evenly-spaced colors across the selected hue range."""
+        colors = []
+        h0 = self._hue_start
+        h1 = self._hue_end
+        for i in range(n):
+            t = i / max(1, n - 1) if n > 1 else 0.5
+            hue = (h0 + t * (h1 - h0)) % 360
+            sat = 0.75 * (0.6 + 0.4 * self._brightness)
+            c = QColor.fromHsvF(hue / 360.0, min(1.0, sat), self._brightness)
+            colors.append(c)
+        return colors
+
+    def paint(self, painter: QPainter, x: float, y: float, w: float) -> float:
+        self._paint_label(painter, x, y, w)
+
+        ctrl_y = y + _LABEL_HEIGHT + _GAP
+        ctrl_h = 36
+        ctrl_rect = QRectF(x, ctrl_y, w, ctrl_h)
+        self._ctrl_rect = ctrl_rect
+
+        bg = _BG_HOVER if self._hovered else _BG_IDLE
+        border = _BORDER_HOVER if self._hovered else _BORDER_IDLE
+        self._draw_rounded_control(painter, ctrl_rect, bg, border)
+
+        # Draw mini gradient bar (top half of ctrl)
+        grad_rect = QRectF(x + 4, ctrl_y + 3, w - 8, 14)
+        grad = QLinearGradient(grad_rect.left(), 0, grad_rect.right(), 0)
+        steps = 12
+        for i in range(steps + 1):
+            t = i / steps
+            hue = (self._hue_start + t * (self._hue_end - self._hue_start)) % 360
+            sat = 0.75 * (0.6 + 0.4 * self._brightness)
+            c = QColor.fromHsvF(hue / 360.0, min(1.0, sat), self._brightness)
+            grad.setColorAt(t, c)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(grad))
+        path = QPainterPath()
+        path.addRoundedRect(grad_rect, 3, 3)
+        painter.drawPath(path)
+
+        # Draw color swatches (bottom row) — up to 8 visible
+        swatch_y = ctrl_y + 19
+        swatch_h = 13
+        n_show = min(self._num_colors, 8)
+        colors = self._generate_colors(n_show)
+        total_swatch_w = w - 8
+        if n_show > 0:
+            swatch_w = min(18, (total_swatch_w - (n_show - 1) * 2) / n_show)
+            swatch_start_x = x + 4
+            for i, c in enumerate(colors):
+                sx = swatch_start_x + i * (swatch_w + 2)
+                swatch_rect = QRectF(sx, swatch_y, swatch_w, swatch_h)
+                painter.setPen(QPen(QColor("#333333"), 1))
+                painter.setBrush(QBrush(c))
+                painter.drawRoundedRect(swatch_rect, 2, 2)
+
+        return self.TOTAL_HEIGHT
+
+    def handle_press(self, pos: QPointF, node_item: "QGraphicsItem") -> bool:
+        if not self.hit_test(pos):
+            return False
+        self._show_spectrum_dialog(node_item)
+        return True
+
+    def _show_spectrum_dialog(self, node_item: "QGraphicsItem") -> None:
+        from ml_builder.ui.spectrum_palette_dialog import SpectrumPaletteDialog
+
+        view = None
+        scene = node_item.scene()
+        if scene and scene.views():
+            view = scene.views()[0]
+        parent_widget = view.window() if view else None
+
+        dlg = SpectrumPaletteDialog(
+            hue_start=self._hue_start,
+            hue_end=self._hue_end,
+            num_colors=self._num_colors,
+            brightness=self._brightness,
+            parent=parent_widget,
+        )
+        if dlg.exec():
+            self._hue_start = dlg.hue_start
+            self._hue_end = dlg.hue_end
+            self._num_colors = dlg.num_colors
+            self._brightness = dlg.brightness
             self._notify_changed()
 
 

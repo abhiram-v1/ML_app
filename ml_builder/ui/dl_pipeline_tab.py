@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QSize, QThreadPool, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QTabWidget,
-    QDialog, QTextEdit, QLabel, QDialogButtonBox
+    QLabel,
 )
 
 from ..core.dataset_manager import DatasetManager
@@ -24,103 +24,6 @@ from .widgets import PROPERTY_SCHEMAS
 from .training_metrics_panel import TrainingMetricsDock
 
 import pathlib
-
-
-class CopyableErrorDialog(QDialog):
-    """Error dialog with copyable text."""
-    
-    def __init__(self, title: str, message: str, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.setMinimumSize(500, 300)
-        self.setMaximumSize(800, 600)
-        
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(12)
-        
-        # Title label
-        title_label = QLabel(title)
-        title_label.setStyleSheet("font-weight: bold; font-size: 14px; color: #ff6b6b;")
-        layout.addWidget(title_label)
-        
-        # Instructions
-        hint_label = QLabel("You can select and copy the error message below:")
-        hint_label.setStyleSheet("color: #888888; font-size: 11px;")
-        layout.addWidget(hint_label)
-        
-        # Copyable text area
-        self.text_edit = QTextEdit()
-        self.text_edit.setPlainText(message)
-        self.text_edit.setReadOnly(True)
-        self.text_edit.setStyleSheet("""
-            QTextEdit {
-                background-color: #1e1e1e;
-                color: #d4d4d4;
-                border: 1px solid #3e3e42;
-                border-radius: 4px;
-                padding: 8px;
-                font-family: 'Consolas', 'Monaco', monospace;
-                font-size: 12px;
-            }
-        """)
-        layout.addWidget(self.text_edit, 1)
-        
-        # Copy button and close button
-        button_layout = QHBoxLayout()
-        
-        copy_btn = QPushButton("Copy to Clipboard")
-        copy_btn.clicked.connect(self._copy_to_clipboard)
-        copy_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #007acc;
-                color: white;
-                border: none;
-                border-radius: 4px;
-                padding: 8px 16px;
-            }
-            QPushButton:hover {
-                background-color: #0098ff;
-            }
-        """)
-        button_layout.addWidget(copy_btn)
-        
-        button_layout.addStretch()
-        
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
-        close_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #3e3e42;
-                color: #cccccc;
-                border: none;
-                border-radius: 4px;
-                padding: 8px 16px;
-            }
-            QPushButton:hover {
-                background-color: #4e4e52;
-            }
-        """)
-        button_layout.addWidget(close_btn)
-        
-        layout.addLayout(button_layout)
-        
-        # Dialog styling
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #252526;
-            }
-            QLabel {
-                color: #cccccc;
-            }
-        """)
-    
-    def _copy_to_clipboard(self):
-        from PySide6.QtWidgets import QApplication
-        clipboard = QApplication.clipboard()
-        clipboard.setText(self.text_edit.toPlainText())
-        # Brief visual feedback
-        self.text_edit.selectAll()
 
 
 class DLPipelineTab(QWidget):
@@ -248,22 +151,30 @@ class DLPipelineTab(QWidget):
         self.console_tabs.setStyleSheet("""
             QTabWidget::pane {
                 border: none;
-                background-color: #1e1e1e;
+                border-top: 1px solid #2a2a2a;
+                background-color: #141414;
+            }
+            QTabBar {
+                background-color: #1a1a1a;
             }
             QTabBar::tab {
-                background-color: #2d2d30;
-                color: #888888;
-                padding: 5px 10px;
-                margin-right: 2px;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
+                background-color: transparent;
+                color: #555555;
+                padding: 4px 14px;
+                margin-right: 1px;
+                border: none;
+                border-top: 2px solid transparent;
+                font-size: 11px;
+                font-family: 'Segoe UI', sans-serif;
             }
             QTabBar::tab:selected {
-                background-color: #1e1e1e;
                 color: #d4d4d4;
+                border-top: 2px solid #4da6ff;
+                background-color: #141414;
             }
-            QTabBar::tab:hover {
-                background-color: #3e3e42;
+            QTabBar::tab:hover:!selected {
+                color: #aaaaaa;
+                background-color: #1e1e1e;
             }
         """)
 
@@ -545,6 +456,20 @@ class DLPipelineTab(QWidget):
             self.console_toggle_btn.setText("▶ Console")
             self.console_tabs.hide()
 
+    def _get_or_create_debug_console(self) -> ProfilerConsole:
+        """Return the Debugging tab, creating it lazily on first error."""
+        if not hasattr(self, "_debug_console") or self._debug_console is None:
+            self._debug_console = ProfilerConsole()
+            self.console_tabs.addTab(self._debug_console, "Debugging")
+        return self._debug_console
+
+    def _show_debug_error(self, source: str, message: str, severity: str = "critical") -> None:
+        debug = self._get_or_create_debug_console()
+        debug.append_error(source, message, severity=severity)
+        self.console_tabs.setCurrentWidget(debug)
+        if not self.console_tabs.isVisible():
+            self.console_toggle_btn.setChecked(True)
+
     def train_pipeline(self) -> None:
         # If a training run is active, treat this as a stop request (backend cancel).
         if self._is_training and self._active_worker is not None:
@@ -557,10 +482,9 @@ class DLPipelineTab(QWidget):
 
         errors = self._collect_validation_errors()
         if errors:
-            message = "Please complete the required settings before training:\n\n" + "\n".join(errors)
-            from PySide6.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "Missing configuration", message)
-            self.status_message.emit("Waiting for required inputs", False)
+            message = "\n".join(errors)
+            self._show_debug_error("Missing Configuration", message, severity="warning")
+            self.status_message.emit("Configuration incomplete — see Debugging tab", False)
             return
 
         # Detect and configure visualization nodes BEFORE training starts
@@ -636,13 +560,9 @@ class DLPipelineTab(QWidget):
         if getattr(outcome, "success", False):
             self.status_message.emit("Training completed successfully", True)
         else:
-            message = getattr(outcome, "message", "Unknown error")
-            self.status_message.emit(f"Training failed - click for details", False)
-            # Log to console for easy access
-            self.main_console.append_text(f"\n[ERROR] Training failed:\n{message}\n")
-            # Show copyable error dialog
-            dialog = CopyableErrorDialog("Training Failed", message, self)
-            dialog.exec()
+            message = getattr(outcome, "message", "An unexpected error occurred.")
+            self.status_message.emit("Training failed — see Debugging tab", False)
+            self._show_debug_error("Training", message, severity="critical")
         self.training_finished.emit()
 
     def _on_pipeline_error(self, error) -> None:
@@ -659,12 +579,11 @@ class DLPipelineTab(QWidget):
                     w.setEnabled(True)
                     proxy.setOpacity(1.0)
         error_msg = str(error)
-        self.status_message.emit(f"Error - click for details", False)
-        # Log to console for easy access
-        self.main_console.append_text(f"\n[ERROR] Pipeline error:\n{error_msg}\n")
-        # Show copyable error dialog
-        dialog = CopyableErrorDialog("Pipeline Error", error_msg, self)
-        dialog.exec()
+        lines = [l.strip() for l in error_msg.strip().split("\n") if l.strip()]
+        raw = lines[-1] if lines else "An internal error occurred."
+        msg = raw.split(": ", 1)[-1] if ": " in raw else raw
+        self.status_message.emit("Pipeline error — see Debugging tab", False)
+        self._show_debug_error("Pipeline", msg, severity="critical")
         self.training_finished.emit()
 
     def get_registry(self):

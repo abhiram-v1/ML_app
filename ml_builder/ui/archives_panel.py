@@ -233,9 +233,12 @@ class ArchivedModelPanel(QWidget):
             
             models = self.model_store.list_archived_models()
             for meta in models:
-                item = QListWidgetItem(f"{meta.name} ({meta.algorithm})")
+                ptype = meta.problem_type.capitalize() if meta.problem_type else "Unknown"
+                display = f"{meta.model_id} · {meta.algorithm} [{ptype}]"
+                item = QListWidgetItem(display)
                 item.setIcon(model_icon)
                 item.setData(Qt.UserRole, meta.model_id)
+                item.setToolTip(f"{meta.name}\nType: {ptype}")
                 self.list_widget.addItem(item)
         except Exception:
             pass

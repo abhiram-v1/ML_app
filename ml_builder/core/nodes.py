@@ -67,22 +67,12 @@ class NodeInstance:
             return self.definition.inputs
         
         if self.definition.type_name == "spawn":
-            use_mode = self.properties.get("use_mode", "false") == "true"
-            if use_mode:
-                # Spawn Use mode: no inputs needed, pulls from spawn store
-                return []
-            else:
-                # Spawn mode: accepts any input
-                return [PortSpec("input", "any", PortDirection.INPUT)]
+            return [PortSpec("input", "any", PortDirection.INPUT)]
+            
+        if self.definition.type_name == "spawn_use":
+            return []
         
-        if self.definition.type_name == "data_split":
-            merge_mode = self.properties.get("merge_mode", "false") == "true"
-            if merge_mode:
-                # Merge mode: single input (supports multiple connections)
-                return [PortSpec("input", "dataframe", PortDirection.INPUT)]
-            else:
-                # Split mode: one input -> multiple outputs
-                return [PortSpec("input", "any", PortDirection.INPUT)]
+
 
         if self.definition.type_name == "breakpoint":
             # Dynamic number of inputs based on num_ports property
@@ -163,33 +153,12 @@ class NodeInstance:
             return self.definition.outputs
         
         if self.definition.type_name == "spawn":
-            use_mode = self.properties.get("use_mode", "false") == "true"
-            if use_mode:
-                # Spawn Use mode: output the spawned data
-                return [PortSpec("output", "any", PortDirection.OUTPUT)]
-            else:
-                # Spawn mode: passthrough so it can be chained
-                return [PortSpec("passthrough", "any", PortDirection.OUTPUT)]
-        
-        if self.definition.type_name == "data_split":
-            merge_mode = self.properties.get("merge_mode", "false") == "true"
-            if merge_mode:
-                # Merge mode: multiple inputs -> one output
-                base_type = self.properties.get("output_type", "any")
-                return [PortSpec("output", base_type, PortDirection.OUTPUT)]
-            else:
-                # Split mode: one input -> multiple outputs
-                try:
-                    num_ports = int(self.properties.get("num_ports", "2"))
-                    num_ports = max(1, min(10, num_ports))  # Limit between 1-10
-                except (ValueError, TypeError):
-                    num_ports = 2
+            return [PortSpec("passthrough", "any", PortDirection.OUTPUT)]
             
-                base_type = self.properties.get("output_type", "any")
-                outputs = []
-                for i in range(num_ports):
-                    outputs.append(PortSpec(f"output_{i+1}", base_type, PortDirection.OUTPUT))
-                return outputs
+        if self.definition.type_name == "spawn_use":
+            return [PortSpec("output", "any", PortDirection.OUTPUT)]
+        
+
         
         if self.definition.type_name == "breakpoint":
             # Dynamic number of outputs (must match inputs)
@@ -243,18 +212,14 @@ class NodeInstance:
     
     def get_display_name(self) -> str:
         """Get the effective display name, which may be dynamic based on properties."""
-        # For spawn, show "Spawn Use" when in use mode
+        # For spawn, show its auto-generated ID. "Spawn Use" shows its selected channel
         if self.definition.type_name == "spawn":
-            use_mode = self.properties.get("use_mode", "false") == "true"
-            channel = self.properties.get("spawn_channel", "1")
-            if use_mode:
-                return f"Spawn Use #{channel}"
-            return f"Spawn #{channel}"
+            return f"Spawn #{self.node_id[:6]}"
+        if self.definition.type_name == "spawn_use":
+            channel = self.properties.get("spawn_channel", "")
+            return f"Spawn Use #{channel}" if channel else "Spawn Use"
         
-        # For data split, show "Data Merge" when in merge mode
-        if self.definition.type_name == "data_split":
-            merge_mode = self.properties.get("merge_mode", "false") == "true"
-            return "Data Merge" if merge_mode else "Data Split"
+
         
         # For feature selection, show "Feature Extraction" when in extraction mode
         if self.definition.type_name == "feature_selection":
@@ -349,8 +314,8 @@ def build_default_registry() -> NodeRegistry:
     )
     registry.register(
         NodeDefinition(
-            type_name="data_cleaner",
-            display_name="Data Cleaner",
+            type_name="missing_values",
+            display_name="Missing Values",
             category="Processing",
             inputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.INPUT),
@@ -444,24 +409,25 @@ def build_default_registry() -> NodeRegistry:
             ],
         )
     )
-    registry.register(
-        NodeDefinition(
-            type_name="data_split",
-            display_name="Data Split/Merge",
-            category="Processing",
-            inputs=[],  # Dynamic inputs in merge mode
-            outputs=[],  # Dynamic outputs in split mode
-            supports_dynamic_outputs=True,
-            supports_dynamic_inputs=True,
-        )
-    )
+
     registry.register(
         NodeDefinition(
             type_name="spawn",
             display_name="Spawn",
             category="Processing",
-            inputs=[],   # Dynamic: input in Spawn mode, none in Spawn Use mode
-            outputs=[],  # Dynamic: passthrough in Spawn mode, output in Spawn Use mode
+            inputs=[],
+            outputs=[],
+            supports_dynamic_inputs=True,
+            supports_dynamic_outputs=True,
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="spawn_use",
+            display_name="Spawn Use",
+            category="Processing",
+            inputs=[],
+            outputs=[],
             supports_dynamic_inputs=True,
             supports_dynamic_outputs=True,
         )
@@ -1124,20 +1090,6 @@ def build_default_registry() -> NodeRegistry:
     # Hyperparameter Tuning
     registry.register(
         NodeDefinition(
-            type_name="grid_search",
-            display_name="Grid Search",
-            category="Models",
-            inputs=[
-                PortSpec("train", "dataframe", PortDirection.INPUT),
-                PortSpec("test", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("model", "model", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
             type_name="random_search",
             display_name="Random Search",
             category="Models",
@@ -1316,43 +1268,6 @@ def build_default_registry() -> NodeRegistry:
         )
     )
     
-    # 5.3 System Integration
-    registry.register(
-        NodeDefinition(
-            type_name="file_io",
-            display_name="File I/O",
-            category="System Integration",
-            inputs=[
-                PortSpec("data", "any", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("data", "any", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
-            type_name="database",
-            display_name="Database",
-            category="System Integration",
-            inputs=[],
-            outputs=[
-                PortSpec("data", "dataframe", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    registry.register(
-        NodeDefinition(
-            type_name="api_call",
-            display_name="API Call",
-            category="System Integration",
-            inputs=[],
-            outputs=[
-                PortSpec("response", "any", PortDirection.OUTPUT),
-            ],
-        )
-    )
-    
     # Phase 1: Professional ML Nodes
     
     # Phase 1: Professional ML Nodes
@@ -1461,21 +1376,6 @@ def build_default_registry() -> NodeRegistry:
         )
     )
     
-    # Data Validator
-    registry.register(
-        NodeDefinition(
-            type_name="data_validator",
-            display_name="Data Validator",
-            category="Processing",
-            inputs=[
-                PortSpec("dataframe", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("validation_report", "any", PortDirection.OUTPUT),
-                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
-            ],
-        )
-    )
     # Testing category nodes
     registry.register(
         NodeDefinition(
@@ -1538,8 +1438,8 @@ def build_sandbox_registry() -> NodeRegistry:
     )
     registry.register(
         NodeDefinition(
-            type_name="data_cleaner",
-            display_name="Data Cleaner",
+            type_name="missing_values",
+            display_name="Missing Values",
             category="Processing",
             inputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.INPUT),
