@@ -23,6 +23,27 @@ AXIS_PEN = "#3e3e42"
 TEXT_COLOR = "#e0e0e0"
 
 
+def _apply_theme(plot: "pg.PlotWidget", spec: Dict[str, Any]) -> None:
+    """Apply renderer-level theme color and grid visibility to a PlotWidget.
+
+    Reads ``_theme_color`` and ``_show_grid`` stamped by ``_exec_render_plot``.
+    Called immediately after creating every PlotWidget so the canvas background
+    and grid reflect the user's choice on the Chart Renderer node.
+    """
+    if pg is None:
+        return
+    theme = (spec.get("_theme_color") or PLOT_BG).strip()
+    if not theme.startswith("#"):
+        theme = PLOT_BG
+    show_grid = bool(spec.get("_show_grid", False))
+
+    plot.setBackground(theme)
+    if show_grid:
+        plot.showGrid(x=True, y=True, alpha=0.25)
+    else:
+        plot.showGrid(x=False, y=False)
+
+
 def _add_chart_legend_footer(layout: QVBoxLayout, spec: Dict[str, Any]) -> None:
     """Add a footer line to non-evaluation charts: X axis, Y axis, Dataset name, Date."""
     x_axis = (spec.get("x_axis_label") or spec.get("x_label") or "").strip()
@@ -112,29 +133,41 @@ def build_histogram(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> Q
     centers = bin_edges[:-1] + widths / 2.0
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.getAxis("bottom").setPen(AXIS_PEN)
     plot.getAxis("left").setPen(AXIS_PEN)
     plot.getAxis("bottom").setTextPen(TEXT_COLOR)
     plot.getAxis("left").setTextPen(TEXT_COLOR)
 
-    # Bar color: prefer palette_colors[0], then bar_color field, then default
+    # Per-bar coloring (data_sync): palette_colors has one entry per bin.
+    # Single-color fallback: palette_colors[0] or bar_color field.
     palette_colors = spec.get("palette_colors")
-    if palette_colors and isinstance(palette_colors, list) and len(palette_colors) > 0:
-        bar_color = palette_colors[0]
+    n_bins = len(counts)
+    if palette_colors and isinstance(palette_colors, list) and len(palette_colors) == n_bins:
+        # Data-sync mode — each bar gets its own brush ranked by count
+        brushes = [pg.mkBrush(c) for c in palette_colors]
+        bar = pg.BarGraphItem(
+            x=centers,
+            height=counts,
+            width=widths * 0.9,
+            brushes=brushes,
+            pen=pg.mkPen(AXIS_PEN, width=1),
+        )
     else:
-        bar_color = spec.get("bar_color", "#4ec9b0")
-    if not isinstance(bar_color, str) or not bar_color.strip().startswith("#"):
-        bar_color = "#4ec9b0"
-    bar_color = str(bar_color).strip()
-    # BarGraphItem expects x, height, width (and optionally x offset for bar position)
-    bar = pg.BarGraphItem(
-        x=centers,
-        height=counts,
-        width=widths * 0.9,
-        brush=pg.mkBrush(bar_color),
-        pen=pg.mkPen(AXIS_PEN, width=1),
-    )
+        if palette_colors and isinstance(palette_colors, list) and len(palette_colors) > 0:
+            bar_color = palette_colors[0]
+        else:
+            bar_color = spec.get("bar_color", "#4ec9b0")
+        if not isinstance(bar_color, str) or not bar_color.strip().startswith("#"):
+            bar_color = "#4ec9b0"
+        bar = pg.BarGraphItem(
+            x=centers,
+            height=counts,
+            width=widths * 0.9,
+            brush=pg.mkBrush(str(bar_color).strip()),
+            pen=pg.mkPen(AXIS_PEN, width=1),
+        )
     plot.addItem(bar)
     x_min, x_max = float(bin_edges[0]), float(bin_edges[-1])
     y_max = float(max(counts) * 1.05) if counts.size else 1.0
@@ -184,6 +217,7 @@ def build_scatter(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
     y_label = spec.get("y_label", "")
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.getAxis("bottom").setPen(AXIS_PEN)
     plot.getAxis("left").setPen(AXIS_PEN)
@@ -260,6 +294,7 @@ def build_heatmap(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
     arr = arr[::-1, :]
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.getAxis("bottom").setPen(AXIS_PEN)
     plot.getAxis("left").setPen(AXIS_PEN)
@@ -338,6 +373,7 @@ def build_boxplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWi
     pen = pg.mkPen(AXIS_PEN, width=1)
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.getAxis("bottom").setPen(AXIS_PEN)
     plot.getAxis("left").setPen(AXIS_PEN)
@@ -459,6 +495,7 @@ def build_lineplot(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QW
     line_width = max(1, min(10, int(spec.get("line_width", 2))))
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.getAxis("bottom").setPen(AXIS_PEN)
     plot.getAxis("left").setPen(AXIS_PEN)
@@ -570,6 +607,7 @@ def build_roc_curve(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> Q
     initial_show_auc = spec.get("show_auc", True)
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.setLabel("bottom", "False Positive Rate")
     plot.setLabel("left", "True Positive Rate")
@@ -679,6 +717,7 @@ def build_pr_curve(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QW
     initial_show_auc_ap = spec.get("show_auc_ap", True)
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.setLabel("bottom", "Recall")
     plot.setLabel("left", "Precision")
@@ -832,6 +871,7 @@ def build_confusion_matrix(spec: Dict[str, Any], parent: Optional[QWidget] = Non
     arr_norm = arr_norm[::-1, :]  # row 0 at top
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.getAxis("bottom").setPen(AXIS_PEN)
     plot.getAxis("left").setPen(AXIS_PEN)
@@ -851,17 +891,21 @@ def build_confusion_matrix(spec: Dict[str, Any], parent: Optional[QWidget] = Non
         ax_left = plot.getAxis("left")
         ax_bottom.setTicks([[(i + 0.5, labels[i] if i < n else str(i)) for i in range(ncols)]])
         ax_left.setTicks([[(nrows - 0.5 - i, labels[i] if i < n else str(i)) for i in range(nrows)]])
-    # Show values in cells
-    for i in range(nrows):
-        for j in range(ncols):
-            val = arr[nrows - 1 - i, j]
-            if normalized:
-                text = f"{val:.2f}"
-            else:
-                text = str(int(val))
-            text_item = pg.TextItem(text=text, color=TEXT_COLOR, anchor=(0.5, 0.5))
-            text_item.setPos(j + 0.5, i + 0.5)
-            plot.addItem(text_item)
+    # Show values in cells — capped at 25×25 to avoid creating thousands of
+    # QGraphicsItems for large class-count matrices (unreadable at that scale
+    # anyway; values would be sub-pixel).
+    _TEXT_CELL_LIMIT = 25
+    if nrows <= _TEXT_CELL_LIMIT and ncols <= _TEXT_CELL_LIMIT:
+        for i in range(nrows):
+            for j in range(ncols):
+                val = arr[nrows - 1 - i, j]
+                if normalized:
+                    text = f"{val:.2f}"
+                else:
+                    text = str(int(val))
+                text_item = pg.TextItem(text=text, color=TEXT_COLOR, anchor=(0.5, 0.5))
+                text_item.setPos(j + 0.5, i + 0.5)
+                plot.addItem(text_item)
 
     layout.addWidget(plot)
 
@@ -913,6 +957,7 @@ def build_residual_plot(spec: Dict[str, Any], parent: Optional[QWidget] = None) 
     y_arr = np.asarray(residuals, dtype=np.float64)
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.setLabel("bottom", "Predicted")
     plot.setLabel("left", "Residual")
@@ -972,6 +1017,7 @@ def build_prediction_vs_actual(spec: Dict[str, Any], parent: Optional[QWidget] =
     hi = max(float(np.nanmax(x_arr)), float(np.nanmax(y_arr)))
 
     plot = pg.PlotWidget(background=PLOT_BG, parent=container)
+    _apply_theme(plot, spec)
     plot.setTitle(title, color=TEXT_COLOR)
     plot.setLabel("bottom", "Actual")
     plot.setLabel("left", "Predicted")
@@ -1126,44 +1172,75 @@ def _canvas_zoom_limits(plot_item: Any, subplot_dict: Dict[str, Any]) -> None:
     x_range = subplot_dict.get("x_range")
     y_range = subplot_dict.get("y_range")
 
-    xs: list = []
-    ys: list = []
+    # Accumulate bounds as running scalars — never build a Python list from
+    # the layer arrays.  For large datasets (1M+ points) the old approach of
+    # list.extend() + per-element float() was ~100× slower than a single
+    # numpy isfinite/min/max vectorized scan.
+    xmin = ymin = float("inf")
+    xmax = ymax = float("-inf")
+
+    def _expand(arr_like, lo: float, hi: float):
+        """Vectorized min/max scan — returns updated (lo, hi)."""
+        if arr_like is None:
+            return lo, hi
+        try:
+            arr = np.asarray(arr_like, dtype=np.float64)
+            if arr.size == 0:
+                return lo, hi
+            finite = arr[np.isfinite(arr)]
+            if finite.size == 0:
+                return lo, hi
+            return min(lo, float(finite.min())), max(hi, float(finite.max()))
+        except Exception:
+            return lo, hi
 
     for layer in layers:
         t = layer.get("type", "")
         try:
             if t in ("line", "scatter", "bar"):
-                xs.extend(layer.get("x") or [])
-                ys.extend(layer.get("y") or [])
+                xmin, xmax = _expand(layer.get("x"), xmin, xmax)
+                ymin, ymax = _expand(layer.get("y"), ymin, ymax)
             elif t == "area":
-                xs.extend(layer.get("x")       or [])
-                ys.extend(layer.get("y_upper") or [])
-                ys.extend(layer.get("y_lower") or [])
+                xmin, xmax = _expand(layer.get("x"),       xmin, xmax)
+                ymin, ymax = _expand(layer.get("y_upper"), ymin, ymax)
+                ymin, ymax = _expand(layer.get("y_lower"), ymin, ymax)
             elif t == "error_bar":
-                x_arr    = np.asarray(layer.get("x")     or [], dtype=float)
-                y_arr    = np.asarray(layer.get("y")     or [], dtype=float)
-                yerr_arr = np.asarray(layer.get("y_err") or [], dtype=float)
-                xs.extend(x_arr.tolist())
+                xmin, xmax = _expand(layer.get("x"), xmin, xmax)
+                y_arr    = np.asarray(layer.get("y")     or [], dtype=np.float64)
+                yerr_arr = np.asarray(layer.get("y_err") or [], dtype=np.float64)
                 if y_arr.size and yerr_arr.size == y_arr.size:
-                    ys.extend((y_arr - yerr_arr).tolist())
-                    ys.extend((y_arr + yerr_arr).tolist())
+                    ymin, ymax = _expand(y_arr - yerr_arr, ymin, ymax)
+                    ymin, ymax = _expand(y_arr + yerr_arr, ymin, ymax)
                 else:
-                    ys.extend(y_arr.tolist())
+                    ymin, ymax = _expand(y_arr, ymin, ymax)
+            elif t == "histogram":
+                edges = layer.get("bin_edges")
+                counts = layer.get("counts")
+                if edges:
+                    xmin, xmax = _expand(edges, xmin, xmax)
+                if counts:
+                    ymin = min(ymin, 0.0)
+                    ymax = _expand(counts, ymin, ymax)[1]
+            elif t == "box":
+                # x position is a single slot; y spans whiskers
+                xmin, xmax = min(xmin, -0.5), max(xmax, 0.5)
+                wl = layer.get("whisker_low")
+                wh = layer.get("whisker_high")
+                if wl is not None: ymin = min(ymin, float(wl))
+                if wh is not None: ymax = max(ymax, float(wh))
             elif t == "text":
-                xs.append(float(layer.get("x", 0)))
-                ys.append(float(layer.get("y", 0)))
-            # hline / vline are infinite lines — intentionally excluded
+                try:
+                    tx, ty = float(layer.get("x", 0)), float(layer.get("y", 0))
+                    xmin, xmax = min(xmin, tx), max(xmax, tx)
+                    ymin, ymax = min(ymin, ty), max(ymax, ty)
+                except (TypeError, ValueError):
+                    pass
+            # hline / vline / heatmap / pie are intentionally excluded
         except Exception:
             continue
 
-    xs_arr = np.asarray([v for v in xs if v is not None and np.isfinite(float(v))], dtype=float)
-    ys_arr = np.asarray([v for v in ys if v is not None and np.isfinite(float(v))], dtype=float)
-
-    if xs_arr.size < 2 or ys_arr.size < 2:
+    if not (xmin < xmax and ymin < ymax):
         return  # not enough finite data to derive meaningful limits
-
-    xmin, xmax = float(xs_arr.min()), float(xs_arr.max())
-    ymin, ymax = float(ys_arr.min()), float(ys_arr.max())
 
     x_span = (xmax - xmin) if xmax != xmin else (abs(xmax) * 0.1 or 1.0)
     y_span = (ymax - ymin) if ymax != ymin else (abs(ymax) * 0.1 or 1.0)
@@ -1441,6 +1518,226 @@ def _render_layers_onto_plot(plot_item: Any, subplot_dict: Dict[str, Any]) -> No
                 if legend_item and label:
                     legend_item.addItem(dots, label)
 
+            elif layer_type == "histogram":
+                bin_edges = np.asarray(layer.get("bin_edges") or [], dtype=np.float64)
+                counts    = np.asarray(layer.get("counts")    or [], dtype=np.float64)
+                if bin_edges.size < 2 or counts.size == 0:
+                    continue
+                # Build bar positions from bin edges
+                x_pos  = (bin_edges[:-1] + bin_edges[1:]) / 2.0
+                widths  = bin_edges[1:] - bin_edges[:-1]
+                bar_item = pg.BarGraphItem(
+                    x=x_pos, height=counts, width=widths,
+                    brush=pg.mkBrush(color),
+                    pen=pg.mkPen(AXIS_PEN, width=1),
+                )
+                plot_item.addItem(bar_item)
+                if legend_item and label:
+                    legend_item.addItem(bar_item, label)
+
+            elif layer_type == "box":
+                q1  = float(layer.get("q1",  0))
+                q2  = float(layer.get("q2",  0))
+                q3  = float(layer.get("q3",  0))
+                wl  = float(layer.get("whisker_low",  q1))
+                wh  = float(layer.get("whisker_high", q3))
+                lbl = layer.get("label", "") or ""
+
+                # Box body
+                box_item = pg.BarGraphItem(
+                    x=[0], height=[q3 - q1], width=0.6,
+                    brush=pg.mkBrush(color),
+                    pen=pg.mkPen(AXIS_PEN, width=1),
+                )
+                # BarGraphItem starts bars at y=0 by default; shift so
+                # the bar bottom sits at q1 instead of 0.
+                box_item.setOpts(y0=[q1], y1=[q3])
+                plot_item.addItem(box_item)
+
+                # Median line
+                med = pg.PlotDataItem(
+                    x=[-0.3, 0.3], y=[q2, q2],
+                    pen=pg.mkPen("#ffffff", width=2),
+                )
+                plot_item.addItem(med)
+
+                # Whisker lines
+                for wy in (wl, wh):
+                    wline = pg.PlotDataItem(
+                        x=[0, 0], y=[q1 if wy == wl else q3, wy],
+                        pen=pg.mkPen(color, width=1.5),
+                    )
+                    cap = pg.PlotDataItem(
+                        x=[-0.15, 0.15], y=[wy, wy],
+                        pen=pg.mkPen(color, width=1.5),
+                    )
+                    plot_item.addItem(wline)
+                    plot_item.addItem(cap)
+
+                # x-axis tick label
+                if lbl:
+                    plot_item.getAxis("bottom").setTicks([[(0, lbl)]])
+                if legend_item and lbl:
+                    legend_item.addItem(box_item, lbl)
+
+            elif layer_type == "heatmap":
+                import numpy as _np
+                from PySide6.QtGui import QColor as _QColor
+                mat    = layer.get("matrix") or []
+                labels = layer.get("labels") or []
+                c_low  = layer.get("color_low",  "#4da6ff")
+                c_high = layer.get("color_high", "#e74c3c")
+                if not mat:
+                    continue
+                arr = _np.asarray(mat, dtype=np.float64)
+                if arr.ndim != 2 or arr.size == 0:
+                    continue
+                nrows, ncols = arr.shape
+                # Build a white→high LUT from c_low to c_high
+                def _lerp_lut(lo_hex: str, hi_hex: str, n: int = 256):
+                    def _parse(h):
+                        h = h.strip().lstrip("#")
+                        return int(h[0:2],16)/255, int(h[2:4],16)/255, int(h[4:6],16)/255
+                    try:
+                        lr,lg,lb = _parse(lo_hex)
+                        hr,hg,hb = _parse(hi_hex)
+                    except Exception:
+                        lr,lg,lb = 0.3,0.65,1.0
+                        hr,hg,hb = 0.91,0.30,0.24
+                    lut = _np.zeros((n,4), dtype=_np.uint8)
+                    for i in range(n):
+                        t = i/(n-1) if n>1 else 1.0
+                        lut[i] = [int((lr+(hr-lr)*t)*255), int((lg+(hg-lg)*t)*255),
+                                  int((lb+(hb-lb)*t)*255), 255]
+                    return lut
+                v_min, v_max = float(_np.nanmin(arr)), float(_np.nanmax(arr))
+                arr_norm = (arr - v_min)/(v_max - v_min) if v_max > v_min else _np.full_like(arr, 0.5)
+                arr_norm = _np.clip(arr_norm, 0.0, 1.0)[::-1, :]  # row 0 at top
+                img = pg.ImageItem(image=arr_norm)
+                img.setRect(QRectF(0, 0, ncols, nrows))
+                img.setLevels([0.0, 1.0])
+                img.setLookupTable(_lerp_lut(c_low, c_high))
+                plot_item.addItem(img)
+                plot_item.setAspectLocked(True)
+                plot_item.setXRange(0, ncols, padding=0)
+                plot_item.setYRange(0, nrows, padding=0)
+                if labels:
+                    n = len(labels)
+                    plot_item.getAxis("bottom").setTicks(
+                        [[(i+0.5, labels[i] if i<n else str(i)) for i in range(ncols)]])
+                    plot_item.getAxis("left").setTicks(
+                        [[(nrows-0.5-i, labels[i] if i<n else str(i)) for i in range(nrows)]])
+                # Cell value annotations (skipped for very large matrices)
+                if nrows <= 25 and ncols <= 25:
+                    for i in range(nrows):
+                        for j in range(ncols):
+                            val = arr[nrows-1-i, j]
+                            ti = pg.TextItem(
+                                text=f"{val:.2f}",
+                                color=TEXT_COLOR,
+                                anchor=(0.5, 0.5),
+                            )
+                            ti.setPos(j+0.5, i+0.5)
+                            plot_item.addItem(ti)
+
+            elif layer_type == "pie":
+                # PyQtGraph has no native pie chart; render as stacked arc bars
+                # approximated with a horizontal stacked-bar at y=0.
+                # For a proper pie we draw arc segments using QGraphicsEllipseItem
+                # on the ViewBox scene.
+                import math as _math
+                from PySide6.QtWidgets import QGraphicsEllipseItem, QGraphicsTextItem
+                from PySide6.QtGui import QBrush, QPen, QColor as _QColor, QFont
+                from PySide6.QtCore import QRectF as _QRectF
+
+                raw_labels = layer.get("labels") or []
+                raw_values = layer.get("values") or []
+                if not raw_values or not raw_labels:
+                    continue
+                total = sum(v for v in raw_values if v > 0)
+                if total <= 0:
+                    continue
+
+                # Palette: cycle through _CANVAS_PALETTE for each slice
+                slice_colors = []
+                for k in range(len(raw_labels)):
+                    c = _CANVAS_PALETTE[(_palette_idx[0] + k) % len(_CANVAS_PALETTE)]
+                    slice_colors.append(c)
+
+                # Draw in the ViewBox scene so arcs scale with zoom
+                scene = plot_item.getViewBox().scene()
+                vb    = plot_item.getViewBox()
+                # Coordinate space: unit circle (centre 0,0 radius 1)
+                # We'll set the viewRange to [-1.4, 1.4] x [-1.4, 1.4]
+                R  = 1.0   # radius in data coords
+                px = 200   # pixel diameter used for scene-space ellipse items
+
+                # Map data coords → scene pixels via vb.mapFromView
+                # This is fragile before the widget is shown, so we defer
+                # rendering to a QTimer and store the draw function on the
+                # layer instead.
+                #
+                # Simple workaround: use a fixed scene-coord bounding box,
+                # then set the ViewBox range so [−1.4,1.4] maps to the widget.
+                # All items are added to the *PlotItem* (which is a ViewBox
+                # proxy), so they live in data-space coords.
+
+                start_angle = 0.0
+                for k, (lbl, val) in enumerate(zip(raw_labels, raw_values)):
+                    if val <= 0:
+                        continue
+                    span = (val / total) * 360.0
+                    qcolor = _QColor(slice_colors[k % len(slice_colors)])
+
+                    # pg.QtWidgets is available; use pg.QtCore for RectF
+                    from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+
+                    # Draw filled arc using QPainterPath on an arbitrary item
+                    import pyqtgraph as _pg2
+                    path_item = _pg2.QtWidgets.QGraphicsPathItem()
+                    path = _pg2.QtGui.QPainterPath()
+                    # PyQtGraph data coords: build arc from angles
+                    cx, cy = 0.0, 0.0
+                    r = R
+                    sa_r = _math.radians(start_angle)
+                    path.moveTo(cx, cy)
+                    # Approximate arc with line segments (no QRectF needed)
+                    steps = max(4, int(span / 2))
+                    for step in range(steps + 1):
+                        ang = _math.radians(start_angle + span * step / steps)
+                        path.lineTo(cx + r * _math.cos(ang), cy + r * _math.sin(ang))
+                    path.lineTo(cx, cy)
+                    path_item.setPath(path)
+                    path_item.setBrush(_pg2.QtGui.QBrush(qcolor))
+                    path_item.setPen(_pg2.QtGui.QPen(_pg2.QtGui.QColor(PLOT_BG), 0.02))
+                    plot_item.addItem(path_item)
+
+                    # Label at midpoint of arc
+                    if lbl:
+                        mid_ang = _math.radians(start_angle + span / 2)
+                        lx = cx + (r * 0.65) * _math.cos(mid_ang)
+                        ly = cy + (r * 0.65) * _math.sin(mid_ang)
+                        pct = val / total * 100
+                        ti = pg.TextItem(
+                            text=f"{lbl}\n{pct:.1f}%",
+                            color=TEXT_COLOR,
+                            anchor=(0.5, 0.5),
+                        )
+                        ti.setPos(lx, ly)
+                        plot_item.addItem(ti)
+
+                    start_angle += span
+
+                # Fix view range so the pie fits
+                plot_item.setXRange(-1.4, 1.4, padding=0)
+                plot_item.setYRange(-1.4, 1.4, padding=0)
+                plot_item.setAspectLocked(True)
+                plot_item.getAxis("bottom").hide()
+                plot_item.getAxis("left").hide()
+                # Disable the zoom-limits helper for pie (doesn't apply)
+                subplot_dict = dict(subplot_dict)  # shadow local copy
+                subplot_dict["_skip_zoom_limits"] = True
+
         except (KeyError, ValueError, TypeError):
             continue  # skip malformed layer, keep rendering the rest
 
@@ -1449,7 +1746,8 @@ def _render_layers_onto_plot(plot_item: Any, subplot_dict: Dict[str, Any]) -> No
     if y_range and len(y_range) == 2:
         plot_item.setYRange(float(y_range[0]), float(y_range[1]), padding=0)
 
-    _canvas_zoom_limits(plot_item, subplot_dict)
+    if not subplot_dict.get("_skip_zoom_limits"):
+        _canvas_zoom_limits(plot_item, subplot_dict)
 
 
 def build_canvas_widget(spec: Dict[str, Any], parent: Optional[QWidget] = None) -> QWidget:

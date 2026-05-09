@@ -209,6 +209,27 @@ class ProfilerConsole(QWidget):
         self._add_spacer()
         self._scroll_to_latest(header)
 
+    # Plain-English hints for common Python / pandas / sklearn error patterns.
+    # Checked in order — first match wins.
+    _ERROR_HINTS = [
+        ("has no attribute 'tolist'",       "A column selection returned a table instead of a single column. This often happens when X and Y are set to the same feature."),
+        ("has no attribute",                "A method was called on the wrong type — a column may have returned a table instead of a single value."),
+        ("not in index",                    "A column referenced in settings wasn't found in the dataset after the previous step ran."),
+        ("KeyError",                        "A column or key wasn't found. Check that the column name matches exactly (case-sensitive)."),
+        ("could not convert string",        "A text value was found where a number was expected. Check your column types or add an encoding step."),
+        ("could not convert",               "A value couldn't be converted — check that the selected columns contain the expected data type."),
+        ("index out of bounds",             "The dataset may be empty or shorter than expected at this step."),
+        ("object is not iterable",          "A node received a single value where it expected a column or list. Check your connections."),
+        ("division by zero",                "A calculation divided by zero. Check for zero-variance columns or empty groups."),
+        ("NaN",                             "The dataset contains missing values that weren't handled. Try adding a Drop NaN or Imputer node upstream."),
+        ("memory",                          "The operation ran out of memory. Try reducing your dataset size or splitting the pipeline."),
+        ("No module named",                 "A required library isn't installed in this environment."),
+        ("requires dataframe input",        "This node needs a DataFrame connected to its input port."),
+        ("requires a valid",                "A required setting hasn't been filled in — check the node's properties panel."),
+        ("Cycle detected",                  "The pipeline has a circular connection. Check for feedback loops between nodes."),
+        ("fit",                             "The model hasn't been trained yet, or training failed. Check the node upstream that trains the model."),
+    ]
+
     def append_error(
         self,
         source_name: str,
@@ -230,8 +251,23 @@ class ProfilerConsole(QWidget):
             if line:
                 self._make_content_line(header, line, colors["text"])
 
+        # Add a plain-English hint when the message looks like a raw Python
+        # exception (first match in the table wins).
+        hint = self._resolve_error_hint(message)
+        if hint:
+            hint_color = "#888888"
+            self._make_content_line(header, f"→  {hint}", hint_color)
+
         self._add_spacer()
         self._scroll_to_latest(header)
+
+    def _resolve_error_hint(self, message: str) -> str:
+        """Return a plain-English hint for the given error message, or ''."""
+        msg_lower = message.lower()
+        for pattern, hint in self._ERROR_HINTS:
+            if pattern.lower() in msg_lower:
+                return hint
+        return ""
 
     def display_findings(self, findings) -> None:
         """Display structured data-profiler findings."""

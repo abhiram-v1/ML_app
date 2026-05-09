@@ -75,6 +75,106 @@ def _opt_color(color: Optional[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# color_scale — public utility
+# ---------------------------------------------------------------------------
+
+def _hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
+    h = hex_color.strip().lstrip("#")
+    if len(h) != 6:
+        return (128, 128, 128)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return (128, 128, 128)
+
+
+def _lerp_rgb(
+    lo: Tuple[int, int, int],
+    hi: Tuple[int, int, int],
+    t: float,
+) -> str:
+    r = int(lo[0] + (hi[0] - lo[0]) * t)
+    g = int(lo[1] + (hi[1] - lo[1]) * t)
+    b = int(lo[2] + (hi[2] - lo[2]) * t)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def color_scale(
+    values: Any,
+    low: str = "#4da6ff",
+    high: str = "#e74c3c",
+    mode: str = "rank",
+) -> List[str]:
+    """Map a sequence of numeric values to hex colors along a gradient.
+
+    Designed to pair with `.bar()`, `.line()`, `.scatter()` etc. so that the
+    element with the highest value gets the ``high`` color and the lowest gets
+    the ``low`` color — the same effect as the built-in nodes' *Sync Colors to
+    Data* toggle, but fully controllable in script.
+
+    Parameters
+    ----------
+    values : Sequence of numeric values (list, ndarray, pandas Series).
+    low    : Hex color for the lowest value (default cool blue ``"#4da6ff"``).
+    high   : Hex color for the highest value (default warm red  ``"#e74c3c"``).
+    mode   : ``"rank"``   — assign colors by sorted position (default).
+             ``"linear"`` — assign colors proportional to actual magnitude.
+
+    Returns
+    -------
+    ``list[str]`` — one hex color per input value, in the original order.
+
+    Examples
+    --------
+    Color bars by their height (rank mode)::
+
+        medians = [df[df["group"]==g]["value"].median() for g in groups]
+        colors  = color_scale(medians)               # low → high palette
+        for g, med, col in zip(groups, medians, colors):
+            c.bar([g], [med], color=col, label=g)
+
+    Color scatter points by a third column (linear mode)::
+
+        colors = color_scale(df["score"], low="#2ecc71", high="#e74c3c", mode="linear")
+        for x, y, col in zip(df["a"], df["b"], colors):
+            c.scatter([x], [y], color=col, size=7)
+
+    Two-color gradient from your palette picker::
+
+        low_hex, high_hex = "#007acc", "#ff6b6b"   # from PalettePicker
+        colors = color_scale(values, low=low_hex, high=high_hex)
+    """
+    vals = _to_list(values)
+    n = len(vals)
+    if n == 0:
+        return []
+    if n == 1:
+        return [low]
+
+    if mode == "rank":
+        sorted_idx = sorted(range(n), key=lambda i: vals[i])
+        rank_of = [0] * n
+        for rank, orig in enumerate(sorted_idx):
+            rank_of[orig] = rank
+        t_values = [rank_of[i] / (n - 1) for i in range(n)]
+    else:  # linear
+        try:
+            min_v = float(min(vals))
+            max_v = float(max(vals))
+        except (TypeError, ValueError):
+            return [low] * n
+        span = max_v - min_v
+        t_values = [
+            (float(v) - min_v) / span if span > 0 else 0.5
+            for v in vals
+        ]
+
+    lo_rgb = _hex_to_rgb(low)
+    hi_rgb = _hex_to_rgb(high)
+    return [_lerp_rgb(lo_rgb, hi_rgb, t) for t in t_values]
+
+
+# ---------------------------------------------------------------------------
 # Panel — a single subplot cell
 # ---------------------------------------------------------------------------
 
@@ -388,6 +488,149 @@ class Panel:
         })
         return self
 
+    def histogram(
+        self,
+        data: Any,
+        bins: int = 30,
+        color: str = "",
+        label: str = "",
+    ) -> "Panel":
+        """Add a histogram of *data*.
+
+        Pre-computes bin edges and counts using numpy so the renderer
+        only needs to draw bars.
+
+        Parameters
+        ----------
+        data  : 1-D sequence of numeric values (list, ndarray, Series).
+        bins  : Number of bins (default 30).
+        color : Bar fill hex string or empty for palette default.
+        label : Legend label.
+        """
+        import numpy as _np
+        vals = _np.asarray(_to_list(data), dtype=float)
+        vals = vals[_np.isfinite(vals)]
+        if vals.size == 0:
+            counts_list: list = []
+            edges_list:  list = [0.0, 1.0]
+        else:
+            counts, edges = _np.histogram(vals, bins=max(1, int(bins)))
+            counts_list = counts.tolist()
+            edges_list  = edges.tolist()
+        self._layers.append({
+            "type":       "histogram",
+            "bin_edges":  edges_list,
+            "counts":     counts_list,
+            "color":      _opt_color(color),
+            "label":      label,
+        })
+        return self
+
+    def box(
+        self,
+        data: Any,
+        label: str = "",
+        color: str = "",
+    ) -> "Panel":
+        """Add a box-and-whisker plot for a 1-D dataset.
+
+        Uses the standard 1.5 × IQR fence rule for whiskers.
+
+        Parameters
+        ----------
+        data  : 1-D sequence of numeric values.
+        label : Label shown on the x-axis under the box and in the legend.
+        color : Box fill hex string or empty for palette default.
+        """
+        import numpy as _np
+        vals = _np.asarray(_to_list(data), dtype=float)
+        vals = vals[_np.isfinite(vals)]
+        if vals.size == 0:
+            q1 = q2 = q3 = wl = wh = 0.0
+        else:
+            q1  = float(_np.percentile(vals, 25))
+            q2  = float(_np.percentile(vals, 50))
+            q3  = float(_np.percentile(vals, 75))
+            iqr = q3 - q1
+            wl  = float(max(vals.min(), q1 - 1.5 * iqr))
+            wh  = float(min(vals.max(), q3 + 1.5 * iqr))
+        self._layers.append({
+            "type":         "box",
+            "q1":           q1,
+            "q2":           q2,
+            "q3":           q3,
+            "whisker_low":  wl,
+            "whisker_high": wh,
+            "color":        _opt_color(color),
+            "label":        label,
+        })
+        return self
+
+    def heatmap(
+        self,
+        matrix: Any,
+        labels: Optional[List[str]] = None,
+        color_low: str = "#4da6ff",
+        color_high: str = "#e74c3c",
+        label: str = "",
+    ) -> "Panel":
+        """Add a heatmap / correlation-matrix visualisation.
+
+        Parameters
+        ----------
+        matrix     : 2-D sequence (list of lists, ndarray, DataFrame)
+                     whose values are mapped to colours.
+        labels     : Row / column labels.  If omitted, integer indices are used.
+        color_low  : Hex colour for the lowest value (default cool blue).
+        color_high : Hex colour for the highest value (default warm red).
+        label      : Legend / title label.
+        """
+        # Coerce to nested list of plain Python floats
+        if hasattr(matrix, "values"):     # pandas DataFrame
+            mat_list = matrix.values.tolist()
+        elif hasattr(matrix, "tolist"):   # numpy ndarray
+            mat_list = matrix.tolist()
+        else:
+            mat_list = [_to_list(row) for row in matrix]
+
+        n = len(mat_list)
+        if labels is None:
+            row_labels = [str(i) for i in range(n)]
+        else:
+            row_labels = [str(l) for l in labels]
+
+        self._layers.append({
+            "type":       "heatmap",
+            "matrix":     mat_list,
+            "labels":     row_labels,
+            "color_low":  color_low,
+            "color_high": color_high,
+            "label":      label,
+        })
+        return self
+
+    def pie(
+        self,
+        labels: Any,
+        values: Any,
+        label: str = "",
+    ) -> "Panel":
+        """Add a pie chart.
+
+        Parameters
+        ----------
+        labels : Sequence of slice-label strings.
+        values : Sequence of numeric slice sizes (must be the same length).
+        label  : Overall chart label / legend entry.
+        """
+        self._layers.append({
+            "type":   "pie",
+            "labels": [str(s) for s in _to_list(labels)],
+            "values": [float(v) for v in _to_list(values)],
+            "label":  label,
+        })
+        return self
+
     # ── Serialisation ─────────────────────────────────────────────────────
 
     def to_dict(self) -> dict:
@@ -417,7 +660,7 @@ class Panel:
 # ---------------------------------------------------------------------------
 
 class Chart:
-    """Fluent canvas chart builder for Aurora ML Builder custom node scripts.
+    """Fluent canvas chart builder for FlowLabML custom node scripts.
 
     **Single chart** (default, ``rows=1, cols=1``)::
 
@@ -614,6 +857,26 @@ class Chart:
     def error_bar(self, x, y, y_err, **kwargs) -> "Chart":
         """Add error bars to the default panel."""
         self.subplot(0, 0).error_bar(x, y, y_err, **kwargs)
+        return self
+
+    def histogram(self, data, bins: int = 30, **kwargs) -> "Chart":
+        """Add a histogram to the default panel (single-chart shortcut)."""
+        self.subplot(0, 0).histogram(data, bins=bins, **kwargs)
+        return self
+
+    def box(self, data, **kwargs) -> "Chart":
+        """Add a box plot to the default panel (single-chart shortcut)."""
+        self.subplot(0, 0).box(data, **kwargs)
+        return self
+
+    def heatmap(self, matrix, labels=None, **kwargs) -> "Chart":
+        """Add a heatmap to the default panel (single-chart shortcut)."""
+        self.subplot(0, 0).heatmap(matrix, labels=labels, **kwargs)
+        return self
+
+    def pie(self, labels, values, **kwargs) -> "Chart":
+        """Add a pie chart to the default panel (single-chart shortcut)."""
+        self.subplot(0, 0).pie(labels, values, **kwargs)
         return self
 
     # ── Serialisation ─────────────────────────────────────────────────────

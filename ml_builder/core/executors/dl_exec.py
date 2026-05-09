@@ -206,7 +206,7 @@ class DlExecMixin:
                 raise ValueError(
                     f"Deep Learning (MLP) requires all features to be numeric. "
                     f"Non-numeric columns: {non_target_object_cols}. "
-                    f"Use 'Categorical Feature Encoding' or 'Drop Columns'."
+                    f"Use 'Category Encoder' or 'Drop Columns'."
                 )
 
         # CNN path: require image data (path column or image_mode payload)
@@ -945,7 +945,7 @@ class DlExecMixin:
                 if object_cols:
                     raise ValueError(
                         f"Cannot convert data to tensors: columns {object_cols} still have object (string) dtype. "
-                        "Please use 'Categorical Feature Encoding' node to encode ALL categorical columns, "
+                        "Please use 'Category Encoder' node to encode ALL categorical columns, "
                         "or use 'Drop Columns' to remove non-numeric columns before training."
                     )
             # Try to convert to numeric, filling NaN for failures
@@ -954,7 +954,7 @@ class DlExecMixin:
             except (ValueError, TypeError) as e:
                 raise ValueError(
                     f"Cannot convert training data to numeric format. "
-                    "Ensure all categorical columns are encoded using 'Categorical Feature Encoding' node. "
+                    "Ensure all categorical columns are encoded using 'Category Encoder' node. "
                     f"Original error: {e}"
                 ) from e
         

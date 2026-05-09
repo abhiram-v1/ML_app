@@ -35,10 +35,12 @@ class MemoryCacheLayer:
         self._dataset_cache_mb: float = 0.0
         self._dataset_cache_limit_mb: float = 512.0
 
-        # --- Execution Results Cache (per tab_id) ---
+        # --- Execution Results Cache (LRU, ~500MB) ---
         # Keeps port_values from completed pipeline runs so switching
         # back to a tab shows results instantly.
-        self._execution_cache: Dict[str, Dict] = {}
+        self._execution_cache: OrderedDict[str, Dict] = OrderedDict()
+        self._execution_cache_size: Dict[str, float] = {}  # tab_id -> MB
+        self._execution_cache_mb: float = 0.0
         self._execution_cache_limit_mb: float = 500.0
 
         # --- Stats ---
@@ -106,24 +108,61 @@ class MemoryCacheLayer:
 
     # ------------------------------------------------- Execution results cache
     def cache_execution_results(self, tab_id: str, port_values: Dict) -> None:
-        """Cache execution results for a tab.
+        """Cache execution results for a tab with LRU eviction.
 
         Args:
             tab_id: Unique tab identifier
             port_values: Dict of (node_id, port_name) -> value from executor
         """
+        # Estimate size: measure DataFrames precisely, ~1KB per anything else.
+        size_mb: float = 0.0
+        for v in port_values.values():
+            try:
+                if hasattr(v, 'memory_usage'):
+                    size_mb += v.memory_usage(deep=True).sum() / (1024 * 1024)
+                else:
+                    size_mb += 0.001
+            except Exception:
+                size_mb += 0.001
+
         with self._lock:
+            # Remove existing entry first to avoid double-counting its size.
+            if tab_id in self._execution_cache:
+                old_size = self._execution_cache_size.pop(tab_id, 0.0)
+                self._execution_cache.pop(tab_id)
+                self._execution_cache_mb -= old_size
+
+            # Evict LRU entries until we have room.
+            while (
+                self._execution_cache_mb + size_mb > self._execution_cache_limit_mb
+                and self._execution_cache
+            ):
+                evicted_id, _ = self._execution_cache.popitem(last=False)
+                evicted_size = self._execution_cache_size.pop(evicted_id, 0.0)
+                self._execution_cache_mb -= evicted_size
+                logger.debug(
+                    "Evicted execution cache for tab '%s' (%.1fMB)", evicted_id, evicted_size
+                )
+
             self._execution_cache[tab_id] = port_values
+            self._execution_cache_size[tab_id] = size_mb
+            self._execution_cache_mb += size_mb
 
     def get_execution_results(self, tab_id: str) -> Optional[Dict]:
-        """Get cached execution results for a tab."""
+        """Get cached execution results for a tab, promoting it to most-recently-used."""
         with self._lock:
-            return self._execution_cache.get(tab_id)
+            if tab_id in self._execution_cache:
+                self._execution_cache.move_to_end(tab_id)
+                return self._execution_cache[tab_id]
+            return None
 
     def clear_execution_results(self, tab_id: str) -> None:
         """Clear cached execution results for a tab."""
         with self._lock:
-            self._execution_cache.pop(tab_id, None)
+            if tab_id in self._execution_cache:
+                size = self._execution_cache_size.pop(tab_id, 0.0)
+                self._execution_cache_mb -= size
+                self._execution_cache.pop(tab_id)
 
     # ----------------------------------------------------------- Memory stats
     def get_memory_stats(self) -> Dict[str, Any]:
@@ -133,19 +172,17 @@ class MemoryCacheLayer:
                 "dataset_cache_mb": self._dataset_cache_mb,
                 "dataset_cache_count": len(self._dataset_cache),
                 "dataset_cache_limit_mb": self._dataset_cache_limit_mb,
+                "execution_cache_mb": self._execution_cache_mb,
                 "execution_cache_count": len(self._execution_cache),
+                "execution_cache_limit_mb": self._execution_cache_limit_mb,
                 "cache_hits": self._cache_hits,
                 "cache_misses": self._cache_misses,
             }
 
     def get_total_usage_mb(self) -> float:
-        """Estimate total cache memory usage in MB."""
+        """Return total tracked cache memory usage in MB."""
         with self._lock:
-            total = self._dataset_cache_mb
-            # Rough estimate for execution cache
-            for port_values in self._execution_cache.values():
-                total += len(port_values) * 0.01  # ~10KB per entry rough estimate
-            return total
+            return self._dataset_cache_mb + self._execution_cache_mb
 
     # ---------------------------------------------------- Memory pressure
     def apply_memory_pressure(self, level: int = 1) -> None:
@@ -171,12 +208,16 @@ class MemoryCacheLayer:
 
             if level >= 2:
                 self._execution_cache.clear()
+                self._execution_cache_size.clear()
+                self._execution_cache_mb = 0.0
                 logger.info("Memory pressure level %d: cleared execution cache", level)
 
             if level >= 3:
                 self._dataset_cache.clear()
-                self._dataset_cache_mb = 0
+                self._dataset_cache_mb = 0.0
                 self._execution_cache.clear()
+                self._execution_cache_size.clear()
+                self._execution_cache_mb = 0.0
                 logger.info("Memory pressure level %d: cleared all caches", level)
 
 

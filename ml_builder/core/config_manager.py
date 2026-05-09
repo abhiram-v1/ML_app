@@ -19,7 +19,7 @@ def get_global_config_manager() -> Optional["ConfigManager"]:
 
 class ConfigManager:
     def __init__(self) -> None:
-        self.config_dir = Path.home() / ".aurora_ml"
+        self.config_dir = Path.home() / ".ml_node_app"
         self.config_file = self.config_dir / "config.json"
         self._config: Dict[str, Any] = {}
         self._last_compute_device: Optional[str] = None  # runtime only; not persisted

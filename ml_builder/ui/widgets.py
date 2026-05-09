@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import copy
 import json
@@ -120,6 +120,44 @@ class _AutoResizeList(QListWidget):
             QScrollBar::sub-line:vertical {
                 height: 0;
             }
+        """)
+
+    def apply_theme(self, colors) -> None:
+        self.setStyleSheet(f"""
+            QListWidget {{
+                background-color: {colors.background_primary};
+                border: none;
+                color: {colors.text_secondary};
+                font-size: 12px;
+                outline: none;
+            }}
+            QListWidget::item {{
+                padding: 0px;
+                border-radius: 4px;
+            }}
+            QListWidget::item:selected {{
+                background-color: {colors.accent_active};
+            }}
+            QListWidget::item:hover:!selected {{
+                background-color: {colors.background_hover};
+            }}
+            QScrollBar:vertical {{
+                background: {colors.background_primary};
+                width: 5px;
+                margin: 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background: {colors.border_medium};
+                border-radius: 2px;
+                min-height: 20px;
+            }}
+            QScrollBar::handle:vertical:hover {{
+                background: {colors.text_disabled};
+            }}
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {{
+                height: 0;
+            }}
         """)
 
     # ------------------------------------------------------------------
@@ -248,6 +286,30 @@ class CollapsibleSection(QWidget):
 
         self._content.setVisible(expanded)
 
+    def apply_theme(self, colors) -> None:
+        self._theme_colors = colors
+        self.setStyleSheet(f"background-color: {colors.background_primary};")
+        self._content.setStyleSheet(f"background-color: {colors.background_primary};")
+        self._header_btn.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {colors.background_secondary};
+                border: none;
+                border-bottom: 1px solid {colors.border_light};
+                text-align: left;
+                padding: 8px 12px;
+                font-weight: 600;
+                font-size: 11px;
+                letter-spacing: 0.4px;
+                color: {colors.text_secondary};
+            }}
+            QPushButton:hover {{
+                background-color: {colors.background_hover};
+                color: {colors.text_primary};
+            }}
+        """)
+        for child in self.findChildren(_AutoResizeList):
+            child.apply_theme(colors)
+
     def _update_header_text(self, title: str) -> None:
         arrow = "▼" if self._expanded else "▶"
         self._header_btn.setText(f"  {arrow}  {title}")
@@ -274,6 +336,7 @@ class SavedModelsPanel(CollapsibleSection):
     def __init__(self, model_store: Any) -> None:
         super().__init__("Saved Models", expanded=False)
         self.model_store = model_store
+        self._theme_colors = None
 
         self.list_widget = SavedModelListWidget()
         self.list_widget.itemDoubleClicked.connect(self._handle_double_click)
@@ -313,7 +376,7 @@ class SavedModelsPanel(CollapsibleSection):
                 self.list_widget.addItem(item)
                 self.list_widget.setItemWidget(
                     item,
-                    _make_panel_item_widget(meta.name, sub),
+                    _make_panel_item_widget(meta.name, sub, colors=self._theme_colors),
                 )
         except Exception:  # noqa: BLE001
             pass
@@ -395,6 +458,7 @@ class SavedChartsPanel(CollapsibleSection):
     def __init__(self, chart_store: Any) -> None:
         super().__init__("Saved Charts", expanded=False)
         self.chart_store = chart_store
+        self._theme_colors = None
 
         self.list_widget = SavedChartListWidget()
         self.list_widget.itemDoubleClicked.connect(self._handle_double_click)
@@ -477,7 +541,7 @@ _INTENT_COLORS = {
 }
 
 
-def _make_panel_item_widget(primary: str, secondary: str, badge: str = "") -> QWidget:
+def _make_panel_item_widget(primary: str, secondary: str, badge: str = "", colors=None) -> QWidget:
     """Two-line item widget for the Explorer panel lists.
 
     primary:   name / title line  (white-ish, 12 px)
@@ -486,6 +550,9 @@ def _make_panel_item_widget(primary: str, secondary: str, badge: str = "") -> QW
     """
     root = QWidget()
     root.setStyleSheet("background: transparent;")
+    if colors is None:
+        from .themes import get_default_theme
+        colors = get_default_theme().colors
     vlay = QVBoxLayout(root)
     vlay.setContentsMargins(8, 6, 8, 5)
     vlay.setSpacing(2)
@@ -497,7 +564,7 @@ def _make_panel_item_widget(primary: str, secondary: str, badge: str = "") -> QW
 
     name_lbl = QLabel(primary)
     name_lbl.setStyleSheet(
-        "color: #d4d4d4; font-size: 12px; font-weight: 500; background: transparent;"
+        f"color: {colors.text_primary}; font-size: 12px; font-weight: 500; background: transparent;"
     )
     name_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
     top.addWidget(name_lbl, 1)
@@ -517,7 +584,7 @@ def _make_panel_item_widget(primary: str, secondary: str, badge: str = "") -> QW
     # ── bottom row: metadata ─────────────────────────────────────────────────
     sub_lbl = QLabel(secondary)
     sub_lbl.setStyleSheet(
-        "color: #5a5a5a; font-size: 10px; background: transparent;"
+        f"color: {colors.text_disabled}; font-size: 10px; background: transparent;"
     )
     sub_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
     vlay.addWidget(sub_lbl)
@@ -533,6 +600,7 @@ class DatasetPanel(CollapsibleSection):
 
     def __init__(self) -> None:
         super().__init__("Datasets", expanded=True)
+        self._theme_colors = None
 
         self.list_widget = DatasetListWidget()
         self.list_widget.itemDoubleClicked.connect(self._handle_double_click)
@@ -632,7 +700,7 @@ class DatasetPanel(CollapsibleSection):
             self.list_widget.addItem(item)
             self.list_widget.setItemWidget(
                 item,
-                _make_panel_item_widget(ref.name, ref.shape_text, badge=intent),
+                _make_panel_item_widget(ref.name, ref.shape_text, badge=intent, colors=self._theme_colors),
             )
             if current_id == ref.dataset_id:
                 self.list_widget.setCurrentItem(item)
@@ -686,8 +754,9 @@ class ColumnListWidget(QListWidget):
         self._dataset_id: Optional[str] = None
         self._all_columns: list[str] = []
         self._dtypes: dict[str, str] = {}
-        # Local scroll within capped height — global scroll handled by the outer QScrollArea
-        self.setMaximumHeight(260)
+        # Expand to fill available space; internal scrollbar handles overflow
+        self.setMinimumHeight(80)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setStyleSheet("""
@@ -1412,12 +1481,17 @@ class _DatasetMeta:
     def __init__(self, ref: DatasetRef) -> None:
         self.dataset_id: str = ref.dataset_id
         self.name: str = ref.name
-        self.columns: list[str] = list(ref.dataframe.columns)
-        self.dtypes: dict[str, str] = {
-            col: str(ref.dataframe[col].dtype) for col in ref.dataframe.columns
-        }
-        self.row_count: int = len(ref.dataframe.index)
-        self.col_count: int = len(ref.dataframe.columns)
+        df = ref.dataframe
+        if df is None:
+            self.columns: list[str] = []
+            self.dtypes: dict[str, str] = {}
+            self.row_count: int = 0
+            self.col_count: int = 0
+        else:
+            self.columns = list(df.columns)
+            self.dtypes = {col: str(df[col].dtype) for col in df.columns}
+            self.row_count = len(df.index)
+            self.col_count = len(df.columns)
         self.target_column: Optional[str] = getattr(ref, "target_column", None)
         self.problem_type: Optional[str] = getattr(ref, "problem_type", None)
         self.intent_label: Optional[str] = getattr(ref, "intent_label", None)
@@ -1663,7 +1737,7 @@ class DataInspector(QWidget):
 
         feat_body = QWidget()
         feat_body.setStyleSheet("background-color: #1e1e1e;")
-        feat_body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        feat_body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         feat_body_layout = QVBoxLayout(feat_body)
         feat_body_layout.setContentsMargins(8, 6, 8, 6)
         feat_body_layout.setSpacing(6)
@@ -1699,15 +1773,12 @@ class DataInspector(QWidget):
         legend.setStyleSheet("font-size: 10px; color: #4a4a4a; background: transparent; padding: 0px 2px;")
         feat_body_layout.addWidget(legend)
 
-        # Column list — local scroll (capped height) + global scroll via left_scroll
+        # Column list — expands to fill remaining space; its own scrollbar handles overflow
         self.column_list = ColumnListWidget()
         self.column_list.setEnabled(False)
-        feat_body_layout.addWidget(self.column_list)
+        feat_body_layout.addWidget(self.column_list, 1)  # stretch=1 so it fills feat_body
 
-        left_layout.addWidget(feat_body)
-
-        # stretch absorbs leftover space so sections stay compact when content is short
-        left_layout.addStretch(1)
+        left_layout.addWidget(feat_body, 1)  # stretch=1 so features fill remaining left panel
 
         # Keep old text areas for backward compatibility (hidden by default)
         self.imbalance_summary = QTextEdit()
@@ -1719,7 +1790,9 @@ class DataInspector(QWidget):
         self.missing_summary.hide()
 
         left_scroll.setWidget(left_container)
+        left_scroll.setMinimumWidth(220)
         splitter.addWidget(left_scroll)
+        splitter.setStretchFactor(0, 1)  # left panel gets reasonable share
 
         self.preview_table = QTableView()
         self.preview_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1765,6 +1838,7 @@ class DataInspector(QWidget):
 
         splitter.addWidget(self._preview_stack)
         splitter.setStretchFactor(1, 3)
+        splitter.setSizes([280, 700])  # sensible default: left panel 280px
 
         # Start on loading page (switches to content once update_datasets is called)
         self._stack.setCurrentIndex(0)
@@ -2684,6 +2758,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "log_scale": PropertyField("Log Scale", "false", ["true", "false"]),
         "cumulative": PropertyField("Cumulative", "false", ["true", "false"]),
         "color_palette": PropertyField("Color Palette", ""),
+        "data_sync": PropertyField("Sync Colors to Data", "false", ["true", "false"]),
         "title": PropertyField("Title", ""),
     },
     "scatter_plot": {
@@ -2691,8 +2766,6 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "y_column": PropertyField("Y Column", ""),
         "color_by": PropertyField("Color By Column", ""),
         "title": PropertyField("Graph Title", "Scatter Plot"),
-        "x_label": PropertyField("X Axis Label", ""),
-        "y_label": PropertyField("Y Axis Label", ""),
         "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
         "invert_y": PropertyField("Invert Y Axis", "false", ["true", "false"]),
         "swap_axes": PropertyField("Swap X and Y", "false", ["true", "false"]),
@@ -2755,6 +2828,8 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "group_by": PropertyField("Group By", ""),
         "title": PropertyField("Title", ""),
         "color_palette": PropertyField("Color Palette", ""),
+        "data_sync": PropertyField("Sync Colors to Data", "false", ["true", "false"]),
+        "color_metric": PropertyField("Color Metric", "median", ["median", "mean", "IQR", "min", "max", "range"]),
     },
     "roc_curve": {
         "show_auc": PropertyField("Show AUC", "true", ["true", "false"]),
@@ -2782,6 +2857,11 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "title": PropertyField("Title", ""),
         "point_color": PropertyField("Point Color", "#4ec9b0"),
     },
+    "render_plot": {
+        "tab_name": PropertyField("Tab Name", "Chart Renderer"),
+        "theme_color": PropertyField("Theme", "#252526"),
+        "show_grid": PropertyField("Show Grid", "false", ["true", "false"]),
+    },
     "line_plot": {
         "x_column": PropertyField("X Column", ""),
         "y_column": PropertyField("Y Column", ""),
@@ -2790,6 +2870,8 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "x_label": PropertyField("X Axis Label", ""),
         "y_label": PropertyField("Y Axis Label", ""),
         "color_palette": PropertyField("Color Palette", ""),
+        "data_sync": PropertyField("Sync Colors to Data", "false", ["true", "false"]),
+        "color_metric": PropertyField("Color Metric", "mean", ["mean", "max", "min", "range"]),
         "line_width": PropertyField("Line Width", "2"),
     },
     "get_variable": {
@@ -2850,10 +2932,10 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "right_on": PropertyField("Right DataFrame Key", ""),
     },
     "pivot": {
-        "index": PropertyField("Index Column", "", None, True),
-        "columns": PropertyField("Columns Column", "", None, True),
-        "values": PropertyField("Values Column (optional)", ""),
-        "aggfunc": PropertyField("Aggregation Function", "mean", ["mean", "sum", "count", "min", "max", "first", "last"]),
+        "index": PropertyField("Rows / Index", "", None, True, "column"),
+        "columns": PropertyField("New Columns From", "", None, True, "column"),
+        "values": PropertyField("Cell Values", "", None, True, "column"),
+        "aggfunc": PropertyField("Duplicate Handling", "mean", ["mean", "sum", "count", "min", "max", "first", "last"]),
     },
     # Phase 3: Advanced ML Operations
     "random_search": {

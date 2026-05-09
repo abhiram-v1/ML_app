@@ -57,7 +57,7 @@ class PipelineTab(QWidget):
     progress_update = Signal(int, int)
     save_model_requested = Signal()
     state_changed = Signal()
-    charts_ready = Signal(list)  # graph_ids from Render Node (for Chart Renderer tab)
+    charts_ready = Signal(dict)  # {render_node_id: [graph_ids]} from Render Nodes (for Chart Renderer tabs)
     # Proxy signals for view-dependent signals (forwarded when active)
     view_right_clicked = Signal(QPointF)
     view_node_drop_requested = Signal(str, dict, QPointF)
@@ -599,6 +599,13 @@ class PipelineTab(QWidget):
         elif self._dormant_graph_model is not None:
             return self._dormant_graph_model
         return None
+
+    def set_graph_model(self, graph_model) -> None:
+        """Set the tab graph without forcing UI activation."""
+        if self._lifecycle_state == TabLifecycleState.ACTIVE and self.node_scene:
+            self.node_scene.set_graph_model(graph_model)
+        else:
+            self._dormant_graph_model = graph_model
     
     def get_graph_dict(self) -> Optional[dict]:
         """Get graph as dict for serialization (works in any state)."""
@@ -1022,10 +1029,10 @@ class PipelineTab(QWidget):
                 def emit_charts_ready():
                     if gm is None:
                         return
-                    graph_ids = gm.get_last_render_graph_ids()
-                    if graph_ids:
-                        self.charts_ready.emit(graph_ids)
-                    gm.set_last_render_graph_ids([])
+                    per_node = gm.get_render_graph_ids_per_node()
+                    if per_node:
+                        self.charts_ready.emit(per_node)
+                    gm._last_render_graph_ids.clear()
                 QTimer.singleShot(0, emit_charts_ready)
         else:
             self.status_message.emit("Pipeline failed — see Debugging tab", False)
@@ -1352,7 +1359,7 @@ class PipelineTab(QWidget):
         from pathlib import Path
         
         try:
-            config_dir = Path.home() / ".aurora_ml"
+            config_dir = Path.home() / ".ml_node_app"
             rules_path = config_dir / "profiler_rules.json"
             
             profiler = DataProfiler(

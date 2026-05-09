@@ -1,5 +1,5 @@
 """
-ml_app  —  Aurora ML Builder user scripting library
+ml_app  —  FlowLabML user scripting library
 ====================================================
 Users import from this package inside their custom node scripts.
 
@@ -47,7 +47,7 @@ from .ui_components import (
 )
 from .decorator import node, NODE_METADATA_ATTR
 from .pipeline_api import new_pipeline, PipelineBlueprint
-from .chart import Chart
+from .chart import Chart, color_scale
 
 __all__ = [
     # Decorator
@@ -65,6 +65,7 @@ __all__ = [
     "is_ui_component",
     # Chart canvas API
     "Chart",
+    "color_scale",
     # Pipeline builder
     "new_pipeline",
     "PipelineBlueprint",

@@ -1642,6 +1642,10 @@ class ConnectionItem(QGraphicsPathItem):
             path.cubicTo(c1, c2, target_point)
             current_point = target_point
         
+        # prepareGeometryChange() MUST be called before setPath() so Qt
+        # invalidates (erases) the old wire region before drawing the new one.
+        # Without this, ghost trail lines appear when nodes are moved.
+        self.prepareGeometryChange()
         self.setPath(path)
     
     def shape(self) -> QPainterPath:
@@ -5187,7 +5191,7 @@ class NodeItem(QGraphicsItem):
                 _c = QColor(accent_hex); header_color = _c.darker(150)
             else:
                 # Tint the header with the category accent so it's visible
-                header_color = QColor("#3e3e42")
+                header_color = QColor(Colors.BACKGROUND_TERTIARY)
                 tint = QColor(accent_c); tint.setAlpha(55)
                 painter.fillRect(title_rect, header_color)
                 painter.fillRect(title_rect, tint)
@@ -5218,9 +5222,9 @@ class NodeItem(QGraphicsItem):
             border_c = _accent_dim
             border_w = 1
             if self.isSelected():
-                border_c = QColor("#4ec9b0"); border_w = 2
+                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = 2
             if is_paused:
-                border_c = QColor("#555555")
+                border_c = QColor(Colors.TEXT_DISABLED)
             elif self.instance.status == NodeStatus.RUNNING:
                 border_c = QColor(Colors.STATUS_RUNNING); border_w = 2
             elif self.instance.status == NodeStatus.SUCCESS:
@@ -5228,10 +5232,12 @@ class NodeItem(QGraphicsItem):
             elif self.instance.status == NodeStatus.ERROR:
                 border_c = QColor(Colors.STATUS_ERROR); border_w = 2
             elif self.instance.status == NodeStatus.SKIPPED:
-                border_c = QColor("#484848")
+                border_c = QColor(Colors.BORDER_LIGHT)
 
-            # Body
-            body_c = QColor("#242428") if not is_paused else QColor("#1e1e22")
+            # Body — use theme node background
+            body_c = QColor(Colors.NODE_BACKGROUND)
+            if is_paused:
+                body_c = body_c.darker(115)
             painter.setBrush(QBrush(body_c))
             painter.setPen(QPen(border_c, border_w))
             painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
@@ -5252,7 +5258,7 @@ class NodeItem(QGraphicsItem):
 
             # Selection outer ring
             if self.isSelected():
-                glow_c = QColor("#4ec9b0"); glow_c.setAlpha(80)
+                glow_c = QColor(Colors.NODE_BORDER_SELECTED); glow_c.setAlpha(80)
                 painter.setPen(QPen(glow_c, 1))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRoundedRect(rect.adjusted(-2, -2, 2, 2),
@@ -5287,7 +5293,10 @@ class NodeItem(QGraphicsItem):
             if self.isSelected():
                 border_c = border_c.lighter(140); border_w = 2
 
-            body_c = QColor("#16161b") if not is_paused else QColor("#131318")
+            # Body — neon uses a darker variant of the theme node background
+            body_c = QColor(Colors.NODE_BACKGROUND).darker(130)
+            if is_paused:
+                body_c = body_c.darker(110)
             painter.setBrush(QBrush(body_c))
             painter.setPen(QPen(border_c, border_w))
             painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
@@ -5317,21 +5326,24 @@ class NodeItem(QGraphicsItem):
             painter.setBrush(QBrush(QColor(0, 0, 0, 80)))
             painter.drawRoundedRect(rect.adjusted(0, 4, 0, 4), cr, cr)
 
-            # Body: subtle top-to-bottom gradient
+            # Body: subtle top-to-bottom gradient using theme node background
+            _base = QColor(Colors.NODE_BACKGROUND)
             body_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
             if is_paused:
-                body_grad.setColorAt(0, QColor("#252528"))
-                body_grad.setColorAt(1, QColor("#1e1e21"))
+                body_grad.setColorAt(0, _base.darker(110))
+                body_grad.setColorAt(1, _base.darker(125))
             else:
-                body_grad.setColorAt(0, QColor("#313138"))
-                body_grad.setColorAt(0.35, QColor("#29292f"))
-                body_grad.setColorAt(1, QColor("#232328"))
+                _top = _base.lighter(115)
+                _top.setAlpha(240)
+                body_grad.setColorAt(0, _top)
+                body_grad.setColorAt(0.35, _base)
+                body_grad.setColorAt(1, _base.darker(110))
 
             _accent_border = QColor(accent_c); _accent_border.setAlpha(110)
             border_c = _accent_border
             border_w = 1
             if self.isSelected():
-                border_c = QColor("#4ec9b0"); border_w = 1.5
+                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = 1.5
             if is_paused:
                 border_c = QColor(255, 255, 255, 10)
             elif self.instance.status == NodeStatus.RUNNING:
@@ -6060,7 +6072,7 @@ class NodeItem(QGraphicsItem):
                     
                     # Provide a default template if code is empty
                     if not code.strip():
-                        code = """# Aurora ML Builder - Custom Python Code
+                        code = """# FlowLabML - Custom Python Code
 # Available variables:
 #   df - The input DataFrame from previous node
 #   inputs - Dictionary of all connected inputs
@@ -6236,11 +6248,13 @@ class NodeGraphScene(QGraphicsScene):
     
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
         """Draw modern grid background - supports infinite scrolling like Unreal Blueprints.
-        
+
         Optimized with batch line drawing for better performance during panning.
         Respects performance mode to reduce CPU/GPU usage during training.
         """
-        super().drawBackground(painter, rect)
+        # Fill with the current theme background instead of using the cached brush,
+        # so theme changes are reflected immediately without restarting.
+        painter.fillRect(rect, QBrush(QColor(Colors.BACKGROUND_PRIMARY)))
         
         # Check user setting first - honour the "Show grid lines" toggle
         cm = get_global_config_manager()
@@ -7426,8 +7440,11 @@ class NodeGraphView(QGraphicsView):
 
     def __init__(self, scene: NodeGraphScene) -> None:
         super().__init__(scene)
-        # Use MinimalViewportUpdate for better performance during panning
-        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
+        # BoundingRectViewportUpdate: Qt repaints the union of old + new bounding
+        # rects for every dirty item, which correctly erases ghost trails when nodes
+        # or connection wires move. MinimalViewportUpdate only repaints the new rect
+        # and leaves the old painted region stale, causing the artifact lines.
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
         # Do NOT use CacheBackground — Qt caches the view's background brush (solid colour)
         # and skips calling NodeGraphScene.drawBackground, so the grid would never render.
         self.setCacheMode(QGraphicsView.CacheModeFlag.CacheNone)

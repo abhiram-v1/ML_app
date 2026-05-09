@@ -14,7 +14,7 @@ class DatasetRef:
     dataset_id: str
     name: str
     source_path: Path
-    dataframe: pd.DataFrame
+    dataframe: Optional[pd.DataFrame] = None
     target_column: Optional[str] = None
     problem_type: Optional[str] = None
     problem_source: str = "manual"
@@ -24,6 +24,8 @@ class DatasetRef:
 
     @property
     def shape_text(self) -> str:
+        if self.dataframe is None:
+            return "not loaded"
         rows, cols = self.dataframe.shape
         return f"{rows} rows × {cols} cols"
 
@@ -33,12 +35,17 @@ class DatasetManager:
 
     def __init__(self, config_dir: Optional[Path] = None) -> None:
         self._datasets: Dict[str, DatasetRef] = {}
-        self.config_dir = config_dir or Path.home() / ".aurora_ml"
+        self.config_dir = config_dir or Path.home() / ".ml_node_app"
         self.datasets_file = self.config_dir / "datasets.json"
+        # Deferred: call initialize() after the UI is shown to avoid
+        # blocking the main thread with pd.read_csv/json/excel on startup.
+
+    def initialize(self) -> None:
+        """Load saved datasets from disk. Called via QTimer.singleShot after UI appears."""
         self._load_saved_datasets()
 
     def _load_saved_datasets(self) -> None:
-        """Load saved dataset metadata and reload dataframes."""
+        """Load saved dataset metadata without reading dataframe contents."""
         if not self.datasets_file.exists():
             return
         
@@ -53,35 +60,22 @@ class DatasetManager:
                 if not source_path.exists():
                     continue
                 
-                try:
-                    # Reload the dataframe
-                    suffix = source_path.suffix.lower()
-                    if suffix == ".csv":
-                        df = pd.read_csv(source_path)
-                    elif suffix in {".json"}:
-                        df = pd.read_json(source_path)
-                    elif suffix in {".xls", ".xlsx"}:
-                        df = pd.read_excel(source_path)
-                    else:
-                        continue
-                    
-                    # Create DatasetRef with saved metadata
-                    ref = DatasetRef(
-                        dataset_id=dataset_info["dataset_id"],
-                        name=dataset_info.get("name", source_path.stem),
-                        source_path=source_path,
-                        dataframe=df,
-                        target_column=dataset_info.get("target_column"),
-                        problem_type=dataset_info.get("problem_type"),
-                        problem_source=dataset_info.get("problem_source", "manual"),
-                        analysis_warning=dataset_info.get("analysis_warning"),
-                        intent_label=dataset_info.get("intent_label"),
-                        archived=dataset_info.get("archived", False),
-                    )
-                    self._datasets[ref.dataset_id] = ref
-                except Exception:  # noqa: BLE001
-                    # Skip datasets that can't be loaded
+                if source_path.suffix.lower() not in {".csv", ".json", ".xls", ".xlsx"}:
                     continue
+
+                ref = DatasetRef(
+                    dataset_id=dataset_info["dataset_id"],
+                    name=dataset_info.get("name", source_path.stem),
+                    source_path=source_path,
+                    dataframe=None,
+                    target_column=dataset_info.get("target_column"),
+                    problem_type=dataset_info.get("problem_type"),
+                    problem_source=dataset_info.get("problem_source", "manual"),
+                    analysis_warning=dataset_info.get("analysis_warning"),
+                    intent_label=dataset_info.get("intent_label"),
+                    archived=dataset_info.get("archived", False),
+                )
+                self._datasets[ref.dataset_id] = ref
         except (json.JSONDecodeError, OSError, KeyError):
             # If loading fails, start with empty datasets
             pass
@@ -116,15 +110,7 @@ class DatasetManager:
 
     def load_dataset(self, file_path: Path) -> DatasetRef:
         dataset_id = uuid.uuid4().hex
-        suffix = file_path.suffix.lower()
-        if suffix == ".csv":
-            df = pd.read_csv(file_path)
-        elif suffix in {".json"}:
-            df = pd.read_json(file_path)
-        elif suffix in {".xls", ".xlsx"}:
-            df = pd.read_excel(file_path)
-        else:
-            raise ValueError(f"Unsupported dataset type: {suffix}")
+        df = self._load_dataframe(file_path)
 
         # No auto-detection of target or problem type
         target_column = None
@@ -144,6 +130,21 @@ class DatasetManager:
         )
         self._datasets[dataset_id] = ref
         self._save_datasets_metadata()
+        return ref
+
+    def _load_dataframe(self, source_path: Path) -> pd.DataFrame:
+        suffix = source_path.suffix.lower()
+        if suffix == ".csv":
+            return pd.read_csv(source_path)
+        if suffix in {".json"}:
+            return pd.read_json(source_path)
+        if suffix in {".xls", ".xlsx"}:
+            return pd.read_excel(source_path)
+        raise ValueError(f"Unsupported dataset type: {suffix}")
+
+    def _ensure_loaded(self, ref: DatasetRef) -> DatasetRef:
+        if ref.dataframe is None:
+            ref.dataframe = self._load_dataframe(ref.source_path)
         return ref
 
     def set_dataset_intent(self, dataset_id: str, intent_label: Optional[str]) -> bool:
@@ -178,7 +179,13 @@ class DatasetManager:
             self._save_datasets_metadata()
 
     def get_dataset(self, dataset_id: str) -> Optional[DatasetRef]:
-        return self._datasets.get(dataset_id)
+        ref = self._datasets.get(dataset_id)
+        if ref is None:
+            return None
+        try:
+            return self._ensure_loaded(ref)
+        except Exception:
+            return None
     
     def remove_dataset(self, dataset_id: str) -> None:
         """Remove a dataset from the manager."""
@@ -187,7 +194,7 @@ class DatasetManager:
             self._save_datasets_metadata()
 
     def set_target_column(self, dataset_id: str, column_name: str) -> None:
-        ref = self._datasets.get(dataset_id)
+        ref = self.get_dataset(dataset_id)
         if ref is None:
             raise ValueError("Dataset not found")
         if column_name not in ref.dataframe.columns:
@@ -196,7 +203,7 @@ class DatasetManager:
         self._save_datasets_metadata()
 
     def set_problem_type(self, dataset_id: str, problem_type: Optional[str], source: str = "manual") -> None:
-        ref = self._datasets.get(dataset_id)
+        ref = self.get_dataset(dataset_id)
         if ref is None:
             raise ValueError("Dataset not found")
         ref.problem_type = problem_type
@@ -208,7 +215,7 @@ class DatasetManager:
         Analyze and detect the problem type (classification vs regression) for a dataset.
         This is now purely manual/helper and not called automatically.
         """
-        ref = self._datasets.get(dataset_id)
+        ref = self.get_dataset(dataset_id)
         if ref is None or not ref.target_column:
             warning = "Please select a target column."
             return None, warning
@@ -251,7 +258,7 @@ class DatasetManager:
         Get a list of potential target candidates for a dataset.
         Now returns simple candidates based on column names/types.
         """
-        ref = self._datasets.get(dataset_id)
+        ref = self.get_dataset(dataset_id)
         if not ref:
             return []
         

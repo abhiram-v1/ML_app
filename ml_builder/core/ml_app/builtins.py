@@ -2,16 +2,17 @@
 ml_app.builtins
 ---------------
 Convenience proxy functions that node scripts can call to interact with
-the Aurora ML Builder runtime (chart store, model store, etc.) without
+the FlowLabML runtime (model store, variable store, pipeline builder) without
 importing internal modules directly.
 
 These are injected into the execution namespace automatically.
 
-Visualisation helpers
-~~~~~~~~~~~~~~~~~~~~~
-``scatter_plot``, ``line_plot``, ``histogram``, ``bar_chart``,
-``heatmap``, ``box_plot``, ``pie_chart`` — emit a chart to the
-Visualisation tab from inside a node's body.
+Visualisation
+~~~~~~~~~~~~~
+Visualisation is now done via the ``Chart`` API (see ``ml_app.chart``).
+The old one-liner helpers (``scatter_plot``, ``histogram``, etc.) have been
+removed. Use ``from ml_app import Chart`` and build charts via the fluent
+layer API instead.
 
 Pipeline builder
 ~~~~~~~~~~~~~~~~
@@ -68,238 +69,13 @@ def _emit_plot_spec(spec: dict) -> None:
         pass
 
 
-# ---------------------------------------------------------------------------
-# Scatter / line / histogram (original helpers)
-# ---------------------------------------------------------------------------
-
-def scatter_plot(
-    df: "pd.DataFrame",
-    x: str,
-    y: str,
-    title: str = "",
-    color_col: str = "",
-) -> None:
-    """Emit a scatter plot to the Visualisation tab.
-
-    Parameters
-    ----------
-    df : DataFrame
-    x, y : column names for the axes.
-    title : optional chart title.
-    color_col : optional column used for point colour coding.
-    """
-    import pandas as _pd
-    if not isinstance(df, _pd.DataFrame) or x not in df.columns or y not in df.columns:
-        return
-    spec: dict = {
-        "plot_type": "scatter",
-        "title": title or f"{y} vs {x}",
-        "node_id": "__script__",
-        "x_column": x,
-        "y_column": y,
-        "color_column": color_col if color_col in df.columns else "",
-        "data": {
-            "x": df[x].tolist(),
-            "y": df[y].tolist(),
-        },
-    }
-    if color_col and color_col in df.columns:
-        spec["data"]["color"] = df[color_col].tolist()
-    _emit_plot_spec(spec)
-
-
-def line_plot(
-    df: "pd.DataFrame",
-    x: str,
-    y: str,
-    title: str = "",
-) -> None:
-    """Emit a line plot to the Visualisation tab."""
-    import pandas as _pd
-    if not isinstance(df, _pd.DataFrame) or x not in df.columns or y not in df.columns:
-        return
-    _emit_plot_spec({
-        "plot_type": "line",
-        "title": title or str(y),
-        "node_id": "__script__",
-        "x_column": x,
-        "y_column": y,
-        "data": {"x": df[x].tolist(), "y": df[y].tolist()},
-    })
-
-
-def histogram(
-    df: "pd.DataFrame",
-    column: str,
-    bins: int = 30,
-    title: str = "",
-) -> None:
-    """Emit a histogram to the Visualisation tab."""
-    import pandas as _pd
-    import numpy as _np
-    if not isinstance(df, _pd.DataFrame) or column not in df.columns:
-        return
-    counts, edges = _np.histogram(df[column].dropna(), bins=bins)
-    _emit_plot_spec({
-        "plot_type": "histogram",
-        "title": title or f"Distribution of {column}",
-        "node_id": "__script__",
-        "column": column,
-        "bins": bins,
-        "data": {"bin_edges": edges.tolist(), "counts": counts.tolist()},
-    })
-
-
-# ---------------------------------------------------------------------------
-# New visualisation helpers
-# ---------------------------------------------------------------------------
-
-def bar_chart(
-    df: "pd.DataFrame",
-    x: str,
-    y: str,
-    title: str = "",
-    color_col: str = "",
-    horizontal: bool = False,
-) -> None:
-    """Emit a bar chart to the Visualisation tab.
-
-    Parameters
-    ----------
-    df : DataFrame
-    x : category column (x-axis labels).
-    y : value column (bar heights).
-    title : optional chart title.
-    color_col : optional column for bar colour grouping.
-    horizontal : if True, draw horizontal bars.
-    """
-    import pandas as _pd
-    if not isinstance(df, _pd.DataFrame) or x not in df.columns or y not in df.columns:
-        return
-    spec: dict = {
-        "plot_type": "bar",
-        "title": title or f"{y} by {x}",
-        "node_id": "__script__",
-        "x_column": x,
-        "y_column": y,
-        "horizontal": horizontal,
-        "data": {
-            "x": df[x].tolist(),
-            "y": df[y].tolist(),
-        },
-    }
-    if color_col and color_col in df.columns:
-        spec["color_column"] = color_col
-        spec["data"]["color"] = df[color_col].tolist()
-    _emit_plot_spec(spec)
-
-
-def heatmap(
-    df: "pd.DataFrame",
-    columns: Optional[List[str]] = None,
-    title: str = "",
-) -> None:
-    """Emit a correlation heatmap to the Visualisation tab.
-
-    Parameters
-    ----------
-    df : DataFrame
-    columns : subset of numeric columns to correlate. Defaults to all numeric.
-    title : optional chart title.
-    """
-    import pandas as _pd
-    if not isinstance(df, _pd.DataFrame):
-        return
-    numeric_df = df[columns].select_dtypes(include="number") if columns else df.select_dtypes(include="number")
-    if numeric_df.empty:
-        return
-    corr = numeric_df.corr()
-    _emit_plot_spec({
-        "plot_type": "correlation_matrix",
-        "title": title or "Correlation Heatmap",
-        "node_id": "__script__",
-        "columns": list(corr.columns),
-        "data": {
-            "matrix": corr.values.tolist(),
-            "labels": list(corr.columns),
-        },
-    })
-
-
-def box_plot(
-    df: "pd.DataFrame",
-    column: str,
-    group_by: str = "",
-    title: str = "",
-) -> None:
-    """Emit a box plot to the Visualisation tab.
-
-    Parameters
-    ----------
-    df : DataFrame
-    column : numeric column to plot the distribution of.
-    group_by : optional categorical column to split boxes by.
-    title : optional chart title.
-    """
-    import pandas as _pd
-    if not isinstance(df, _pd.DataFrame) or column not in df.columns:
-        return
-    spec: dict = {
-        "plot_type": "box",
-        "title": title or f"Distribution of {column}",
-        "node_id": "__script__",
-        "column": column,
-        "group_by": group_by if group_by in df.columns else "",
-    }
-    if group_by and group_by in df.columns:
-        groups: dict = {}
-        for grp, sub in df.groupby(group_by):
-            groups[str(grp)] = sub[column].dropna().tolist()
-        spec["data"] = {"groups": groups}
-    else:
-        spec["data"] = {"values": df[column].dropna().tolist()}
-    _emit_plot_spec(spec)
-
-
-def pie_chart(
-    df: "pd.DataFrame",
-    labels_col: str,
-    values_col: str,
-    title: str = "",
-) -> None:
-    """Emit a pie / donut chart to the Visualisation tab.
-
-    Parameters
-    ----------
-    df : DataFrame
-    labels_col : column with slice labels.
-    values_col : numeric column with slice sizes.
-    title : optional chart title.
-    """
-    import pandas as _pd
-    if not isinstance(df, _pd.DataFrame):
-        return
-    if labels_col not in df.columns or values_col not in df.columns:
-        return
-    _emit_plot_spec({
-        "plot_type": "pie",
-        "title": title or f"{values_col} by {labels_col}",
-        "node_id": "__script__",
-        "labels_column": labels_col,
-        "values_column": values_col,
-        "data": {
-            "labels": df[labels_col].tolist(),
-            "values": df[values_col].tolist(),
-        },
-    })
-
 
 # ---------------------------------------------------------------------------
 # Model store helpers
 # ---------------------------------------------------------------------------
 
 def save_model(model: Any, name: str) -> None:
-    """Persist a trained model to the Aurora model store."""
+    """Persist a trained model to the FlowLabML model store."""
     try:
         from ml_builder.core.model_store import get_model_store
         get_model_store().save(name, model)
@@ -308,7 +84,7 @@ def save_model(model: Any, name: str) -> None:
 
 
 def load_model(name: str) -> Optional[Any]:
-    """Load a previously saved model from the Aurora model store."""
+    """Load a previously saved model from the FlowLabML model store."""
     try:
         from ml_builder.core.model_store import get_model_store
         return get_model_store().load(name)
@@ -365,15 +141,6 @@ def new_pipeline(name: str = "New Pipeline"):
 # ---------------------------------------------------------------------------
 
 BUILTIN_PROXIES: dict = {
-    # Original plots
-    "scatter_plot": scatter_plot,
-    "line_plot": line_plot,
-    "histogram": histogram,
-    # New visualisation
-    "bar_chart": bar_chart,
-    "heatmap": heatmap,
-    "box_plot": box_plot,
-    "pie_chart": pie_chart,
     # Model store
     "save_model": save_model,
     "load_model": load_model,

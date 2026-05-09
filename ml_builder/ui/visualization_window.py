@@ -1449,7 +1449,7 @@ class StandaloneVisualizationWindow(QMainWindow):
     
     def __init__(self, graph_manager: GraphManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Aurora ML Visualizations")
+        self.setWindowTitle("FlowLabML Visualizations")
         self.setMinimumSize(1200, 800)
         self.resize(1600, 1000)
         

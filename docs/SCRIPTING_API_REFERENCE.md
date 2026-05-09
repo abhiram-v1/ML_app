@@ -1,6 +1,6 @@
-# Aurora ML Builder — Scripting API Reference
+# FlowLabML — Scripting API Reference
 
-This document covers everything you need to write custom node scripts in Aurora's **Scripting Tab**. It explains the full `ml_app` SDK: the `@node` decorator, every UI control, all visualisation helpers, the pipeline builder API, and the variable/model store. Read it top to bottom once, then use it as a reference.
+This document covers everything you need to write custom node scripts in The app's **Scripting Tab**. It explains the full `ml_app` SDK: the `@node` decorator, every UI control, all visualisation helpers, the pipeline builder API, and the variable/model store. Read it top to bottom once, then use it as a reference.
 
 ---
 
@@ -21,14 +21,7 @@ This document covers everything you need to write custom node scripts in Aurora'
    - [PalettePicker](#58-palettepicker)
 6. [Return Values — Output Ports](#6-return-values--output-ports)
 7. [Node Header Colour](#7-node-header-colour)
-8. [Visualisation Helpers](#8-visualisation-helpers)
-   - [scatter_plot](#81-scatter_plot)
-   - [line_plot](#82-line_plot)
-   - [histogram](#83-histogram)
-   - [bar_chart](#84-bar_chart)
-   - [heatmap](#85-heatmap-correlation)
-   - [box_plot](#86-box_plot)
-   - [pie_chart](#87-pie_chart)
+8. [Visualisation — `Chart` Layer Methods](#8-visualisation--chart-layer-methods)
 9. [Canvas Chart — `Chart` and `Panel`](#9-canvas-chart--chart-and-panel)
    - [Chart constructor](#91-chart-constructor)
    - [Layer methods](#92-layer-methods)
@@ -36,6 +29,7 @@ This document covers everything you need to write custom node scripts in Aurora'
    - [Subplot grids](#94-subplot-grids)
    - [Wiring to the Chart Renderer](#95-wiring-to-the-chart-renderer)
    - [Complete Chart examples](#96-complete-chart-examples)
+   - [Color Utilities — `color_scale()`](#97-color-utilities--color_scale)
 10. [Variable Store — Sharing Data Between Nodes](#10-variable-store--sharing-data-between-nodes)
 11. [Model Store — Saving and Loading Models](#11-model-store--saving-and-loading-models)
 12. [Pipeline Builder API — Creating Tabs from Code](#12-pipeline-builder-api--creating-tabs-from-code)
@@ -48,7 +42,7 @@ This document covers everything you need to write custom node scripts in Aurora'
 
 ## 1. How the Scripting Tab Works
 
-Aurora's Scripting Tab is an in-app Python editor. When you open it (via double-clicking a **Custom Node** on the canvas, or via **Window → New Script**), you write Python code that the engine parses and executes.
+The app's Scripting Tab is an in-app Python editor. When you open it (via double-clicking a **Custom Node** on the canvas, or via **Window → New Script**), you write Python code that the engine parses and executes.
 
 ### Two modes of operation
 
@@ -644,209 +638,30 @@ Right-click the swatch button to open a full colour picker dialog for any colour
 
 ---
 
-## 8. Visualisation Helpers
+## 8. Visualisation — `Chart` Layer Methods
 
-These functions are available **without any import** inside any `@node` script. Call them inside the function body to emit a chart to the Visualisation tab. They do nothing if no graph manager is active (e.g. when parsing only, not executing).
+> **The old one-liner helpers (`scatter_plot`, `line_plot`, `histogram`, `bar_chart`, `heatmap`, `box_plot`, `pie_chart`) have been removed.**
+> They were redundant with the `Chart` API (Section 9), which covers every plot type those helpers offered — plus subplots, mixed layers, annotations, and full Chart Renderer integration.
 
-> **Need more than a single fixed chart?** See **[Section 9 — Canvas Chart](#9-canvas-chart--chart-and-panel)** for the full-featured `Chart` API: mixed layer types, subplot grids, reference lines, error bars, and annotations — all wired directly to the Chart Renderer node.
+All visualisation is now done through the **`Chart`** object. See **[Section 9](#9-canvas-chart--chart-and-panel)** for the complete reference.
 
-### 8.1 `scatter_plot`
+### Quick migration
 
-```python
-scatter_plot(df, x, y, title="", color_col="")
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `df` | `DataFrame` | Source data |
-| `x` | `str` | Column name for the horizontal axis |
-| `y` | `str` | Column name for the vertical axis |
-| `title` | `str` | Chart title. Defaults to `"{y} vs {x}"` |
-| `color_col` | `str` | Optional column to colour-code the points |
-
-```python
-@node(name="Scatter", category="Visualisation")
-def my_scatter(df, x_col: FeatureSelect(label="X"), y_col: FeatureSelect(label="Y")):
-    scatter_plot(df, x=x_col, y=y_col, title="My Scatter Plot")
-    return df
-```
-
----
-
-### 8.2 `line_plot`
-
-```python
-line_plot(df, x, y, title="")
-```
-
-```python
-@node(name="Trend Line", category="Visualisation")
-def trend(df, x_col: FeatureSelect(label="X (time)"), y_col: FeatureSelect(label="Y (value)")):
-    line_plot(df, x=x_col, y=y_col, title=f"{y_col} over time")
-    return df
-```
-
----
-
-### 8.3 `histogram`
-
-```python
-histogram(df, column, bins=30, title="")
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `column` | `str` | Numeric column to plot |
-| `bins` | `int` | Number of histogram bins. Default: 30 |
-
-```python
-@node(name="Distribution", category="Visualisation")
-def distribution(df,
-                 col: FeatureSelect(),
-                 n_bins: SpinBox(min=5, max=200, default=30, label="Bins")):
-    histogram(df, column=col, bins=n_bins)
-    return df
-```
-
----
-
-### 8.4 `bar_chart`
-
-```python
-bar_chart(df, x, y, title="", color_col="", horizontal=False)
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `x` | `str` | Category column (bar labels) |
-| `y` | `str` | Numeric column (bar heights) |
-| `color_col` | `str` | Optional column for grouped colour |
-| `horizontal` | `bool` | `True` to draw horizontal bars |
-
-```python
-@node(name="Bar Chart", category="Visualisation")
-def bar(df,
-        category: FeatureSelect(label="Category"),
-        value:    FeatureSelect(label="Value"),
-        horiz:    Toggle(default=False, label="Horizontal")):
-    bar_chart(df, x=category, y=value, horizontal=horiz, title=f"{value} by {category}")
-    return df
-```
-
----
-
-### 8.5 `heatmap` (correlation)
-
-```python
-heatmap(df, columns=None, title="")
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `columns` | `list[str]` or `None` | Subset of numeric columns. `None` = all numeric columns |
-
-Produces a correlation matrix heatmap.
-
-```python
-@node(name="Correlation Map", category="Visualisation")
-def corr_map(df):
-    heatmap(df, title="Feature Correlations")
-    return df
-```
-
-Subset to specific columns:
-
-```python
-@node(name="Subset Heatmap", category="Visualisation")
-def subset_heatmap(df, cols: FeatureSelect(multi=True, label="Columns")):
-    col_list = [c.strip() for c in cols.split(",") if c.strip()]
-    heatmap(df, columns=col_list or None, title="Correlation")
-    return df
-```
-
----
-
-### 8.6 `box_plot`
-
-```python
-box_plot(df, column, group_by="", title="")
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `column` | `str` | Numeric column whose distribution to show |
-| `group_by` | `str` | Optional categorical column to split boxes |
-
-```python
-@node(name="Box Plot", category="Visualisation")
-def box(df,
-        value: FeatureSelect(label="Value Column"),
-        group: FeatureSelect(label="Group By (optional)")):
-    box_plot(df, column=value, group_by=group, title=f"Distribution of {value}")
-    return df
-```
-
----
-
-### 8.7 `pie_chart`
-
-```python
-pie_chart(df, labels_col, values_col, title="")
-```
-
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `labels_col` | `str` | Column with slice labels |
-| `values_col` | `str` | Numeric column with slice sizes |
-
-```python
-@node(name="Pie Chart", category="Visualisation")
-def pie(df,
-        label_col: FeatureSelect(label="Labels"),
-        value_col: FeatureSelect(label="Values")):
-    # Aggregate first if needed
-    agg = df.groupby(label_col)[value_col].sum().reset_index()
-    pie_chart(agg, labels_col=label_col, values_col=value_col, title="Share by Category")
-    return df
-```
-
----
-
-### Emitting multiple charts from one node
-
-You can call as many visualisation helpers as you like inside one function:
-
-```python
-@node(name="Full EDA", category="Visualisation", color="#1abc9c")
-def full_eda(df, target: FeatureSelect(label="Target Column")):
-    """Emit several charts at once for exploratory analysis."""
-    # Distribution of target
-    histogram(df, column=target, bins=40, title=f"Distribution of {target}")
-    # Correlation heatmap
-    heatmap(df, title="Feature Correlations")
-    # Scatter: first two numeric columns vs target
-    numeric_cols = df.select_dtypes(include="number").columns.tolist()
-    if len(numeric_cols) >= 2 and target in numeric_cols:
-        other = [c for c in numeric_cols if c != target]
-        scatter_plot(df, x=other[0], y=target, title=f"{other[0]} vs {target}")
-    return df
-```
+| Old helper | `Chart` equivalent |
+|---|---|
+| `scatter_plot(df, x, y)` | `c.scatter(df[x], df[y])` |
+| `line_plot(df, x, y)` | `c.line(df[x], df[y])` |
+| `histogram(df, col, bins=30)` | `c.histogram(df[col], bins=30)` |
+| `bar_chart(df, x, y)` | `c.bar(df[x], df[y])` |
+| `heatmap(df)` | `c.heatmap(df.select_dtypes('number').corr())` |
+| `box_plot(df, col)` | `c.box(df[col])` |
+| `pie_chart(df, labels_col, vals_col)` | `c.pie(df[labels_col], df[vals_col])` |
 
 ---
 
 ## 9. Canvas Chart — `Chart` and `Panel`
 
-The `Chart` class is a **full-featured canvas API** for building PyQtGraph visualisations directly in `@node` scripts. Unlike the Section 8 built-in helpers (which emit a single fixed chart type), `Chart` gives you a clean Python fluent interface to layer exactly what you need — then the engine routes the result through the **Chart Renderer** node on the canvas.
-
-### When to use `Chart` vs the built-in helpers
-
-| | Built-in helpers (`scatter_plot`, `histogram`, …) | `Chart` canvas |
-|--|---|---|
-| Setup | One function call, no import | `from ml_app import Chart`, build an object |
-| Flexibility | Fixed chart type per call | Mix any layers: line, scatter, bar, area, error bars, text annotations |
-| Subplots | Not supported | Native `rows × cols` subplot grid |
-| Output | Emits to Visualisation tab automatically | Returns a `Chart`; wire `graph_output` → Chart Renderer node |
-| Best for | Quick single charts during EDA | Dashboards, publication-ready plots, mixed-type or annotated charts |
+The `Chart` class is a **full-featured canvas API** for building PyQtGraph visualisations directly in `@node` scripts. It gives you a clean fluent interface to layer exactly what you need — then the engine routes the result through the **Chart Renderer** node on the canvas.
 
 ### Quick start
 
@@ -1042,6 +857,89 @@ c.error_bar(
 ```python
 c.error_bar(df["model"], df["mean_acc"], df["std_acc"],
             color="#4ec9b0", label="Accuracy ± σ")
+```
+
+---
+
+#### `histogram` — distribution histogram
+
+```python
+c.histogram(
+    data,
+    bins  = 30,   # number of bins
+    color = "",   # bar fill hex or empty for auto
+    label = "",   # legend entry
+)
+```
+
+`data` is any 1-D sequence (column, list, array). Bin edges and counts are computed automatically.
+
+```python
+c.histogram(df["age"], bins=20, color="#569cd6", label="Age distribution")
+```
+
+---
+
+#### `box` — box-and-whisker plot
+
+```python
+c.box(
+    data,
+    label = "",   # x-axis tick label and legend entry
+    color = "",   # box fill hex or empty for auto
+)
+```
+
+Uses the standard 1.5 × IQR fence rule for whiskers. The white horizontal line is the median.
+
+```python
+c.box(df["salary"], label="Salary", color="#4ec9b0")
+```
+
+To show multiple boxes side-by-side, add multiple `.box()` calls or use a subplot grid:
+
+```python
+for grp in df["department"].unique():
+    c.subplot(0, i).box(df[df["department"] == grp]["salary"], label=grp)
+```
+
+---
+
+#### `heatmap` — 2-D colour-mapped grid
+
+```python
+c.heatmap(
+    matrix,
+    labels     = None,       # row/column labels (list of str)
+    color_low  = "#4da6ff",  # colour for lowest value
+    color_high = "#e74c3c",  # colour for highest value
+    label      = "",
+)
+```
+
+`matrix` can be a 2-D list, numpy array, or pandas DataFrame (`.values` is used automatically).
+
+```python
+corr = df.select_dtypes("number").corr()
+c.heatmap(corr, labels=corr.columns.tolist(), label="Correlation")
+```
+
+---
+
+#### `pie` — pie chart
+
+```python
+c.pie(
+    labels, values,
+    label = "",   # overall legend entry
+)
+```
+
+`labels` and `values` must be the same length. Zero or negative values are skipped.
+
+```python
+counts = df["category"].value_counts()
+c.pie(counts.index.tolist(), counts.tolist())
 ```
 
 ---
@@ -1250,6 +1148,111 @@ def multi_series(
 
     return c
 ```
+
+---
+
+### 9.7 Color Utilities — `color_scale()`
+
+`color_scale()` generates a list of hex color strings that map a sequence of values onto a two-color gradient. It is the building block for **data-driven coloring** — the same ranking logic used internally by the *Sync Colors to Data* toggle on built-in chart nodes, but fully accessible in your own scripts.
+
+```python
+from ml_app import color_scale
+
+colors = color_scale(values, low="#4da6ff", high="#e74c3c", mode="rank")
+```
+
+#### Parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `values` | `list` / array-like | — | The data values to map. Must be numeric. Length determines the number of colors returned. |
+| `low` | `str` | `"#4da6ff"` | Hex color assigned to the **lowest** end of the scale (cool / low intensity). |
+| `high` | `str` | `"#e74c3c"` | Hex color assigned to the **highest** end of the scale (warm / high intensity). |
+| `mode` | `str` | `"rank"` | How values are mapped to positions along the gradient. See table below. |
+
+#### `mode` options
+
+| Mode | Behaviour | When to use |
+|------|-----------|-------------|
+| `"rank"` | Values are **sorted by magnitude**; position along the gradient is determined by rank (1st lowest → `low`, Nth highest → `high`). Outliers don't distort the spread — every step in the palette is occupied. | Default. Best when you want even visual separation regardless of the actual data distribution. Equivalent to the built-in *Sync Colors to Data* toggle. |
+| `"linear"` | Position along the gradient is proportional to the **actual magnitude** relative to `min(values)` / `max(values)`. A value halfway between min and max gets the midpoint color. | Best when the absolute distance between values matters visually — e.g., a column with values `[1, 50, 51, 99]` should show that 50 and 51 are close to each other, not equally spaced in the gradient. |
+
+#### Return value
+
+A `list[str]` of `N` hex color strings (e.g. `["#4da6ff", "#9a6fd9", "#e74c3c"]`), one per input value, **in the same order as the input**. Suitable for passing directly to any layer method's `color` argument or to `brushes` in custom PyQtGraph items.
+
+#### Examples
+
+**Rank mode — color box plot groups by median:**
+
+```python
+from ml_app import node, Chart, FeatureSelect, PalettePicker, color_scale
+
+@node(name="Colored Box Plot", category="Visualisation", color="#2ecc71")
+def colored_box_plot(
+    df,
+    group_col: FeatureSelect(),
+    value_col: FeatureSelect(),
+    low_color:  ColorPicker(default="#4da6ff", label="Low color"),
+    high_color: ColorPicker(default="#e74c3c", label="High color"),
+):
+    groups = df[group_col].unique()
+    medians = [df[df[group_col] == g][value_col].median() for g in groups]
+
+    # rank mode: group with lowest median → low_color, highest → high_color
+    colors = color_scale(medians, low=low_color, high=high_color, mode="rank")
+
+    c = Chart(title=f"{value_col} by {group_col}", x_label=group_col, y_label=value_col)
+    for g, color in zip(groups, colors):
+        vals = df[df[group_col] == g][value_col].dropna().tolist()
+        c.box(vals, label=str(g), color=color)
+
+    return c
+```
+
+**Linear mode — bar chart where bar height and bar color both encode the same value:**
+
+```python
+from ml_app import node, Chart, color_scale
+
+@node(name="Value-Colored Bars", category="Visualisation")
+def value_colored_bars(df, value_col: FeatureSelect(), label_col: FeatureSelect()):
+    labels = df[label_col].tolist()
+    values = df[value_col].tolist()
+
+    # linear: color proportional to magnitude, not rank
+    colors = color_scale(values, low="#b3d9ff", high="#c0392b", mode="linear")
+
+    c = Chart(title=value_col, x_label=label_col, y_label=value_col)
+    for i, (label, val, color) in enumerate(zip(labels, values, colors)):
+        c.bar([i], [val], color=color, label=label)
+
+    return c
+```
+
+**Using `color_scale` with a histogram (manual bin coloring):**
+
+```python
+import numpy as np
+from ml_app import node, Chart, FeatureSelect, color_scale
+
+@node(name="Heat Histogram", category="Visualisation")
+def heat_histogram(df, col: FeatureSelect(), bins: Slider(min=5, max=100, default=20)):
+    data = df[col].dropna().to_numpy()
+    counts, edges = np.histogram(data, bins=bins)
+    centers = ((edges[:-1] + edges[1:]) / 2).tolist()
+
+    # color each bar by its own count — high bars are warm, low bars are cool
+    colors = color_scale(counts.tolist(), low="#4da6ff", high="#e74c3c", mode="rank")
+
+    c = Chart(title=f"Distribution of {col}", x_label=col, y_label="Count")
+    for x, h, w, color in zip(centers, counts, np.diff(edges), colors):
+        c.bar([x], [float(h)], color=color)
+
+    return c
+```
+
+> **Tip — combining with `PalettePicker`:** `color_scale()` always interpolates between two endpoint colors. If you want a multi-stop palette instead, use `PalettePicker` to let the user define the stops, then map values to indices manually with `palette[rank]`. The two approaches are complementary.
 
 ---
 
@@ -2060,4 +2063,4 @@ This pattern is already applied in `build_canvas_widget()` for both single-chart
 
 ---
 
-*This document covers the full public API of `ml_app` as of the April 2026 expansion (dual colour pickers, `Chart` canvas API, subplot grids). For pipeline architecture internals, see `PIPELINE_EXECUTION_ARCHITECTURE.md`. For built-in dataset names, see `BUILTIN_DATASETS.md`.*
+*This document covers the full public API of `ml_app` as of the April 2026 expansion (dual colour pickers, `Chart` canvas API, subplot grids, `color_scale()` utility). For pipeline architecture internals, see `PIPELINE_EXECUTION_ARCHITECTURE.md`. For built-in dataset names, see `BUILTIN_DATASETS.md`.*

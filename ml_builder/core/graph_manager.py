@@ -35,7 +35,7 @@ class GraphManager:
         self._metadata: Dict[str, GraphMetadata] = {}
         self._is_widget: Dict[str, bool] = {}  # Track if stored item is widget or JSON
         self._widget_data: Dict[str, Dict[str, Any]] = {}  # Store data for lazy widget creation
-        self._last_render_graph_ids: List[str] = []  # Graph IDs from last Render Node run (for Chart Renderer tab)
+        self._last_render_graph_ids: Dict[str, List[str]] = {}  # {render_node_id: [graph_ids]} from last pipeline run
 
     def add_graph(
         self,
@@ -322,13 +322,24 @@ class GraphManager:
         self._widget_data.clear()
         self._last_render_graph_ids.clear()
 
+    def append_render_graph_ids(self, render_node_id: str, graph_ids: List[str]) -> None:
+        """Append graph IDs for a specific Render Node (called once per render_plot node per run)."""
+        self._last_render_graph_ids[render_node_id] = list(graph_ids)
+
     def set_last_render_graph_ids(self, graph_ids: List[str]) -> None:
-        """Set the list of graph IDs from the last Render Node execution (for Chart Renderer tab)."""
-        self._last_render_graph_ids = list(graph_ids) if graph_ids else []
+        """Legacy single-node setter — stores under a fixed key for backward compatibility."""
+        self._last_render_graph_ids["__default__"] = list(graph_ids) if graph_ids else []
 
     def get_last_render_graph_ids(self) -> List[str]:
-        """Get the list of graph IDs from the last Render Node execution."""
-        return list(self._last_render_graph_ids)
+        """Legacy getter — returns all graph IDs flattened across all render nodes."""
+        result: List[str] = []
+        for ids in self._last_render_graph_ids.values():
+            result.extend(ids)
+        return result
+
+    def get_render_graph_ids_per_node(self) -> Dict[str, List[str]]:
+        """Return the full {render_node_id: [graph_ids]} map from the last pipeline run."""
+        return dict(self._last_render_graph_ids)
 
     def remove_graph(self, graph_id: str) -> None:
         """Remove a specific graph."""

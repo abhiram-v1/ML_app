@@ -629,7 +629,7 @@ class DataframeOpsExecMixin:
         )
 
     def _exec_pivot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Pivot/reshaps dataframe."""
+        """Create a pivot table from long-form dataframe data."""
         payload = inputs.get("dataframe")
         if payload is None:
             raise ValueError("Pivot requires dataframe input")
@@ -641,8 +641,10 @@ class DataframeOpsExecMixin:
         values = instance.properties.get("values", "")
         aggfunc_str = instance.properties.get("aggfunc", "mean")
         
-        if not index or not columns:
-            raise ValueError("Pivot requires both 'index' and 'columns' properties")
+        if not index or not columns or not values:
+            raise ValueError(
+                "Pivot Table requires Rows / Index, New Columns From, and Cell Values."
+            )
         
         # Validate columns exist
         if index not in df.columns:
@@ -665,17 +667,17 @@ class DataframeOpsExecMixin:
         aggfunc = aggfunc_map.get(aggfunc_str.lower(), "mean")
         
         try:
-            if values:
-                pivoted_df = df.pivot_table(
-                    index=index,
-                    columns=columns,
-                    values=values,
-                    aggfunc=aggfunc,
-                    fill_value=None
-                ).reset_index()
-            else:
-                # Pivot without values (just reshape)
-                pivoted_df = df.pivot(index=index, columns=columns).reset_index()
+            pivoted_df = df.pivot_table(
+                index=index,
+                columns=columns,
+                values=values,
+                aggfunc=aggfunc,
+                fill_value=None
+            ).reset_index()
+            pivoted_df.columns = [
+                str(col) if not isinstance(col, tuple) else "_".join(str(part) for part in col if part != "")
+                for col in pivoted_df.columns
+            ]
             
         except Exception as e:
             raise ValueError(f"Error pivoting dataframe: {e}")
@@ -693,4 +695,3 @@ class DataframeOpsExecMixin:
                 }
             }
         )
-

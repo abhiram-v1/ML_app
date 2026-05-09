@@ -536,131 +536,181 @@ class DatasetExecMixin:
         return NodeExecutionResult(outputs={"output": stored_data})
 
     def _exec_balancer(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Balance classes using train data only. Leakage-free: fit_resample is applied only to train; test is not used."""
-        train_payload = inputs.get("train")
-        if train_payload is None:
-            raise ValueError("Data Balancer requires train input")
-        method = (instance.properties.get("method") or "none").lower()
-        random_state = int(instance.properties.get("random_state", 42))
-        
-        if method in ("none", "", "off"):
-            outputs = {"train": train_payload}
-        else:
-            X = train_payload["X"]
-            y = train_payload["y"]
-            
-            # If y is None (target not split upstream), try to get from node properties
-            if y is None and X is not None:
-                target_col = instance.properties.get("target_column")
-                if target_col and target_col in X.columns:
-                    y = X[target_col]
-                    X = X.drop(columns=[target_col])
-                    # Update X to be features only, but we prefer not to mutate original payload dict immediately
-                    # We will construct new payload at end anyway
-            
-            if X is None or y is None:
-                raise ValueError(f"{method.upper()} requires both features and labels. Please select Target Column in this node.")
-            
-            # Initialize resampler based on method (lazy import to avoid importing
-            # all imblearn samplers at module import time)
-            from imblearn.over_sampling import SMOTE, RandomOverSampler, ADASYN, BorderlineSMOTE
-            from imblearn.under_sampling import RandomUnderSampler, EditedNearestNeighbours, TomekLinks
-            from imblearn.combine import SMOTETomek, SMOTEENN
+        """Balance classes in a dataset.
 
-            # Initialize resampler based on method
-            resampler = None
-            
-            if method == "smote":
-                resampler = SMOTE(random_state=random_state)
-            elif method == "random_oversampling":
-                resampler = RandomOverSampler(random_state=random_state)
-            elif method == "random_undersampling":
-                resampler = RandomUnderSampler(random_state=random_state)
-            elif method == "adasyn":
-                resampler = ADASYN(random_state=random_state)
-            elif method == "borderline_smote":
-                resampler = BorderlineSMOTE(random_state=random_state)
-            elif method == "tomek_links":
-                resampler = TomekLinks()
-            elif method == "edited_nearest_neighbours":
-                resampler = EditedNearestNeighbours()
-            elif method == "smote_tomek":
-                resampler = SMOTETomek(random_state=random_state)
-            elif method == "smote_enn":
-                resampler = SMOTEENN(random_state=random_state)
-            elif method == "select":
-                raise ValueError("Please select a balancing method for the Data Balancer node.")
-            else:
-                raise ValueError(f"Unknown balancing method: {method}")
-            
-            # Apply resampling
+        Supports two modes:
+          - Whole-dataset mode  : connect the 'dataframe' port (no split needed).
+                                  The node balances the full dataset and emits
+                                  a balanced 'dataframe' output.
+          - Train/test mode     : connect 'train' (and optionally 'test') ports.
+                                  Resampling is applied ONLY to train to avoid
+                                  data leakage. Test is passed through unchanged.
+        """
+        method       = (instance.properties.get("method") or "none").lower()
+        random_state = int(instance.properties.get("random_state", 42))
+        target_col   = instance.properties.get("target_column", "").strip() or None
+
+        train_payload = inputs.get("train")
+        df_payload    = inputs.get("dataframe")
+
+        # ── Determine operating mode ──────────────────────────────────────────
+        whole_dataset_mode = (train_payload is None) and (df_payload is not None)
+
+        if whole_dataset_mode:
+            # ── Whole-dataset mode ────────────────────────────────────────────
+            raw_df: pd.DataFrame = df_payload["data"].copy()
+
+            if method in ("none", "", "off"):
+                # Pass through unchanged
+                return NodeExecutionResult(outputs={"dataframe": df_payload})
+
+            # Resolve target column
+            if target_col is None or target_col not in raw_df.columns:
+                # Try to fall back to payload's declared target
+                target_col = df_payload.get("target")
+            if target_col is None or target_col not in raw_df.columns:
+                raise ValueError(
+                    "Data Balancer (whole-dataset mode) requires a Target Column. "
+                    "Set it in the node properties panel."
+                )
+
+            X = raw_df.drop(columns=[target_col])
+            y = raw_df[target_col]
+
+            # ── Resample ──────────────────────────────────────────────────────
+            resampler = self._build_resampler(method, random_state)
             X_res, y_res = resampler.fit_resample(X, y)
-            
-            # Preserve DataFrame/Series types
+
             if isinstance(X, pd.DataFrame):
                 X_res = pd.DataFrame(X_res, columns=X.columns)
             if isinstance(y, pd.Series):
                 y_res = pd.Series(y_res, name=y.name)
-            
-            outputs = {
-                "train": {
-                    "X": X_res,
-                    "y": y_res,
-                    "problem_type": train_payload.get("problem_type"),
-                    "dataset_id": train_payload.get("dataset_id"),
-                    "dataset_name": train_payload.get("dataset_name"),
-                    "raw_schema": train_payload.get("raw_schema"),
-                    "encoded_columns": train_payload.get("encoded_columns"),
-                    "preprocessors": train_payload.get("preprocessors"),
+
+            balanced_df = X_res.copy()
+            balanced_df[target_col] = y_res.values
+            balanced_df = balanced_df.reset_index(drop=True)
+
+            return NodeExecutionResult(
+                outputs={
+                    "dataframe": {
+                        "data":         balanced_df,
+                        "target":       target_col,
+                        "problem_type": df_payload.get("problem_type"),
+                        "dataset_id":   df_payload.get("dataset_id"),
+                        "dataset_name": df_payload.get("dataset_name"),
+                        "raw_schema":   df_payload.get("raw_schema"),
+                        "preprocessors": list(df_payload.get("preprocessors", [])) + [f"Balancer({method})"],
+                    }
                 }
-            }
-        
-        if "test" in inputs:
-            outputs["test"] = inputs["test"]
-        
-        # Create combined balanced dataframe output
-        # Combine balanced train with test (if available) into a single dataframe
-        train_out = outputs.get("train", train_payload)
-        X_train = train_out.get("X") if isinstance(train_out, dict) else train_out
-        y_train = train_out.get("y") if isinstance(train_out, dict) else None
-        
-        # Build combined dataframe
-        if isinstance(X_train, pd.DataFrame) and y_train is not None:
-            # Add target column to features
-            target_name = y_train.name if hasattr(y_train, 'name') and y_train.name else "target"
-            combined_train = X_train.copy()
-            combined_train[target_name] = y_train.values if hasattr(y_train, 'values') else y_train
-            
-            # If test data exists, combine it too
-            if "test" in inputs and inputs["test"] is not None:
-                test_payload = inputs["test"]
-                X_test = test_payload.get("X") if isinstance(test_payload, dict) else test_payload
-                y_test = test_payload.get("y") if isinstance(test_payload, dict) else None
-                
-                if isinstance(X_test, pd.DataFrame):
-                    combined_test = X_test.copy()
-                    if y_test is not None:
-                        combined_test[target_name] = y_test.values if hasattr(y_test, 'values') else y_test
-                    
-                    # Concatenate train and test
-                    combined_df = pd.concat([combined_train, combined_test], ignore_index=True)
-                else:
-                    combined_df = combined_train
-            else:
-                combined_df = combined_train
-            
-            outputs["dataframe"] = {
-                "data": combined_df,
-                "problem_type": train_payload.get("problem_type"),
-                "dataset_id": train_payload.get("dataset_id"),
-                "dataset_name": train_payload.get("dataset_name"),
-                "raw_schema": train_payload.get("raw_schema"),
-            }
+            )
+
         else:
-            # Fallback: just pass through train as dataframe
-            outputs["dataframe"] = train_out
-        
-        return NodeExecutionResult(outputs=outputs)
+            # ── Train / test mode (leakage-free) ─────────────────────────────
+            if train_payload is None:
+                raise ValueError(
+                    "Data Balancer requires either a 'dataframe' input (whole-dataset mode) "
+                    "or a 'train' input (train/test mode)."
+                )
+
+            if method in ("none", "", "off"):
+                outputs: Dict[str, Any] = {"train": train_payload}
+            else:
+                X = train_payload["X"]
+                y = train_payload["y"]
+
+                # If y is None, try to split from X using target_column property
+                if y is None and X is not None:
+                    tc = target_col or train_payload.get("target_column")
+                    if tc and tc in X.columns:
+                        y = X[tc]
+                        X = X.drop(columns=[tc])
+
+                if X is None or y is None:
+                    raise ValueError(
+                        f"{method.upper()} requires both features and labels. "
+                        "Please select Target Column in this node."
+                    )
+
+                resampler = self._build_resampler(method, random_state)
+                X_res, y_res = resampler.fit_resample(X, y)
+
+                if isinstance(X, pd.DataFrame):
+                    X_res = pd.DataFrame(X_res, columns=X.columns)
+                if isinstance(y, pd.Series):
+                    y_res = pd.Series(y_res, name=y.name)
+
+                outputs = {
+                    "train": {
+                        "X":              X_res,
+                        "y":              y_res,
+                        "problem_type":   train_payload.get("problem_type"),
+                        "dataset_id":     train_payload.get("dataset_id"),
+                        "dataset_name":   train_payload.get("dataset_name"),
+                        "raw_schema":     train_payload.get("raw_schema"),
+                        "encoded_columns": train_payload.get("encoded_columns"),
+                        "preprocessors":  train_payload.get("preprocessors"),
+                    }
+                }
+
+            # Pass test through unchanged (leakage-free)
+            if "test" in inputs:
+                outputs["test"] = inputs["test"]
+
+            # Build combined dataframe output for convenience
+            train_out = outputs.get("train", train_payload)
+            X_train   = train_out.get("X") if isinstance(train_out, dict) else train_out
+            y_train   = train_out.get("y") if isinstance(train_out, dict) else None
+
+            if isinstance(X_train, pd.DataFrame) and y_train is not None:
+                tname = y_train.name if hasattr(y_train, "name") and y_train.name else "target"
+                combined = X_train.copy()
+                combined[tname] = y_train.values if hasattr(y_train, "values") else y_train
+
+                if "test" in inputs and inputs["test"] is not None:
+                    tp = inputs["test"]
+                    Xt = tp.get("X") if isinstance(tp, dict) else tp
+                    yt = tp.get("y") if isinstance(tp, dict) else None
+                    if isinstance(Xt, pd.DataFrame):
+                        ct = Xt.copy()
+                        if yt is not None:
+                            ct[tname] = yt.values if hasattr(yt, "values") else yt
+                        combined = pd.concat([combined, ct], ignore_index=True)
+
+                outputs["dataframe"] = {
+                    "data":         combined,
+                    "problem_type": train_payload.get("problem_type"),
+                    "dataset_id":   train_payload.get("dataset_id"),
+                    "dataset_name": train_payload.get("dataset_name"),
+                    "raw_schema":   train_payload.get("raw_schema"),
+                }
+            else:
+                outputs["dataframe"] = train_out
+
+            return NodeExecutionResult(outputs=outputs)
+
+    def _build_resampler(self, method: str, random_state: int):
+        """Instantiate the correct imblearn resampler for the given method name."""
+        from imblearn.over_sampling  import SMOTE, RandomOverSampler, ADASYN, BorderlineSMOTE
+        from imblearn.under_sampling import RandomUnderSampler, EditedNearestNeighbours, TomekLinks
+        from imblearn.combine        import SMOTETomek, SMOTEENN
+
+        mapping = {
+            "smote":                    lambda: SMOTE(random_state=random_state),
+            "random_oversampling":      lambda: RandomOverSampler(random_state=random_state),
+            "random_undersampling":     lambda: RandomUnderSampler(random_state=random_state),
+            "adasyn":                   lambda: ADASYN(random_state=random_state),
+            "borderline_smote":         lambda: BorderlineSMOTE(random_state=random_state),
+            "tomek_links":              lambda: TomekLinks(),
+            "edited_nearest_neighbours": lambda: EditedNearestNeighbours(),
+            "smote_tomek":              lambda: SMOTETomek(random_state=random_state),
+            "smote_enn":                lambda: SMOTEENN(random_state=random_state),
+        }
+        if method == "select":
+            raise ValueError("Please select a balancing method for the Data Balancer node.")
+        if method not in mapping:
+            raise ValueError(f"Unknown balancing method: {method}")
+        return mapping[method]()
+
 
     def _exec_data_profiler(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute data profiler node - analyzes dataset without modifying it."""
@@ -672,7 +722,7 @@ class DatasetExecMixin:
         
         # Initialize profiler with target column if available
         from pathlib import Path
-        config_dir = Path.home() / ".aurora_ml"
+        config_dir = Path.home() / ".ml_node_app"
         rules_path = config_dir / "profiler_rules.json"
         
         target_column = payload.get("target")

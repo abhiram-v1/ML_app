@@ -125,7 +125,7 @@ class ExternalCodeEditor:
     def _create_temp_file(self) -> Path:
         """Create a temporary Python file with the initial code."""
         # Create temp file with meaningful name
-        temp_dir = Path(tempfile.gettempdir()) / "aurora_ml_builder"
+        temp_dir = Path(tempfile.gettempdir()) / "ml_node_app"
         temp_dir.mkdir(exist_ok=True)
         
         # Use node_id in filename for identification
@@ -133,7 +133,7 @@ class ExternalCodeEditor:
         temp_file = temp_dir / f"node_{safe_node_id}.py"
         
         # Add header comment
-        header = f'''# Aurora ML Builder - Custom Python Code
+        header = f'''# FlowLabML - Custom Python Code
 # Node ID: {self.node_id}
 # 
 # Available variables:

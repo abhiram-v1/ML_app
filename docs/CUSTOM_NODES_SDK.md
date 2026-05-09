@@ -2,7 +2,7 @@
 
 ## Overview
 
-The Aurora ML Builder Custom Nodes SDK allows you to create custom processing nodes using a simple, declarative Python API. You define your node's inputs, outputs, parameters, and logic, and the system automatically generates the UI, validates connections, and executes your code safely.
+The FlowLabML Custom Nodes SDK allows you to create custom processing nodes using a simple, declarative Python API. You define your node's inputs, outputs, parameters, and logic, and the system automatically generates the UI, validates connections, and executes your code safely.
 
 ## Table of Contents
 

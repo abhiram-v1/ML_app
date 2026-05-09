@@ -752,7 +752,7 @@ class AdvancedMlExecMixin:
         logging.getLogger(__name__).warning(
             "Feature Encoder received a single dataframe. Vocabulary/encoding is learned from it. "
             "If this data is later split into train/test, that causes data leakage. "
-            "Prefer using Categorical Feature Encoding with train and test inputs for leakage-free pipelines."
+            "Prefer using Category Encoder with train and test inputs for leakage-free pipelines."
         )
         df = df_input["data"].copy()
         encoding_method = instance.properties.get("encoding_method", "one_hot")

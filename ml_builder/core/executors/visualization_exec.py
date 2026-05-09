@@ -81,16 +81,28 @@ class VisualizationExecMixin:
         return colors
 
     def _exec_render_plot(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Collect plot_specs from inputs, register each with GraphManager, store graph_ids for Chart Renderer tab."""
+        """Collect plot_specs from inputs, stamp renderer theme/grid, register with GraphManager."""
         specs = inputs.get("plot_spec")
         if not specs or not isinstance(specs, list):
             return NodeExecutionResult(outputs={})
         if not self.graph_manager:
             return NodeExecutionResult(outputs={})
+
+        # Read renderer-level overrides that travel with every spec
+        theme_color = (instance.properties.get("theme_color") or "#252526").strip()
+        if not theme_color.startswith("#"):
+            theme_color = "#252526"
+        show_grid = instance.properties.get("show_grid", "false").lower() == "true"
+
         graph_ids = []
         for spec in specs:
             if not isinstance(spec, dict) or not spec.get("plot_type"):
                 continue
+            # Stamp renderer-level theme onto the spec so plot_builders can apply it
+            spec = dict(spec)  # shallow copy — don't mutate the original
+            spec["_theme_color"] = theme_color
+            spec["_show_grid"] = show_grid
+
             title = spec.get("title", "Chart")
             plot_type = spec.get("plot_type", "unknown")
             node_id = spec.get("node_id", instance.node_id)
@@ -103,7 +115,7 @@ class VisualizationExecMixin:
                 auto_open=False,
             )
             graph_ids.append(gid)
-        self.graph_manager.set_last_render_graph_ids(graph_ids)
+        self.graph_manager.append_render_graph_ids(instance.node_id, graph_ids)
         return NodeExecutionResult(outputs={})
 
     def _exec_roc_curve(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -464,11 +476,28 @@ class VisualizationExecMixin:
         title = instance.properties.get("title", "") or f"Histogram: {column}"
         palette_raw = (instance.properties.get("color_palette") or "").strip()
         h0, h1, br = self._parse_palette(palette_raw)
-        bar_color = self._palette_hex(h0, h1, br, 1)[0]
+        data_sync = (instance.properties.get("data_sync") or "false").lower() == "true"
         payload = inputs.get("dataframe")
         dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
         chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
         y_axis_label = "Density" if density else "Count"
+
+        # Build per-bar colors when data_sync is on: rank each bin by its count
+        # so the tallest bars get the warm/end-of-spectrum color and the shortest
+        # get the cool/start color.  The renderer detects a full-length palette
+        # and applies brushes per bar.
+        spec_extra: dict = {}
+        if data_sync and counts.size > 0:
+            n = int(counts.size)
+            sorted_idx = sorted(range(n), key=lambda i: counts[i])
+            rank_of = [0] * n
+            for rank, orig in enumerate(sorted_idx):
+                rank_of[orig] = rank
+            all_colors = self._palette_hex(h0, h1, br, n)
+            spec_extra["palette_colors"] = [all_colors[rank_of[i]] for i in range(n)]
+        else:
+            spec_extra["bar_color"] = self._palette_hex(h0, h1, br, 1)[0]
+
         spec = make_spec(
             plot_type="histogram",
             title=title,
@@ -478,13 +507,13 @@ class VisualizationExecMixin:
             density=density,
             log_scale=log_scale,
             cumulative=cumulative,
-            bar_color=bar_color,
             bin_edges=bin_edges.tolist(),
             counts=counts.tolist(),
             x_axis_label=column,
             y_axis_label=y_axis_label,
             dataset_name=dataset_name,
             chart_date=chart_date,
+            **spec_extra,
         )
         return NodeExecutionResult(outputs={"graph_output": spec})
 
@@ -503,8 +532,8 @@ class VisualizationExecMixin:
             raise ValueError("Scatter Plot requires a valid Y column selected")
         color_by = (instance.properties.get("color_by") or "").strip()
         title = (instance.properties.get("title") or "").strip() or f"Scatter: {x_col} vs {y_col}"
-        x_label = (instance.properties.get("x_label") or "").strip() or x_col
-        y_label = (instance.properties.get("y_label") or "").strip() or y_col
+        x_label = x_col
+        y_label = y_col
         palette_raw = (instance.properties.get("color_palette") or "").strip()
         h0, h1, br = self._parse_palette(palette_raw)
         point_color = self._palette_hex(h0, h1, br, 1)[0]
@@ -512,11 +541,14 @@ class VisualizationExecMixin:
             point_size = max(1, min(50, int(instance.properties.get("point_size") or "5")))
         except (ValueError, TypeError):
             point_size = 5
-        # Build aligned x, y (dropna for selected cols)
-        use_cols = [x_col, y_col]
-        if color_by and color_by in df.columns:
-            use_cols.append(color_by)
-        sub = df[use_cols].dropna()
+        # Build aligned x, y (dropna for selected cols).
+        # Use dict.fromkeys to deduplicate while preserving order — when x_col
+        # and y_col are the same, df[[col, col]] would produce a multi-column
+        # DataFrame and sub[col] would return a DataFrame instead of a Series.
+        use_cols = list(dict.fromkeys(
+            [x_col, y_col] + ([color_by] if color_by and color_by in df.columns else [])
+        ))
+        sub = df[use_cols].dropna(subset=[x_col, y_col])
         if sub.empty:
             x_vals = []
             y_vals = []
@@ -748,19 +780,51 @@ class VisualizationExecMixin:
             return NodeExecutionResult(outputs={"graph_output": spec})
 
         # Grouped: one box per group
-        groups = []
+        data_sync    = (instance.properties.get("data_sync")    or "false").lower() == "true"
+        color_metric = (instance.properties.get("color_metric") or "median").strip().lower()
+
+        groups: list = []
+        sync_values: list = []   # one scalar per group, used for color ranking when data_sync=True
+
         for label, sub in df.groupby(group_by, sort=False):
             series = sub[column].dropna()
             if series.empty:
-                groups.append({"label": str(label), "q1": 0.0, "q2": 0.0, "q3": 0.0, "whisker_low": 0.0, "whisker_high": 0.0})
+                groups.append({"label": str(label), "q1": 0.0, "q2": 0.0, "q3": 0.0,
+                                "whisker_low": 0.0, "whisker_high": 0.0})
+                sync_values.append(0.0)
             else:
-                q1, q2, q3 = float(series.quantile(0.25)), float(series.quantile(0.5)), float(series.quantile(0.75))
+                q1  = float(series.quantile(0.25))
+                q2  = float(series.quantile(0.5))
+                q3  = float(series.quantile(0.75))
                 iqr = q3 - q1
-                wl = max(series.min(), q1 - 1.5 * iqr)
-                wh = min(series.max(), q3 + 1.5 * iqr)
-                groups.append({"label": str(label), "q1": q1, "q2": q2, "q3": q3, "whisker_low": float(wl), "whisker_high": float(wh)})
+                wl  = float(max(series.min(), q1 - 1.5 * iqr))
+                wh  = float(min(series.max(), q3 + 1.5 * iqr))
+                groups.append({"label": str(label), "q1": q1, "q2": q2, "q3": q3,
+                                "whisker_low": wl, "whisker_high": wh})
+                # Compute the chosen metric for color-ranking
+                metric_val = {
+                    "median": q2,
+                    "mean":   float(series.mean()),
+                    "iqr":    iqr,
+                    "min":    wl,
+                    "max":    wh,
+                    "range":  wh - wl,
+                }.get(color_metric, q2)
+                sync_values.append(metric_val)
 
-        palette_colors = self._palette_hex(hue_start, hue_end, brightness, len(groups))
+        n = len(groups)
+        palette_colors = self._palette_hex(hue_start, hue_end, brightness, n)
+
+        if data_sync and n > 1:
+            # Re-assign palette positions so the group with the lowest metric
+            # value gets palette_colors[0] (cool/start end of the spectrum) and
+            # the highest gets palette_colors[-1] (warm/end), regardless of
+            # their display order on the chart.
+            sorted_indices = sorted(range(n), key=lambda i: sync_values[i])
+            rank_of = [0] * n
+            for rank, original_idx in enumerate(sorted_indices):
+                rank_of[original_idx] = rank
+            palette_colors = [palette_colors[rank_of[i]] for i in range(n)]
 
         dataset_name = (payload.get("dataset_name") or "") if isinstance(payload, dict) else ""
         chart_date = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -849,15 +913,39 @@ class VisualizationExecMixin:
                 )
             return NodeExecutionResult(outputs={"graph_output": spec})
 
-        series_list = []
+        data_sync    = (instance.properties.get("data_sync")    or "false").lower() == "true"
+        color_metric = (instance.properties.get("color_metric") or "mean").strip().lower()
+
+        series_list  = []
+        sync_values  = []   # one scalar per series for color-ranking
         for label, grp in df.groupby(series_by, sort=False):
             sub = grp[[x_col, y_col]].dropna().sort_values(x_col)
+            y_vals = sub[y_col].to_numpy(dtype=float)
             series_list.append({
                 "label": str(label),
                 "x": sub[x_col].tolist(),
                 "y": sub[y_col].tolist(),
             })
-        palette_colors = self._palette_hex(h0, h1, br, len(series_list))
+            if y_vals.size == 0:
+                sync_values.append(0.0)
+            else:
+                metric_val = {
+                    "mean":  float(np.mean(y_vals)),
+                    "max":   float(np.max(y_vals)),
+                    "min":   float(np.min(y_vals)),
+                    "range": float(np.max(y_vals) - np.min(y_vals)),
+                }.get(color_metric, float(np.mean(y_vals)))
+                sync_values.append(metric_val)
+
+        n = len(series_list)
+        palette_colors = self._palette_hex(h0, h1, br, n)
+
+        if data_sync and n > 1:
+            sorted_idx = sorted(range(n), key=lambda i: sync_values[i])
+            rank_of = [0] * n
+            for rank, orig in enumerate(sorted_idx):
+                rank_of[orig] = rank
+            palette_colors = [palette_colors[rank_of[i]] for i in range(n)]
         spec = make_spec(
             plot_type="line",
             title=title,

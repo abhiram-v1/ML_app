@@ -118,7 +118,7 @@ class TypeDetector(BaseDetector):
                         "Separate numeric and text values",
                         "Use appropriate encoding strategy"
                     ],
-                    suggested_nodes=["Categorical Feature Encoding", "Missing Values"]
+                    suggested_nodes=["Category Encoder", "Missing Value Imputer"]
                 ))
         
         return findings
@@ -321,7 +321,7 @@ class ConstantColumnDetector(BaseDetector):
                             "Consider feature scaling",
                             "Evaluate if column is needed"
                         ],
-                        suggested_nodes=["Feature Scaling and Normalization"]
+                        suggested_nodes=["Feature Scaler"]
                     ))
         
         return findings
@@ -801,7 +801,7 @@ class DataProfiler:
         """Load rules from JSON file or use defaults."""
         if rules_path is None:
             # Try to find in config directory
-            config_dir = Path.home() / ".aurora_ml"
+            config_dir = Path.home() / ".ml_node_app"
             rules_path = config_dir / "profiler_rules.json"
         
         if rules_path.exists():

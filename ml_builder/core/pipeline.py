@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import os
@@ -12,55 +13,59 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import re
 import numpy as np
 import pandas as pd
-from sklearn.cluster import KMeans
-from sklearn.ensemble import AdaBoostClassifier, GradientBoostingClassifier, GradientBoostingRegressor, RandomForestClassifier
-from sklearn.linear_model import LogisticRegression, LinearRegression, SGDRegressor, Ridge, Lasso, ElasticNet
-from sklearn.metrics import (
-    accuracy_score,
-    classification_report,
-    confusion_matrix,
-    f1_score,
-    mean_absolute_error,
-    mean_squared_error,
-    precision_score,
-    r2_score,
-    recall_score,
-    silhouette_score,
-    roc_curve,
-    auc,
-    precision_recall_curve,
-    average_precision_score,
-)
-from sklearn.naive_bayes import GaussianNB
-from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
-from sklearn.model_selection import (
-    train_test_split,
-    GridSearchCV,
-    RandomizedSearchCV,
-    KFold,
-    StratifiedKFold,
-    cross_val_score,
-)
-from sklearn.preprocessing import PolynomialFeatures, StandardScaler
-from sklearn.feature_selection import (
-    SelectKBest,
-    f_classif,
-    f_regression,
-    mutual_info_classif,
-    mutual_info_regression,
-    RFE,
-    SelectFromModel,
-    VarianceThreshold,
-)
-from sklearn.ensemble import VotingClassifier, VotingRegressor, StackingClassifier, StackingRegressor
-from sklearn.preprocessing import (
-    OneHotEncoder,
-    LabelEncoder,
-    OrdinalEncoder,
-    MinMaxScaler,
-    RobustScaler,
-    MaxAbsScaler,
-)
+
+# ---------------------------------------------------------------------------
+# Lazy sklearn loading — defers the ~1-2 s import cost until the first
+# pipeline execution, so the UI appears immediately on startup.
+# All executor methods reference these names directly; they are injected
+# into this module's globals by _ensure_sklearn_loaded() on first use.
+# ---------------------------------------------------------------------------
+_SKLEARN_LOADED = False
+
+def _ensure_sklearn_loaded() -> None:
+    """Import sklearn into module globals on first call; no-op thereafter."""
+    global _SKLEARN_LOADED
+    if _SKLEARN_LOADED:
+        return
+    _SKLEARN_LOADED = True
+
+    from sklearn.cluster import KMeans
+    from sklearn.ensemble import (
+        AdaBoostClassifier, GradientBoostingClassifier, GradientBoostingRegressor,
+        RandomForestClassifier, VotingClassifier, VotingRegressor,
+        StackingClassifier, StackingRegressor,
+    )
+    from sklearn.linear_model import (
+        LogisticRegression, LinearRegression, SGDRegressor, Ridge, Lasso, ElasticNet,
+    )
+    from sklearn.metrics import (
+        accuracy_score, classification_report, confusion_matrix, f1_score,
+        mean_absolute_error, mean_squared_error, precision_score, r2_score,
+        recall_score, silhouette_score, roc_curve, auc,
+        precision_recall_curve, average_precision_score,
+    )
+    from sklearn.naive_bayes import GaussianNB
+    from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+    from sklearn.model_selection import (
+        train_test_split, GridSearchCV, RandomizedSearchCV,
+        KFold, StratifiedKFold, cross_val_score,
+    )
+    from sklearn.preprocessing import (
+        PolynomialFeatures, StandardScaler,
+        OneHotEncoder, LabelEncoder, OrdinalEncoder,
+        MinMaxScaler, RobustScaler, MaxAbsScaler,
+    )
+    from sklearn.feature_selection import (
+        SelectKBest, f_classif, f_regression,
+        mutual_info_classif, mutual_info_regression,
+        RFE, SelectFromModel, VarianceThreshold,
+    )
+    # Inject all imported names into this module's globals so existing
+    # executor code (which references them as bare names) continues to work.
+    _g = globals()
+    for _name, _val in locals().items():
+        if not _name.startswith('_'):
+            _g[_name] = _val
 
 from .config_manager import get_global_config_manager
 from .dataset_manager import DatasetManager
@@ -499,6 +504,9 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         node_start_callback: Optional[Callable[[str], None]] = None,
         node_finish_callback: Optional[Callable[[str, bool], None]] = None
     ) -> ExecutionOutcome:
+        # Ensure sklearn is loaded before any executor can reference it
+        _ensure_sklearn_loaded()
+
         # Reset state for new pipeline execution
         self.variable_store.clear()
         self._spawn_store.clear()
@@ -586,10 +594,12 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 
                 # Check if breakpoint paused execution
                 if instance.definition.type_name == "breakpoint" and self._paused:
-                    # Store pause state (with outputs already in port_values)
+                    # Store pause state (with outputs already in port_values).
+                    # No copy needed — run() returns immediately after this, so
+                    # port_values has no other references that could mutate it.
                     self._pause_state = {
                         "current_node_index": i,
-                        "port_values": port_values.copy(),
+                        "port_values": port_values,
                         "node_id": node_id
                     }
                     if status_callback:
@@ -607,7 +617,14 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                     node_finish_callback(node_id, True)
                     
             except Exception as exc:
-                instance.error_message = str(exc) or type(exc).__name__
+                exc_type = type(exc).__name__
+                exc_msg  = str(exc).strip() or exc_type
+                # Prefix with the exception class so the console shows
+                # "AttributeError: ..." instead of just the bare message.
+                instance.error_message = (
+                    exc_msg if exc_msg.startswith(exc_type)
+                    else f"{exc_type}: {exc_msg}"
+                )
                 if node_finish_callback:
                     node_finish_callback(node_id, False)
                 return ExecutionOutcome(
@@ -995,11 +1012,9 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         for src, tgt in virtual_edges:
             incoming_count[tgt] = incoming_count.get(tgt, 0) + 1
 
-        ready = [node_id for node_id, count in incoming_count.items() if count == 0]
         ordered: List[str] = []
 
-        # Return priority: smaller priority means run EARLIER.
-        # But since we use pop() which gets the LAST element, we sort with reverse=True.
+        # Priority: smaller value = processed first.
         def get_priority(nid: str) -> int:
             inst = graph.nodes.get(nid)
             if not inst:
@@ -1014,23 +1029,29 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                     return 2
             return 1
 
-        while ready:
-            # Sort descending, so the smallest priority number is at index -1 (popped first)
-            ready.sort(key=get_priority, reverse=True)
-            node_id = ready.pop()
+        # Build outgoing-edge map once (O(E)) so the while loop is O(E) total
+        # instead of O(N·E) from re-scanning graph.connections every iteration.
+        adj: Dict[str, List[str]] = {}
+        for conn in graph.connections:
+            adj.setdefault(conn.source_node, []).append(conn.target_node)
+        for src, tgt in virtual_edges:
+            adj.setdefault(src, []).append(tgt)
+
+        # Min-heap keyed by priority so we never sort inside the loop.
+        ready_heap: List[Tuple[int, str]] = [
+            (get_priority(nid), nid)
+            for nid, count in incoming_count.items()
+            if count == 0
+        ]
+        heapq.heapify(ready_heap)
+
+        while ready_heap:
+            _, node_id = heapq.heappop(ready_heap)
             ordered.append(node_id)
-            
-            for connection in list(graph.connections):
-                if connection.source_node == node_id:
-                    incoming_count[connection.target_node] -= 1
-                    if incoming_count[connection.target_node] == 0:
-                        ready.append(connection.target_node)
-                        
-            for src, tgt in virtual_edges:
-                if src == node_id:
-                    incoming_count[tgt] -= 1
-                    if incoming_count[tgt] == 0:
-                        ready.append(tgt)
+            for target_id in adj.get(node_id, []):
+                incoming_count[target_id] -= 1
+                if incoming_count[target_id] == 0:
+                    heapq.heappush(ready_heap, (get_priority(target_id), target_id))
 
         if len(ordered) != len(graph.nodes):
             raise ValueError("Cycle detected in graph (or disconnected subgraphs cannot be resolved)")

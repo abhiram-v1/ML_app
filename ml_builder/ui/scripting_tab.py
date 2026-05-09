@@ -155,6 +155,7 @@ class _CodeEditor(QPlainTextEdit):
         self._update_line_number_width(0)
 
         self._hl_selection = []
+        self._error_selections: list = []  # VS Code-style inline error markers
         self.cursorPositionChanged.connect(self._highlight_current_line)
         self.cursorPositionChanged.connect(self._emit_cursor_pos)
         self._highlight_current_line()
@@ -242,12 +243,50 @@ class _CodeEditor(QPlainTextEdit):
             num   += 1
 
     def _highlight_current_line(self):
+        # Current-line highlight
         sel = QTextEdit.ExtraSelection()
         sel.format.setBackground(QColor("#282828"))
         sel.format.setProperty(QTextCharFormat.FullWidthSelection, True)
         sel.cursor = self.textCursor()
         sel.cursor.clearSelection()
-        self.setExtraSelections([sel])
+        # Merge with error selections so both render together
+        self.setExtraSelections([sel] + self._error_selections)
+
+    def set_error_lines(self, line_numbers: list[int]) -> None:
+        """Highlight the given 1-based line numbers with a red underline.
+
+        Passing an empty list clears all error decorations.
+        """
+        self._error_selections.clear()
+        doc = self.document()
+        for lineno in line_numbers:
+            block = doc.findBlockByNumber(lineno - 1)  # 0-based
+            if not block.isValid():
+                continue
+
+            sel = QTextEdit.ExtraSelection()
+            # Red wavy underline colour
+            fmt = QTextCharFormat()
+            fmt.setUnderlineColor(QColor("#f44747"))
+            fmt.setUnderlineStyle(QTextCharFormat.WaveUnderline)
+            # Full-width background tint so the line is easy to spot
+            fmt.setBackground(QColor(40, 10, 10))
+            fmt.setProperty(QTextCharFormat.FullWidthSelection, True)
+            sel.format = fmt
+
+            cursor = self.textCursor()
+            cursor.setPosition(block.position())
+            cursor.movePosition(cursor.EndOfBlock, cursor.KeepAnchor)
+            sel.cursor = cursor
+            self._error_selections.append(sel)
+
+        # Re-apply so both current-line and error selections are active
+        current_sel = QTextEdit.ExtraSelection()
+        current_sel.format.setBackground(QColor("#282828"))
+        current_sel.format.setProperty(QTextCharFormat.FullWidthSelection, True)
+        current_sel.cursor = self.textCursor()
+        current_sel.cursor.clearSelection()
+        self.setExtraSelections([current_sel] + self._error_selections)
 
 
 # ---------------------------------------------------------------------------
@@ -647,9 +686,17 @@ class ScriptingTab(QWidget):
         self._parse_timer.start(self.PARSE_DELAY_MS)
 
     def _do_parse(self):
-        """Auto-parse: called by debounce timer. Does NOT commit to the node."""
+        """Auto-parse: called by debounce timer.
+
+        VS Code behaviour:
+        - Syntax / engine errors → shown as red underlines in the editor
+          (ExtraSelections).  Nothing is printed to the console.
+        - Successful parse    → clears all underlines, logs one success line.
+        - The console is NEVER spammed during typing.
+        """
         code = self._editor.toPlainText()
         if not code.strip():
+            self._editor.set_error_lines([])
             self._set_status("idle", "—")
             return
 
@@ -665,10 +712,11 @@ class ScriptingTab(QWidget):
             from ..core.custom_node_engine import parse_node_script
             result = parse_node_script(code)
         except Exception as exc:
+            # Engine error — show in status pill and underline line 1 as fallback
             self._set_status("error", "✗ Error")
-            self._console.log_error(f"Engine error: {exc}")
+            self._editor.set_error_lines([1])
             self._last_parse_ok = False
-            return
+            return  # ← no console log
 
         try:
             from ..core.ml_app.pipeline_api import _PipelineBus
@@ -676,10 +724,12 @@ class ScriptingTab(QWidget):
             if blueprints:
                 total_nodes = sum(len(bp._nodes) for bp in blueprints)
                 self._last_parse_ok = True
+                self._editor.set_error_lines([])
                 self._set_status("ok", f"✓  {len(blueprints)} pipeline(s)")
                 self._id_label.setText(
                     f"{self._node_short_id}  ·  Pipeline Builder"
                 )
+                # Only log success (not errors) during auto-parse
                 self._console.log_success(
                     f"Pipeline builder script OK — "
                     f"{len(blueprints)} pipeline(s), {total_nodes} node(s). "
@@ -691,6 +741,7 @@ class ScriptingTab(QWidget):
 
         if result.success:
             self._last_parse_ok = True
+            self._editor.set_error_lines([])  # clear any previous underlines
             self._set_status("ok", f"✓  {result.node_name}")
             if result.node_name:
                 self._id_label.setText(
@@ -702,8 +753,18 @@ class ScriptingTab(QWidget):
             )
         else:
             self._last_parse_ok = False
-            self._set_status("error", "✗ Parse Error")
-            self._console.log_error(result.error)
+            self._set_status("error", "✗ Error")
+            # Extract line number from error string (e.g. "line 3" or "(line 3,")
+            error_lines = []
+            if result.error:
+                import re as _re
+                m = _re.search(r'line\s+(\d+)', result.error, _re.IGNORECASE)
+                if m:
+                    error_lines = [int(m.group(1))]
+                else:
+                    error_lines = [1]  # fallback: highlight first line
+            self._editor.set_error_lines(error_lines)
+            # ← DO NOT log to console here — only underline the offending line
 
     def _on_run(self):
         """Commit code to the node, rebuild its UI, navigate to its pipeline tab."""
@@ -877,8 +938,15 @@ class ScriptingTab(QWidget):
     # Snippet insertion
     # ------------------------------------------------------------------
 
+    # ── Snippet catalogue ─────────────────────────────────────────────────
+    # Each entry: (category_label, title, code)
+    #   category_label  — shown as a disabled separator in the menu
+    #   title           — the clickable menu item
+    #   code            — inserted into the editor
     _SNIPPETS = [
+        # ── CUSTOM NODE ──────────────────────────────────────────────────
         (
+            "Custom Node",
             "Node template",
             """\
 from ml_app import node, Slider, Toggle, Dropdown, FeatureSelect, TextInput, ColorPicker, SpinBox
@@ -886,46 +954,185 @@ from ml_app import node, Slider, Toggle, Dropdown, FeatureSelect, TextInput, Col
 @node(name="My Node", category="Custom", color="#3498db")
 def my_node(
     df,
-    # ── UI controls (uncomment what you need) ────────────────
+    # ── UI controls (uncomment what you need) ──────────────────
     # alpha:   Slider(min=0.0, max=1.0, default=0.5),
     # count:   SpinBox(min=1, max=100, default=10),
-    # method:  Dropdown(options=["a", "b", "c"], default="a"),
-    # target:  FeatureSelect(),
+    # method:  Dropdown(options=["mean", "median", "mode"], default="mean"),
+    # target:  FeatureSelect(),               # single column picker
+    # cols:    FeatureSelect(multi=True),     # multi-column picker
     # enabled: Toggle(default=True),
-    # label:   TextInput(default="value", placeholder="..."),
+    # label:   TextInput(default="value", placeholder="enter label…"),
     # color:   ColorPicker(default="#2ecc71"),
 ):
     \"\"\"Describe what this node does.\"\"\"
 
-    # ── Visualisation (call any inside the function body) ────
-    # scatter_plot(df, x="col_a", y="col_b", title="Scatter")
-    # line_plot(df, x="col_a", y="col_b", title="Line")
-    # histogram(df, column="col", bins=30, title="Histogram")
-    # bar_chart(df, x="category", y="value", title="Bar")
-    # heatmap(df, title="Correlation Heatmap")
-    # box_plot(df, column="col", group_by="category")
-    # pie_chart(df, labels_col="category", values_col="count")
+    # df  = input DataFrame from the upstream node
+    # Modify and return df, or return a dict of named outputs:
+    #   return {"df": df, "metrics": metrics_df}
 
     return df
 """,
         ),
+
+        # ── VISUALISATION ─────────────────────────────────────────────────
         (
+            "Visualisation",
+            "Visualisation node",
+            """\
+from ml_app import node, Dropdown, FeatureSelect
+
+@node(name="EDA Charts", category="Visualisation", color="#8e44ad")
+def eda_charts(
+    df,
+    x_col:     FeatureSelect(),
+    y_col:     FeatureSelect(),
+    group_col: FeatureSelect(),
+):
+    \"\"\"Emit exploratory charts to the Visualisation tab.\"\"\"
+
+    # ── scatter ─────────────────────────────────────────────────
+    scatter_plot(df, x=x_col, y=y_col, color_col=group_col, title="Scatter")
+
+    # ── distribution ────────────────────────────────────────────
+    histogram(df, column=x_col, bins=30, title=f"Distribution of {x_col}")
+    box_plot(df, column=y_col, group_by=group_col, title=f"{y_col} by group")
+
+    # ── correlation heatmap (numeric columns only) ───────────────
+    heatmap(df, title="Correlation Heatmap")
+
+    # ── category breakdown ───────────────────────────────────────
+    counts = df.groupby(group_col)[y_col].sum().reset_index()
+    bar_chart(counts, x=group_col, y=y_col, title=f"{y_col} by {group_col}")
+    pie_chart(counts, labels_col=group_col, values_col=y_col, title="Share")
+
+    return df   # pass-through so the node can be chained
+""",
+        ),
+
+        # ── PREPROCESSING ─────────────────────────────────────────────────
+        (
+            "Preprocessing",
+            "Preprocessing node",
+            """\
+from ml_app import node, Dropdown, FeatureSelect, Toggle, Slider
+import pandas as pd
+import numpy as np
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+
+@node(name="Custom Preprocessor", category="Preprocessing", color="#27ae60")
+def custom_preprocessor(
+    df,
+    num_cols:      FeatureSelect(multi=True),   # numeric columns to scale
+    cat_cols:      FeatureSelect(multi=True),   # categoricals to encode
+    drop_outliers: Toggle(default=False),
+    z_thresh:      Slider(min=1.0, max=5.0, default=3.0),
+):
+    \"\"\"Scale numeric columns, encode categoricals, optionally remove outliers.\"\"\"
+    df = df.copy()
+
+    # 1. Drop duplicate rows
+    df = df.drop_duplicates()
+
+    # 2. Z-score outlier removal on numeric cols
+    if drop_outliers and num_cols:
+        z = np.abs((df[num_cols] - df[num_cols].mean()) / df[num_cols].std())
+        df = df[(z < z_thresh).all(axis=1)]
+
+    # 3. Standard-scale numeric columns
+    if num_cols:
+        df[num_cols] = StandardScaler().fit_transform(df[num_cols])
+
+    # 4. Label-encode categorical columns
+    for col in (cat_cols or []):
+        if col in df.columns:
+            df[col] = LabelEncoder().fit_transform(df[col].astype(str))
+
+    return df
+""",
+        ),
+
+        # ── MACHINE LEARNING ──────────────────────────────────────────────
+        (
+            "Machine Learning",
+            "ML trainer node",
+            """\
+from ml_app import node, Dropdown, FeatureSelect, SpinBox, Toggle
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, mean_squared_error
+
+@node(name="Custom Trainer", category="ML", color="#e74c3c")
+def custom_trainer(
+    df,
+    target:     FeatureSelect(),
+    features:   FeatureSelect(multi=True),
+    task:       Dropdown(options=["classification", "regression"], default="classification"),
+    test_size:  Slider(min=0.1, max=0.5, default=0.2),
+    save_as:    Toggle(default=False),
+):
+    \"\"\"Train a model, emit evaluation charts, optionally save to model store.\"\"\"
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+
+    X = df[features].select_dtypes(include="number")
+    y = df[target]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=42
+    )
+
+    if task == "classification":
+        model = RandomForestClassifier(n_estimators=100, random_state=42)
+        model.fit(X_train, y_train)
+        preds  = model.predict(X_test)
+        score  = accuracy_score(y_test, preds)
+        metric = "accuracy"
+    else:
+        model = RandomForestRegressor(n_estimators=100, random_state=42)
+        model.fit(X_train, y_train)
+        preds  = model.predict(X_test)
+        score  = mean_squared_error(y_test, preds, squared=False)  # RMSE
+        metric = "RMSE"
+
+    # ── emit feature importance chart ────────────────────────────
+    imp_df = pd.DataFrame({"feature": X.columns, "importance": model.feature_importances_})
+    imp_df = imp_df.sort_values("importance", ascending=False)
+    bar_chart(imp_df, x="feature", y="importance", title="Feature Importance")
+
+    # ── optionally save to model store ───────────────────────────
+    if save_as:
+        save_model(model, name=f"custom_{task}_model")
+
+    # ── store score for downstream nodes ─────────────────────────
+    set_variable(f"{metric}_score", round(score, 4))
+
+    # Return predictions appended as a new column
+    df = df.copy()
+    df["prediction"] = model.predict(X)
+    return df
+""",
+        ),
+
+        # ── PIPELINE BUILDER ─────────────────────────────────────────────
+        (
+            "Pipeline Builder",
             "Pipeline builder template",
             """\
 from ml_app import new_pipeline
 
 p = new_pipeline("My Pipeline")
 
-# Add nodes: p.add_node(type_name, x=0, y=0, **properties)
+# p.add_node(type_name, x, y, **node_properties)
 ds      = p.add_node("builtin_dataset", x=80,  y=180, builtin_dataset="iris")
-scaler  = p.add_node("scale_data",      x=320, y=180)
-cluster = p.add_node("kmeans",          x=560, y=180, n_clusters="3")
+imputer = p.add_node("impute_values",   x=320, y=180)
+scaler  = p.add_node("scale_data",      x=560, y=180)
+clf     = p.add_node("random_forest",   x=800, y=180)
 
-# Connect: p.connect(source_handle, "output_port", target_handle, "input_port")
-p.connect(ds,     "dataframe", scaler,  "df")
-p.connect(scaler, "df",        cluster, "df")
+# p.connect(source_handle, output_port, target_handle, input_port)
+p.connect(ds,      "dataframe", imputer, "df")
+p.connect(imputer, "df",        scaler,  "df")
+p.connect(scaler,  "df",        clf,     "df")
 
-p.submit()  # press ▶ Run to create the pipeline tab
+p.submit()   # press ▶ Run to create the tab
 """,
         ),
     ]
@@ -940,11 +1147,22 @@ p.submit()  # press ▶ Run to create the pipeline tab
             }
             QMenu::item { padding: 5px 18px; border-radius: 3px; }
             QMenu::item:selected { background: #094771; color: #fff; }
+            QMenu::item:disabled { color: #666; padding: 3px 10px; font-size: 10px;
+                                   letter-spacing: 0.5px; text-transform: uppercase; }
             QMenu::separator { height: 1px; background: #3e3e42; margin: 3px 8px; }
         """)
 
-        for title, code in self._SNIPPETS:
-            act = menu.addAction(title)
+        current_category = None
+        for category, title, code in self._SNIPPETS:
+            if category != current_category:
+                if current_category is not None:   # add separator between groups
+                    menu.addSeparator()
+                # Category header (disabled / greyed label)
+                header = menu.addAction(f"  {category}")
+                header.setEnabled(False)
+                current_category = category
+
+            act = menu.addAction(f"    {title}")
             act.setData(code)
 
         chosen = menu.exec(self._snippet_btn.mapToGlobal(

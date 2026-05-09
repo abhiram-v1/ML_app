@@ -153,38 +153,43 @@ class CustomTabWidget(QTabWidget):
         self.setTabBar(self._custom_tab_bar)
         # Don't use Qt's built-in close buttons - we draw our own
         self.setTabsClosable(False)
-        self.setStyleSheet("""
-            QTabWidget::pane {
+        from .themes import get_default_theme
+        self.apply_theme(get_default_theme().colors)
+
+    def apply_theme(self, colors) -> None:
+        """Re-apply the tab stylesheet using the given ThemeColors."""
+        self.setStyleSheet(f"""
+            QTabWidget::pane {{
                 border: none;
-                border-top: 1px solid #2a2a2a;
-                background-color: #1e1e1e;
-            }
-            QTabBar {
-                background-color: #252526;
-            }
-            QTabBar::tab {
-                background-color: #2d2d30;
-                color: #9e9e9e;
+                border-top: 1px solid {colors.border_light};
+                background-color: {colors.background_primary};
+            }}
+            QTabBar {{
+                background-color: {colors.background_secondary};
+            }}
+            QTabBar::tab {{
+                background-color: {colors.background_tertiary};
+                color: {colors.text_disabled};
                 padding: 9px 18px;
                 border: none;
-                border-right: 1px solid #1e1e1e;
+                border-right: 1px solid {colors.border_light};
                 font-size: 12px;
                 font-weight: 500;
                 min-width: 90px;
-            }
-            QTabBar::tab:selected {
-                background-color: #1e1e1e;
-                color: #ffffff;
-                border-top: 2px solid #4ec9b0;
+            }}
+            QTabBar::tab:selected {{
+                background-color: {colors.background_primary};
+                color: {colors.text_primary};
+                border-top: 2px solid {colors.accent_primary};
                 font-weight: 600;
-            }
-            QTabBar::tab:hover:!selected {
-                background-color: #37373d;
-                color: #cccccc;
-            }
-            QTabBar::scroller {
+            }}
+            QTabBar::tab:hover:!selected {{
+                background-color: {colors.background_hover};
+                color: {colors.text_secondary};
+            }}
+            QTabBar::scroller {{
                 width: 20px;
-            }
+            }}
         """)
     
     def set_tab_closable(self, index: int, closable: bool):
@@ -234,7 +239,7 @@ from .resource_monitor_strip import ResourceMonitorStrip
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Aurora ML Builder")
+        self.setWindowTitle("FlowLabML")
         # Comfortable default size without overwhelming the editor
         self.resize(1500, 950)
         self.setMinimumSize(1200, 820)
@@ -252,6 +257,10 @@ class MainWindow(QMainWindow):
         # Load and apply theme
         self._apply_theme()
         self.dataset_manager = DatasetManager()
+        # Defer dataset I/O until after the first event-loop cycle so the
+        # window appears before pd.read_csv/json/excel blocks the main thread.
+        from PySide6.QtCore import QTimer as _QTimer
+        _QTimer.singleShot(0, self.dataset_manager.initialize)
         self.registry = build_default_registry()
         
 
@@ -277,8 +286,9 @@ class MainWindow(QMainWindow):
         self._script_tab_counter: int = 0
         self._loading_project: bool = False  # Guard flag to prevent deactivation during load
         # Chart Renderer tab (created only when a Renderer Node is in the graph)
-        self._chart_renderer_tab: Optional[QWidget] = None
+        self._chart_renderer_tab: Optional[QWidget] = None   # legacy ref (most-recently created)
         self._chart_renderer_tab_index: int = -1
+        self._chart_renderer_tabs: dict = {}  # {render_node_id: ChartRendererTab}
 
         # App-level undo (tab add/remove/rename); graph undo is per-tab
         from .undo_manager import AppUndoManager
@@ -314,21 +324,23 @@ class MainWindow(QMainWindow):
         self._add_tab_btn = QToolButton()
         self._add_tab_btn.setText("+")
         self._add_tab_btn.setToolTip("New Pipeline Tab")
-        self._add_tab_btn.setStyleSheet("""
-            QToolButton {
-                background-color: #252526;
+        from .themes import get_default_theme as _gdt
+        _tc = _gdt().colors
+        self._add_tab_btn.setStyleSheet(f"""
+            QToolButton {{
+                background-color: {_tc.background_secondary};
                 border: none;
-                border-left: 1px solid #1e1e1e;
+                border-left: 1px solid {_tc.border_light};
                 font-size: 18px;
                 font-weight: 400;
-                color: #7a7a7a;
+                color: {_tc.text_disabled};
                 padding: 4px 12px;
                 min-height: 34px;
-            }
-            QToolButton:hover {
-                background-color: #37373d;
-                color: #cccccc;
-            }
+            }}
+            QToolButton:hover {{
+                background-color: {_tc.background_hover};
+                color: {_tc.text_secondary};
+            }}
         """)
         self._add_tab_btn.clicked.connect(self._add_new_pipeline_tab)
         self.tab_widget.setCornerWidget(self._add_tab_btn, Qt.Corner.TopRightCorner)
@@ -357,6 +369,7 @@ class MainWindow(QMainWindow):
         self._create_docks()
         self._create_status_bar()
         self._connect_signals()
+        self._apply_theme()
         
         
         # Initialize autosave timer
@@ -598,31 +611,33 @@ class MainWindow(QMainWindow):
             | QDockWidget.DockWidgetFeature.DockWidgetFloatable
             | QDockWidget.DockWidgetFeature.DockWidgetClosable
         )
-        left_panel_dock.setStyleSheet("""
-            QDockWidget {
-                color: #cccccc;
+        from .themes import get_default_theme as _gdt2
+        _dc = _gdt2().colors
+        left_panel_dock.setStyleSheet(f"""
+            QDockWidget {{
+                color: {_dc.text_primary};
                 font-size: 11px;
                 font-weight: 600;
                 letter-spacing: 0.5px;
                 text-transform: uppercase;
-            }
-            QDockWidget::title {
-                background-color: #252526;
+            }}
+            QDockWidget::title {{
+                background-color: {_dc.background_secondary};
                 padding: 6px 10px;
-                border-bottom: 1px solid #1e1e1e;
+                border-bottom: 1px solid {_dc.border_light};
                 text-align: left;
-            }
+            }}
             QDockWidget::close-button,
-            QDockWidget::float-button {
+            QDockWidget::float-button {{
                 background: transparent;
                 border: none;
                 padding: 2px;
-            }
+            }}
             QDockWidget::close-button:hover,
-            QDockWidget::float-button:hover {
-                background-color: #3e3e42;
+            QDockWidget::float-button:hover {{
+                background-color: {_dc.background_hover};
                 border-radius: 3px;
-            }
+            }}
         """)
         self.addDockWidget(Qt.LeftDockWidgetArea, left_panel_dock)
         self.left_panel_dock = left_panel_dock
@@ -641,21 +656,9 @@ class MainWindow(QMainWindow):
             self.models_dock.visibilityChanged.connect(self.models_toggle.setChecked)
     
     def _create_status_bar(self) -> None:
-        """Create status bar with training status label."""
+        """Create status bar."""
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
-
-        # Training status label
-        self.training_status_label = QLabel("Ready")
-        self.training_status_label.setStyleSheet("""
-            QLabel {
-                padding: 5px 10px;
-                background-color: #2d2d30;
-                border: 1px solid #3e3e42;
-                border-radius: 3px;
-            }
-        """)
-        self.status_bar.addPermanentWidget(self.training_status_label)
 
         # Default status message
         self.status_bar.showMessage("Ready")
@@ -663,27 +666,8 @@ class MainWindow(QMainWindow):
         self._gpu_scan_overlay: Optional[QDialog] = None
     
     def _update_training_status(self, message: str, completed: bool = False) -> None:
-        """Update the training status label."""
-        self.training_status_label.setText(message)
-        if completed:
-            self.training_status_label.setStyleSheet("""
-                QLabel {
-                    padding: 5px 10px;
-                    background-color: #1e7e34;
-                    border: 1px solid #2ea043;
-                    border-radius: 3px;
-                    color: #ffffff;
-                }
-            """)
-        else:
-            self.training_status_label.setStyleSheet("""
-                QLabel {
-                    padding: 5px 10px;
-                    background-color: #2d2d30;
-                    border: 1px solid #3e3e42;
-                    border-radius: 3px;
-                }
-            """)
+        """Deprecated."""
+        pass
     
     def _handle_scan_gpu(self) -> None:
         """Show overlay, run GPU scan worker, then update config."""
@@ -884,16 +868,16 @@ class MainWindow(QMainWindow):
             suffix += 1
         return f"{name} ({suffix})"
 
-    def _add_pipeline_tab(self, name: str = "Pipeline") -> 'PipelineTab':
+    def _add_pipeline_tab(self, name: str = "Pipeline", activate: bool = True) -> 'PipelineTab':
         """Create and add a new pipeline tab to the main tab widget."""
         tab = self._build_pipeline_tab()
         self._pipeline_tabs.append(tab)
         
         index = self._insert_tab_before_data_inspector(tab, name)
         
-        # Activate the tab now since we're switching to it
-        tab.activate(self.data_inspector)
-        self.tab_widget.setCurrentIndex(index)
+        if activate:
+            tab.activate(self.data_inspector)
+            self.tab_widget.setCurrentIndex(index)
         
         # Update close buttons (may need to show if now >1 pipeline)
         QTimer.singleShot(0, self._update_tab_close_buttons)
@@ -1113,9 +1097,12 @@ class MainWindow(QMainWindow):
             reg = self.registry
         self._insert_tab_before_data_inspector(tab, name)
         gm = GraphModel.from_dict(graph_dict, reg)
-        tab.node_scene.set_graph_model(gm)
+        if hasattr(tab, "set_graph_model"):
+            tab.set_graph_model(gm)
+        else:
+            tab.node_scene.set_graph_model(gm)
         tab.undo_manager.clear()
-        tab.undo_manager.save_initial_state(tab.node_scene.graph_model, tab.registry)
+        tab.undo_manager.save_initial_state(gm, tab.registry)
         QTimer.singleShot(0, self._update_tab_close_buttons)
         return tab
 
@@ -1946,13 +1933,13 @@ class MainWindow(QMainWindow):
                                 first_ml_tab = False
                             else:
                                 # Create new tab
-                                tab = self._add_pipeline_tab(name)
+                                tab = self._add_pipeline_tab(name, activate=False)
 
                             # Load graph
                             from ..core.pipeline import GraphModel
                             try:
                                 graph_model = GraphModel.from_dict(graph_data, self.registry)
-                                tab.node_scene.set_graph_model(graph_model)
+                                tab.set_graph_model(graph_model)
                             except Exception as tab_exc:
                                 self.status_bar.showMessage(
                                     f"Warning: could not restore tab '{name}': {tab_exc}", 6000)
@@ -1975,7 +1962,7 @@ class MainWindow(QMainWindow):
                     from ..core.pipeline import GraphModel
                     try:
                         graph = self.graph_manager.load_pipeline(str(pipeline_file), self.registry)
-                        tab.node_scene.set_graph_model(graph)
+                        tab.set_graph_model(graph)
                     except Exception as tab_exc:
                         self.status_bar.showMessage(
                             f"Warning: could not restore pipeline: {tab_exc}", 6000)
@@ -2166,7 +2153,7 @@ class MainWindow(QMainWindow):
     
 
     def _update_window_title(self) -> None:
-        title = "Aurora ML Builder"
+        title = "FlowLabML"
         if self._current_project_path:
             title += f" - {self._current_project_path.name}"
         self.setWindowTitle(title)
@@ -2508,7 +2495,7 @@ class MainWindow(QMainWindow):
             should_show = False
             
             # Data Inspector - never closable
-            if widget == self.data_inspector:
+            if widget is self.data_inspector:
                 should_show = False
 
             # Pipeline / DL tabs - always show close button (the close handler
@@ -2516,16 +2503,18 @@ class MainWindow(QMainWindow):
             elif widget in self._pipeline_tabs or widget in self._dl_tabs:
                 should_show = True
 
-            # Settings tab - always closable
-            elif i == self._settings_tab_index:
+            # Settings tab - always closable (use widget identity, not index,
+            # because the index shifts when scripting/archive tabs are added)
+            elif widget is self.settings_panel:
                 should_show = True
+                self._settings_tab_index = i  # keep index in sync while we're here
 
             # Archives panel - always closable
-            elif widget == self.archives_panel:
+            elif widget is self.archives_panel:
                 should_show = True
 
-            # Chart Renderer tab - closable (recreated when Renderer Node is used again)
-            elif widget == self._chart_renderer_tab:
+            # Chart Renderer tab(s) - closable (recreated when Renderer Node is used again)
+            elif widget in self._chart_renderer_tabs.values():
                 should_show = True
 
             # Scripting tabs - always closable
@@ -2603,6 +2592,22 @@ class MainWindow(QMainWindow):
                 return True
         return False
     
+    def _get_render_plot_node_ids(self, tab: QWidget) -> list:
+        """Return a list of node_ids for every render_plot node in the given editor tab's graph."""
+        gm = None
+        if hasattr(tab, "get_graph_model"):
+            gm = tab.get_graph_model()
+        elif hasattr(tab, "node_scene") and getattr(tab.node_scene, "graph_model", None):
+            gm = tab.node_scene.graph_model
+        if not gm or not getattr(gm, "nodes", None):
+            return []
+        return [
+            nid
+            for nid, node in gm.nodes.items()
+            if getattr(node, "definition", None)
+            and getattr(node.definition, "type_name", None) == "render_plot"
+        ]
+
     def _wire_chart_renderer_tab(self) -> None:
         """Set chart_store and connect chart_saved to refresh the Saved Charts panel."""
         if self._chart_renderer_tab is None:
@@ -2615,11 +2620,18 @@ class MainWindow(QMainWindow):
         self._chart_renderer_tab.chart_saved.connect(self.saved_charts_panel.refresh_charts)
 
     def _ensure_chart_renderer_tab_if_needed(self) -> None:
-        """Create and add the Chart Renderer tab if any editor tab's graph contains a Renderer Node."""
-        if self._chart_renderer_tab is not None:
-            return
+        """Create and add the Chart Renderer tab if any editor tab's graph contains a Renderer Node.
+
+        Also registers the auto-created tab in _chart_renderer_tabs keyed by each render_plot
+        node_id found, so _on_charts_ready can reuse the tab instead of spawning a duplicate.
+        """
         for tab in self._pipeline_tabs + self._dl_tabs:
-            if self._graph_has_render_plot(tab):
+            if not self._graph_has_render_plot(tab):
+                continue
+            # Gather all render_plot node IDs from this tab
+            render_node_ids = self._get_render_plot_node_ids(tab)
+
+            if self._chart_renderer_tab is None:
                 from .chart_renderer_tab import ChartRendererTab
                 self._chart_renderer_tab = ChartRendererTab()
                 self._chart_renderer_tab.set_charts([])
@@ -2631,7 +2643,14 @@ class MainWindow(QMainWindow):
                     self._chart_renderer_tab, "Chart Renderer"
                 )
                 QTimer.singleShot(0, self._update_tab_close_buttons)
-                break
+
+            # Assign the auto-tab only to the first render_plot node not yet tracked.
+            # Subsequent nodes are left unregistered — _on_charts_ready creates their own tabs.
+            for nid in render_node_ids:
+                if nid not in self._chart_renderer_tabs:
+                    self._chart_renderer_tabs[nid] = self._chart_renderer_tab
+                    break  # only claim the auto-tab for one node
+            break
     
     def _open_chart_renderer_manual(self) -> None:
         """Open the Chart Renderer tab (create if needed). User can then drag saved charts into it."""
@@ -2659,24 +2678,85 @@ class MainWindow(QMainWindow):
             self.tab_widget.setCurrentIndex(idx)
             self._chart_renderer_tab.setFocus(Qt.FocusReason.OtherFocusReason)
 
-    def _on_charts_ready(self, graph_ids: list) -> None:
-        """Update Chart Renderer tab with new chart IDs and focus it (called when Render Node finishes)."""
-        if not graph_ids:
+    def _on_charts_ready(self, per_node: dict) -> None:
+        """Create/update one Chart Renderer tab per render_plot node and focus the last one."""
+        if not per_node:
             return
-        self._ensure_chart_renderer_tab_if_needed()
-        if self._chart_renderer_tab is None:
-            return
-        # Use sender() to get the pipeline tab that emitted (same tab that ran and has the graph_manager)
-        tab = self.sender()
-        if tab is not None and hasattr(tab, "graph_manager") and getattr(tab, "graph_manager", None) is not None:
-            self._chart_renderer_tab.set_graph_manager(tab.graph_manager)
-        else:
-            # Fallback: use current editor tab's graph_manager (e.g. if signal was queued and sender is unclear)
+
+        # Resolve graph_manager and graph model from the emitting pipeline tab
+        sending_tab = self.sender()
+        graph_manager = None
+        graph_model = None
+        if sending_tab is not None and hasattr(sending_tab, "graph_manager"):
+            graph_manager = getattr(sending_tab, "graph_manager", None)
+        if graph_manager is None:
             editor = self.current_editor_tab()
-            if editor is not None and getattr(editor, "graph_manager", None) is not None:
-                self._chart_renderer_tab.set_graph_manager(editor.graph_manager)
-        self._chart_renderer_tab.set_charts(list(graph_ids))
-        self.focus_chart_renderer_tab()
+            if editor is not None:
+                graph_manager = getattr(editor, "graph_manager", None)
+        if sending_tab is not None and hasattr(sending_tab, "node_scene"):
+            graph_model = getattr(sending_tab.node_scene, "graph_model", None)
+
+        last_tab = None
+        for render_node_id, graph_ids in per_node.items():
+            if not graph_ids:
+                continue
+
+            # Derive tab name from the node's own "tab_name" property
+            tab_label = "Chart Renderer"
+            if graph_model is not None:
+                node_inst = graph_model.nodes.get(render_node_id)
+                if node_inst is not None:
+                    user_name = (node_inst.properties.get("tab_name") or "").strip()
+                    tab_label = user_name if user_name else "Chart Renderer"
+
+            # Ensure uniqueness: if another tab already has this label (but different node), append (1),(2)…
+            existing_labels = {
+                self.tab_widget.tabText(i)
+                for i in range(self.tab_widget.count())
+                if self.tab_widget.widget(i) is not self._chart_renderer_tabs.get(render_node_id)
+            }
+            base_label = tab_label
+            counter = 1
+            while tab_label in existing_labels:
+                tab_label = f"{base_label} ({counter})"
+                counter += 1
+
+            # Create or reuse the tab for this render node
+            if render_node_id not in self._chart_renderer_tabs:
+                from .chart_renderer_tab import ChartRendererTab
+                renderer_tab = ChartRendererTab()
+                renderer_tab.set_charts([])
+                if graph_manager is not None:
+                    renderer_tab.set_graph_manager(graph_manager)
+                renderer_tab.set_chart_store(self.chart_store)
+                try:
+                    renderer_tab.chart_saved.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+                renderer_tab.chart_saved.connect(self.saved_charts_panel.refresh_charts)
+                self._chart_renderer_tabs[render_node_id] = renderer_tab
+                # Keep legacy single-tab ref pointing to the most recently created tab
+                self._chart_renderer_tab = renderer_tab
+                self._insert_tab_before_data_inspector(renderer_tab, tab_label)
+                QTimer.singleShot(0, self._update_tab_close_buttons)
+            else:
+                renderer_tab = self._chart_renderer_tabs[render_node_id]
+                # Rename tab if node was renamed since last run
+                idx = self.tab_widget.indexOf(renderer_tab)
+                if idx >= 0 and self.tab_widget.tabText(idx) != tab_label:
+                    self.tab_widget.setTabText(idx, tab_label)
+
+            if graph_manager is not None:
+                renderer_tab.set_graph_manager(graph_manager)
+            renderer_tab.set_charts(list(graph_ids))
+            last_tab = renderer_tab
+
+        # Focus the last updated tab
+        if last_tab is not None:
+            idx = self.tab_widget.indexOf(last_tab)
+            if idx >= 0:
+                self.tab_widget.setCurrentIndex(idx)
+                last_tab.setFocus()
 
     def _on_tab_close_requested(self, index: int) -> None:
         """Handle tab close request - allow closing pipeline tabs (if more than one) and Settings/Archives tabs."""
@@ -2686,10 +2766,16 @@ class MainWindow(QMainWindow):
         if widget == self.data_inspector:
             return
         
-        # Chart Renderer tab - allow closing; clear refs so it can be recreated when needed
-        if widget == self._chart_renderer_tab:
+        # Chart Renderer tab(s) - allow closing; clear refs so they can be recreated when needed
+        if widget in self._chart_renderer_tabs.values():
             self.tab_widget.removeTab(index)
-            self._chart_renderer_tab = None
+            # Remove from per-node tracking dict
+            key_to_del = next((k for k, v in self._chart_renderer_tabs.items() if v is widget), None)
+            if key_to_del is not None:
+                del self._chart_renderer_tabs[key_to_del]
+            # Keep legacy ref in sync
+            if widget is self._chart_renderer_tab:
+                self._chart_renderer_tab = next(iter(self._chart_renderer_tabs.values()), None)
             self._chart_renderer_tab_index = -1
             QTimer.singleShot(0, self._update_tab_close_buttons)
             return
@@ -2843,31 +2929,111 @@ class MainWindow(QMainWindow):
                     pass
             # Refresh canvas so grid show/hide takes effect immediately.
             if hasattr(tab, "node_scene") and tab.node_scene is not None:
-                tab.node_scene.invalidate(tab.node_scene.sceneRect(), tab.node_scene.BackgroundLayer)
+                tab.node_scene.invalidate(tab.node_scene.sceneRect())
     
     def _apply_theme(self) -> None:
         """Apply the current theme to the application."""
         theme_name = self.config_manager.get_theme()
         font_size = self.config_manager.get_font_size()
         theme = get_theme(theme_name) or get_default_theme()
-        
-        # Apply stylesheet to application
+
+        # Apply Qt stylesheet to all widgets
         app = QApplication.instance()
         if app:
             app.setStyleSheet(theme.get_stylesheet(font_size=font_size))
-        
-        # Update node scene colors if needed
-        if hasattr(self, 'node_scene'):
-            # The node scene will use theme colors from the Colors class
-            # We need to update the node editor to use theme colors dynamically
-            # Force update of all nodes to apply potentially new styles
-            for item in self.node_scene.items():
-                if hasattr(item, 'update'):
-                    item.update()
-                    
-        # Update node style preference globally (hacky but effective for now)
+
+        # Sync the dynamic Colors class used by the node painter / scene
+        from .styles import Colors
+        Colors.update(theme.colors)
+
+        # Update node style preference globally
         from .node_editor import NodeItem
         NodeItem.CURRENT_STYLE = self.config_manager.get_node_style()
+
+        # Re-theme widgets that carry their own hardcoded stylesheets
+        if hasattr(self, "tab_widget"):
+            self.tab_widget.apply_theme(theme.colors)
+        if hasattr(self, "_add_tab_btn"):
+            c = theme.colors
+            self._add_tab_btn.setStyleSheet(f"""
+                QToolButton {{
+                    background-color: {c.background_secondary};
+                    border: none;
+                    border-left: 1px solid {c.border_light};
+                    font-size: 18px;
+                    font-weight: 400;
+                    color: {c.text_disabled};
+                    padding: 4px 12px;
+                    min-height: 34px;
+                }}
+                QToolButton:hover {{
+                    background-color: {c.background_hover};
+                    color: {c.text_secondary};
+                }}
+            """)
+        if hasattr(self, "left_panel_dock"):
+            c = theme.colors
+            self.left_panel_dock.setStyleSheet(f"""
+                QDockWidget {{
+                    color: {c.text_primary};
+                    font-size: 11px;
+                    font-weight: 600;
+                    letter-spacing: 0.5px;
+                    text-transform: uppercase;
+                }}
+                QDockWidget::title {{
+                    background-color: {c.background_secondary};
+                    padding: 6px 10px;
+                    border-bottom: 1px solid {c.border_light};
+                    text-align: left;
+                }}
+                QDockWidget::close-button,
+                QDockWidget::float-button {{
+                    background: transparent;
+                    border: none;
+                    padding: 2px;
+                }}
+                QDockWidget::close-button:hover,
+                QDockWidget::float-button:hover {{
+                    background-color: {c.background_hover};
+                    border-radius: 3px;
+                }}
+            """)
+        if hasattr(self, "settings_panel"):
+            self.settings_panel.apply_theme(theme.colors)
+        for panel_name in ("dataset_panel", "saved_models_panel", "saved_charts_panel"):
+            panel = getattr(self, panel_name, None)
+            if panel is not None and hasattr(panel, "apply_theme"):
+                panel.apply_theme(theme.colors)
+        if hasattr(self, "dataset_panel"):
+            self._refresh_dataset_views()
+        if hasattr(self, "saved_models_panel"):
+            self.saved_models_panel.refresh_models()
+        if hasattr(self, "saved_charts_panel"):
+            self.saved_charts_panel.refresh_charts()
+
+        # Refresh every pipeline tab's scene and view so nodes + background repaint
+        from .pipeline_tab import PipelineTab
+        from .node_editor import ConnectionItem, PortItem
+        from PySide6.QtGui import QBrush, QColor, QPen
+        if not hasattr(self, "tab_widget"):
+            return
+        for i in range(self.tab_widget.count()):
+            tab = self.tab_widget.widget(i)
+            if not hasattr(tab, "node_scene") or not hasattr(tab, "node_view"):
+                continue
+            if not hasattr(tab, "node_scene") or tab.node_scene is None:
+                continue
+            # Update background brush on scene and view
+            tab.node_scene.setBackgroundBrush(QBrush(QColor(Colors.BACKGROUND_PRIMARY)))
+            if hasattr(tab, "node_view") and tab.node_view is not None:
+                tab.node_view.setBackgroundBrush(QBrush(QColor(Colors.BACKGROUND_PRIMARY)))
+            # Repaint all items; refresh connection pens so wires adopt the new color
+            tab.node_scene.invalidate(tab.node_scene.sceneRect())
+            for item in tab.node_scene.items():
+                if isinstance(item, ConnectionItem):
+                    item.setPen(QPen(QColor(Colors.CONNECTION_NORMAL), 2.5))
+                item.update()
     
     def _update_autosave_timer(self) -> None:
         """Update autosave timer based on current settings."""
@@ -2888,5 +3054,3 @@ class MainWindow(QMainWindow):
             elif not self._resource_sampler.is_running():
                 self._resource_sampler.start()
     
-
-

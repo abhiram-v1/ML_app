@@ -1,4 +1,4 @@
-# ML Problems & Workflow Report — Aurora ML Builder
+# ML Problems & Workflow Report — FlowLabML
 
 **Purpose:** Deep analysis of the app’s core system, node diversity, and system architecture; detailed end-to-end report on what ML problems the app can solve with existing nodes; matching to professional workflow and comparison.
 
@@ -8,7 +8,7 @@
 
 ### 1.1 High-Level Architecture
 
-The app is a **visual node-based ML pipeline builder** (Aurora ML Builder) with:
+FlowLabML is a **visual node-based ML pipeline builder** with:
 
 - **UI layer:** PySide6 (Qt); main window, node editor, pipeline tabs, DL tab, visualizations.
 - **Core engine:** `ml_builder/core/` — pipeline execution, graph model, node registry, dataset/model management.
