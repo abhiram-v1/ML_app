@@ -3,6 +3,8 @@
 This is the first packaged beta of Mielin, a visual machine-learning workflow
 builder for Windows.
 
+Mielin is released under the [MIT License](https://github.com/abhiram-v1/ML_app/blob/main/LICENSE).
+
 ## Highlights
 
 - Node-based ML and deep-learning workflow editors.
