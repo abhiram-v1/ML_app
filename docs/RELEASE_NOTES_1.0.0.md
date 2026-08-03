@@ -5,6 +5,13 @@ builder for Windows.
 
 Mielin is released under the [MIT License](https://github.com/abhiram-v1/ML_app/blob/main/LICENSE).
 
+## Data Source hotfix
+
+The installer was rebuilt on August 3, 2026 to restore Data Source profiling
+with pandas 3. The deprecated `infer_datetime_format` argument was replaced by
+the supported mixed-format parser. Existing download links now serve the fixed
+build.
+
 ## Highlights
 
 - Node-based ML and deep-learning workflow editors.
@@ -25,8 +32,8 @@ Mielin is released under the [MIT License](https://github.com/abhiram-v1/ML_app/
 Asset: `Mielin-Setup-1.0.0.exe`
 
 ```text
-SHA-256: 150BCCFB90E73BCF5C242596B7B75BABDA4A46F96815237408BBBB7EFF42A875
-Size: 323,668,554 bytes (approximately 309 MB)
+SHA-256: 9EA56BEAA535BF3A13C03CB27E2E5E11EDA5D2C5638E11CEEB6DDC9EE98D84D7
+Size: 323,615,709 bytes (approximately 309 MB)
 Installed size: approximately 1.2 GB
 Platform: 64-bit Windows 10 or Windows 11
 ```
