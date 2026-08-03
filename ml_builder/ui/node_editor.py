@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import time
 import uuid
 import random
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen
+from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, Signal, QTimer, QSize, QPropertyAnimation, QEasingCurve
+from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen, QIcon
 from PySide6.QtWidgets import (
     QDialog,
     QGraphicsBlurEffect,
+    QGraphicsOpacityEffect,
     QGraphicsEllipseItem,
     QGraphicsItem,
     QGraphicsPathItem,
@@ -29,14 +31,29 @@ from ..core.pipeline import GraphModel
 from .constants import DATASET_MIME_TYPE, MODEL_MIME_TYPE, NODE_MIME_TYPE, COLUMN_MIME_TYPE
 from .styles import Colors
 from .undo_manager import UndoManager
-from .sound_manager import SoundManager
+
 from .dataset_insights_panel import DatasetInsightsPanel
-from PySide6.QtWidgets import QInputDialog, QColorDialog, QLineEdit, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QLabel
+from .painted_editors import (
+    PaintedEditorBase, PaintedDropdown, PaintedSlider, PaintedCheckbox,
+    PaintedColumnSelector, PaintedMultiColumnSelector, PaintedTextInput, PaintedDatasetSelector,
+    PaintedPortCounter, PaintedColorPicker, PaintedBreakpointToggle, PaintedSpawnSelector,
+    PaintedSpectrumPalette,
+)
+from PySide6.QtWidgets import QInputDialog, QLineEdit, QComboBox, QCheckBox, QSpinBox, QDoubleSpinBox, QLabel, QMessageBox
 from PySide6.QtCore import QMimeData
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
 from .widgets import PROPERTY_SCHEMAS, PropertyField, ColorPickerWidget
+from .training_progress_dialog import DeepLearningModeDialog
+from .performance_manager import get_performance_manager
+from ..core.config_manager import get_global_config_manager
 import json
 
+
+
+# ============================================================================
+# ICON CACHE
+# ============================================================================
+_icon_renderer_cache: Dict[str, "QSvgRenderer"] = {}
 
 class NodeDropdownButton(QPushButton):
     """A custom dropdown button that shows a popup menu, works reliably in QGraphicsProxyWidget.
@@ -202,122 +219,9 @@ class NodeDropdownButton(QPushButton):
 
 
 
-class DatasetDropdownButton(NodeDropdownButton):
-    """A dropdown button that refreshes available datasets when opened."""
-    
-    def __init__(self, node_item, parent=None):
-        super().__init__(parent)
-        self._node_item = node_item
-        
-    def _show_popup(self):
-        """Override to refresh datasets from manager before showing popup."""
-        current_selection = self._current_data
-        
-        # Get dataset manager
-        scene = self._node_item.scene()
-        dataset_manager = None
-        if scene and hasattr(scene, 'dataset_manager'):
-            dataset_manager = scene.dataset_manager
-            
-        # Clear and repopulate
-        self.clear()
-        self.addItem("— Select Dataset —", "")
-        
-        current_dataset_name = None
-        
-        if dataset_manager:
-            datasets = dataset_manager.list_datasets()
-            for ref in datasets:
-                display_text = f"{ref.name} ({ref.shape_text})"
-                self.addItem(display_text, ref.dataset_id)
-                if ref.dataset_id == current_selection:
-                    current_dataset_name = ref.name
-        
-        # Restore selection
-        if current_selection:
-            self.setCurrentByData(current_selection)
-            # If currently selected ID is not in the list (e.g. deleted), add placeholder
-            if not current_dataset_name and self.findData(current_selection) < 0:
-                self.addItem(f"Dataset: {current_selection[:8]}...", current_selection)
-                self.setCurrentByData(current_selection)
-                
-        super()._show_popup()
 
-
-class ColumnDropdownButton(NodeDropdownButton):
-    """A dropdown button that also supports drag-and-drop for column selection."""
-    
-    def __init__(self, node_item, prop_key: str, parent=None):
-        super().__init__(parent)
-        self._node_item = node_item
-        self._prop_key = prop_key
-        self.setAcceptDrops(True)
-        self._normal_style = None
-    
-    def setNormalStyle(self, style: str) -> None:
-        """Store the normal style for restoration after drag operations."""
-        self._normal_style = style
-        self.setStyleSheet(style)
-    
-    def _show_popup(self):
-        """Override to refresh columns from connected dataset before showing popup."""
-        # Refresh items with latest columns from connected dataset
-        current_selection = self._current_data
-        
-        # Get fresh columns from the node's connections
-        columns = self._node_item._get_available_columns()
-        
-        # Clear and repopulate
-        self.clear()
-        self.addItem("— Select —", "")
-        for col in columns:
-            self.addItem(col, col)
-        
-        # Restore selection if it exists
-        if current_selection:
-            self.setCurrentByData(current_selection)
-        
-        # Now show the popup (call parent implementation)
-        super()._show_popup()
-    
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasFormat(COLUMN_MIME_TYPE):
-            event.acceptProposedAction()
-            self.setStyleSheet("""
-                QPushButton {
-                    background-color: #2a5a8a;
-                    border: 2px dashed #5a9eff;
-                    border-radius: 4px;
-                    padding: 3px 8px;
-                    color: #ffffff;
-                    font-size: 11px;
-                }
-            """)
-        else:
-            super().dragEnterEvent(event)
-    
-    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
-        if self._normal_style:
-            self.setStyleSheet(self._normal_style)
-        super().dragLeaveEvent(event)
-    
-    def dropEvent(self, event: QDropEvent) -> None:
-        if event.mimeData().hasFormat(COLUMN_MIME_TYPE):
-            try:
-                data = json.loads(bytes(event.mimeData().data(COLUMN_MIME_TYPE)).decode("utf-8"))
-                column = data.get("column")
-                if column:
-                    # Add to items if not present
-                    if self.findData(column) < 0:
-                        self.addItem(column, column)
-                    # Select it
-                    self.setCurrentByData(column)
-                    self.valueChanged.emit(column)
-                    event.acceptProposedAction()
-                    if self._normal_style:
-                        self.setStyleSheet(self._normal_style)
-            except (json.JSONDecodeError, KeyError):
-                pass
+# DatasetDropdownButton — REMOVED (replaced by PaintedDatasetSelector)
+# ColumnDropdownButton — REMOVED (replaced by PaintedColumnSelector)
 
 
 class MultiColumnSelectorButton(QPushButton):
@@ -570,6 +474,12 @@ class MultiColumnSelectorButton(QPushButton):
         self._popup = popup
 
 
+
+
+
+# SingleColumnSelectorButton — REMOVED (replaced by PaintedColumnSelector)
+
+
 class StatisticsMethodsSelectorButton(QPushButton):
     """A button that opens a multi-select popup with categorized statistical methods."""
     
@@ -658,7 +568,7 @@ class StatisticsMethodsSelectorButton(QPushButton):
     def _update_display(self) -> None:
         """Update button text to show selected methods."""
         if not self._selected_methods:
-            self.setText("— All Methods —")
+            self.setText("— Select Methods —")
         elif len(self._selected_methods) == 1:
             label = self.METHOD_LABELS.get(self._selected_methods[0], self._selected_methods[0])
             self.setText(label)
@@ -753,7 +663,7 @@ class StatisticsMethodsSelectorButton(QPushButton):
                 method_label = self.METHOD_LABELS.get(method, method)
                 method_checkbox = QCheckBox(f"  {method_label}")
                 method_checkbox.setProperty("method_key", method)
-                method_checkbox.setChecked(method in self._selected_methods or not self._selected_methods)
+                method_checkbox.setChecked(method in self._selected_methods)
                 method_checkbox.setStyleSheet("""
                     QCheckBox {
                         color: #c0c0c0;
@@ -957,6 +867,12 @@ class BlenderSliderWidget(QWidget):
         """)
         self._edit.returnPressed.connect(self._finish_editing)
         self._edit.editingFinished.connect(self._finish_editing)
+        # Also finish on focus loss even when text is unchanged.
+        _orig_focus_out = self._edit.focusOutEvent
+        def _edit_focus_out(event, _orig=_orig_focus_out):
+            _orig(event)
+            self._finish_editing()
+        self._edit.focusOutEvent = _edit_focus_out
         
     def setValue(self, value: float) -> None:
         """Set the current value."""
@@ -1099,13 +1015,20 @@ class BlenderSliderWidget(QWidget):
             
     def enterEvent(self, event) -> None:
         """Mouse entered widget."""
-        self._hover = True
-        self.update()
+        # Throttle hover updates using performance manager
+        pm = get_performance_manager()
+        if pm.limits.enable_hover_effects and pm.should_update_hover(f"slider_{id(self)}"):
+            self._hover = True
+            self.update()
+        elif not pm.limits.enable_hover_effects:
+            pass  # Skip hover effects entirely in minimal mode
+        else:
+            self._hover = True  # Update state but don't repaint
         
     def leaveEvent(self, event) -> None:
         """Mouse left widget."""
         self._hover = False
-        self.update()
+        self.update()  # Always update on leave to ensure correct visual state
         
     def _update_value_from_pos(self, x: int) -> None:
         """Update value based on mouse x position."""
@@ -1157,7 +1080,12 @@ class PortItem(QGraphicsEllipseItem):
         self.index = index
         
         # Blender-style port colors - brighter and more distinct
-        if port_spec.direction == PortDirection.INPUT:
+        # Special colors for specific port types
+        if port_spec.data_type == "profiler_findings":
+            port_color = QColor("#00BCD4")  # Cyan for profiler findings
+        elif port_spec.data_type == "feature_group":
+            port_color = QColor("#9C27B0")  # Purple for feature groups
+        elif port_spec.direction == PortDirection.INPUT:
             port_color = QColor("#c0c0c0")  # Light gray for inputs
         else:
             port_color = QColor("#7cbd5a")  # Bright green for outputs
@@ -1187,8 +1115,17 @@ class PortItem(QGraphicsEllipseItem):
         self.setAcceptHoverEvents(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setZValue(1)
+        self._hover_throttle_key = f"port_{id(self)}"
     
     def hoverEnterEvent(self, event) -> None:
+        # Throttle hover updates to reduce CPU usage
+        pm = get_performance_manager()
+        if not pm.limits.enable_hover_effects:
+            super().hoverEnterEvent(event)
+            return
+        if not pm.should_update_hover(self._hover_throttle_key):
+            super().hoverEnterEvent(event)
+            return
         self._is_hovered = True
         self.setBrush(QBrush(self._hover_color))
         self.update()
@@ -1199,6 +1136,7 @@ class PortItem(QGraphicsEllipseItem):
         self.setBrush(QBrush(self._base_color))
         # Dark border for Blender-style
         self.setPen(QPen(QColor("#0a0a0a"), 1.5))
+        # Always update on leave to ensure visual state is correct
         self.update()
         super().hoverLeaveEvent(event)
 
@@ -1250,6 +1188,14 @@ class ConnectionItem(QGraphicsPathItem):
         self.update_path()
     
     def hoverEnterEvent(self, event) -> None:
+        # Throttle hover updates to reduce CPU usage
+        pm = get_performance_manager()
+        if not pm.limits.enable_hover_effects:
+            super().hoverEnterEvent(event)
+            return
+        if not pm.should_update_hover(f"conn_{id(self)}"):
+            super().hoverEnterEvent(event)
+            return
         self._is_hovered = True
         self.setPen(QPen(QColor(Colors.CONNECTION_HOVER), 3))
         self.update()
@@ -1258,6 +1204,7 @@ class ConnectionItem(QGraphicsPathItem):
     def hoverLeaveEvent(self, event) -> None:
         self._is_hovered = False
         self.setPen(QPen(QColor(Colors.CONNECTION_NORMAL), 2.5))
+        # Always update on leave to ensure visual state is correct
         self.update()
         super().hoverLeaveEvent(event)
     
@@ -1344,16 +1291,181 @@ class ConnectionItem(QGraphicsPathItem):
         super().mouseReleaseEvent(event)
     
     def contextMenuEvent(self, event) -> None:
-        """Handle right-click to remove joints."""
+        """Handle right-click context menu."""
         scene_pos = event.scenePos()
         clicked_joint = self._get_joint_at(scene_pos)
         
+        # If clicked on a joint, remove it (existing behavior)
         if clicked_joint is not None:
-            # Remove the joint
             self._remove_joint(clicked_joint)
+            event.accept()
+            return
+            
+        # If clicked on path, show menu options
+        if self._is_point_on_path(scene_pos):
+            menu = QMenu()
+            menu.setStyleSheet("""
+                QMenu {
+                    background-color: #252526;
+                    border: 1px solid #3e3e42;
+                    padding: 4px;
+                }
+                QMenu::item {
+                    padding: 6px 20px;
+                    color: #cccccc;
+                }
+                QMenu::item:selected {
+                    background-color: #094771;
+                    color: #ffffff;
+                }
+            """)
+            
+            delete_action = menu.addAction("Delete Connection")
+            insert_action = menu.addAction("Insert Node...")
+            
+            action = menu.exec(event.screenPos())
+            
+            if action == delete_action:
+                self._delete_connection()
+            elif action == insert_action:
+                self._insert_node_at(scene_pos, event.screenPos())
+                
             event.accept()
         else:
             super().contextMenuEvent(event)
+
+    def _delete_connection(self) -> None:
+        """Delete this connection."""
+        scene = self.scene()
+        if not scene:
+            return
+            
+        # Remove from graph model
+        if self.connection in scene.graph_model.connections:
+            scene.graph_model.remove_connection(self.connection)
+            
+        # Remove from scene dictionary
+        key = (self.connection.source_node, self.connection.source_port, 
+               self.connection.target_node, self.connection.target_port)
+        if key in scene._connection_items:
+            del scene._connection_items[key]
+            
+        # Remove visual item
+        scene.removeItem(self)
+
+            
+    def _insert_node_at(self, scene_pos: QPointF, screen_pos: QPoint) -> None:
+        """Insert a new node at the specified position and reroute connections."""
+        scene = self.scene()
+        if not scene:
+            return
+            
+        # Show node palette popup
+        from .palette_popup import NodePalettePopup
+        
+        # Create popup
+        popup = NodePalettePopup(scene.registry)
+        
+        # Store connection info before it might be deleted
+        orig_source_node = self.connection.source_node
+        orig_source_port = self.connection.source_port
+        orig_target_node = self.connection.target_node
+        orig_target_port = self.connection.target_port
+        connection_item = self  # Store reference to self
+        
+        # Track which node type was selected
+        selected_type = [None]  # Use list for mutability in closure
+        
+        def on_node_selected(type_name: str):
+            selected_type[0] = type_name
+            popup.accept()  # Properly end exec() loop
+        
+        popup.node_activated.connect(on_node_selected)
+        
+        # Position and show the popup
+        if hasattr(screen_pos, 'toPoint'):
+            popup.move(screen_pos.toPoint())
+        else:
+            popup.move(screen_pos)
+        popup.show()
+        popup.focus_search()
+        popup.exec()
+        
+        # After popup closes, check if a node was selected
+        if selected_type[0] is None:
+            return
+        
+        type_name = selected_type[0]
+        node_def = scene.registry.get(type_name)
+        if not node_def:
+            return
+        
+        # Create the new node
+        new_node = scene.create_node(node_def, scene_pos)
+        if not new_node:
+            return
+            
+        # Get the new node item
+        new_node_item = scene._node_items.get(new_node.node_id)
+        if not new_node_item:
+            return
+            
+        # --- Rewire connections ---
+        
+        # 1. Connect original source -> new node input (if available)
+        target_input_port = None
+        if new_node.definition.inputs:
+            target_input_port = new_node.definition.inputs[0].name
+            
+        if target_input_port:
+            new_conn1 = Connection(
+                source_node=orig_source_node,
+                source_port=orig_source_port,
+                target_node=new_node.node_id,
+                target_port=target_input_port
+            )
+            scene.graph_model.add_connection(new_conn1)
+            
+            # Visuals for connection 1
+            source_item = scene._node_items.get(orig_source_node)
+            if source_item:
+                s_port = source_item.output_ports.get(orig_source_port)
+                t_port = new_node_item.input_ports.get(target_input_port)
+                if s_port and t_port:
+                    item1 = ConnectionItem(s_port, t_port, new_conn1)
+                    scene.addItem(item1)
+                    key1 = (new_conn1.source_node, new_conn1.source_port, new_conn1.target_node, new_conn1.target_port)
+                    scene._connection_items[key1] = item1
+        
+        # 2. Connect new node output -> original target (if available)
+        source_output_port = None
+        if new_node.definition.outputs:
+            source_output_port = new_node.definition.outputs[0].name
+            
+        if source_output_port:
+            new_conn2 = Connection(
+                source_node=new_node.node_id,
+                source_port=source_output_port,
+                target_node=orig_target_node,
+                target_port=orig_target_port
+            )
+            scene.graph_model.add_connection(new_conn2)
+            
+            # Visuals for connection 2
+            target_item = scene._node_items.get(orig_target_node)
+            if target_item:
+                s_port = new_node_item.output_ports.get(source_output_port)
+                t_port = target_item.input_ports.get(orig_target_port)
+                if s_port and t_port:
+                    item2 = ConnectionItem(s_port, t_port, new_conn2)
+                    scene.addItem(item2)
+                    key2 = (new_conn2.source_node, new_conn2.source_port, new_conn2.target_node, new_conn2.target_port)
+                    scene._connection_items[key2] = item2
+        
+        # 3. Delete the original connection
+        connection_item._delete_connection()
+
+
     
     def _get_joint_at(self, pos: QPointF) -> Optional[int]:
         """Find joint index at given position, or None if no joint there."""
@@ -1505,8 +1617,12 @@ class ConnectionItem(QGraphicsPathItem):
 
     def update_path(self) -> None:
         """Update the connection path, using joints as fixed anchor points."""
+        # Ensure ports are still valid (they may have been recreated)
+        if not self.source_port or not self.source_port.scene():
+            return  # Port is invalid, skip update
+        
         start = self.source_port.scenePos()
-        end = self.target_port.scenePos() if self.target_port else getattr(self, "target_pos", start)
+        end = self.target_port.scenePos() if self.target_port and self.target_port.scene() else getattr(self, "target_pos", start)
         
         # Convert scene coordinates to item coordinates for the path
         start_item = self.mapFromScene(start)
@@ -1526,6 +1642,10 @@ class ConnectionItem(QGraphicsPathItem):
             path.cubicTo(c1, c2, target_point)
             current_point = target_point
         
+        # prepareGeometryChange() MUST be called before setPath() so Qt
+        # invalidates (erases) the old wire region before drawing the new one.
+        # Without this, ghost trail lines appear when nodes are moved.
+        self.prepareGeometryChange()
         self.setPath(path)
     
     def shape(self) -> QPainterPath:
@@ -1869,7 +1989,6 @@ class CommentBoxItem(QGraphicsItem):
                         self._moving_nodes = True
                         try:
                             # Move all contained nodes by the same delta
-                            moved_nodes = []
                             for node_id in self.contained_nodes:
                                 node_item = scene._node_items.get(node_id)
                                 if node_item:
@@ -1879,11 +1998,10 @@ class CommentBoxItem(QGraphicsItem):
                                     node_item.setPos(new_node_pos)
                                     node_item.instance.position = (new_node_pos.x(), new_node_pos.y())
                                     node_item.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
-                                    moved_nodes.append(node_item)
                             
-                            # Refresh connections after moving all nodes
-                            # This ensures connection lines update properly
-                            scene.refresh_connections()
+                            # Deferred refresh — only for contained nodes
+                            for node_id in self.contained_nodes:
+                                scene._schedule_connection_refresh(node_id)
                         finally:
                             self._moving_nodes = False
                 
@@ -1973,11 +2091,15 @@ class NodeItem(QGraphicsItem):
     LARGE_NODE_WIDTH = 340    # For complex nodes with many properties
     MIN_NODE_HEIGHT = 80
     CORNER_RADIUS = 6         # Subtle rounded corners for modern look
+    # Extra margin so boundingRect includes selection glow and custom highlight (prevents ghost trails when moving)
+    PAINT_MARGIN = 10
     EDITOR_SECTION_HEIGHT = 8  # Gap between title and editors
+    # Collapse: ML nodes only; double-click header toggles; state saved in _collapsed
+    _ML_COLLAPSE_DL_TYPES = frozenset({"neural_network", "dl_architecture", "dl_activation_config"})
     EDITOR_SPACING = 44  # Vertical spacing between editors (label + control + gap)
     
     # Global Style Preference
-    CURRENT_STYLE = "blender"  # Default to new Blender-style
+    CURRENT_STYLE = "modern"  # Default node style
     
     # Vertical spacing
     PADDING_TOP = 8
@@ -1990,6 +2112,14 @@ class NodeItem(QGraphicsItem):
     PADDING_HORIZONTAL = 16  # Increased for better spacing
     PORT_INSET = 6       # How far port center is from node edge
     PORT_LABEL_GAP = 8   # Space between port circle and label
+
+    # Architecture view (DL) settings
+    ARCH_VIEW_PADDING_TOP = 4   # Minimal padding above diagram
+    ARCH_VIEW_PADDING_BOTTOM = 8
+    ARCH_VIEW_SIDE_PADDING = 8  # Minimal side padding for more diagram space
+    ARCH_MAX_LAYERS = 8
+    ARCH_MAX_NEURONS_PER_LAYER = 32
+    ARCH_MAX_TOTAL_NEURONS = 256
     
     # Blender-style colors (used when CURRENT_STYLE is "blender")
     HEADER_GRADIENT_TOP = "#4a6fa5"    # Lighter top for bevel
@@ -2046,9 +2176,18 @@ class NodeItem(QGraphicsItem):
         self.height = self.MIN_NODE_HEIGHT
         self.input_ports: Dict[str, PortItem] = {}
         self.output_ports: Dict[str, PortItem] = {}
-        self._inline_editors: Dict[str, QGraphicsProxyWidget] = {}  # Store inline property editors
+        self._inline_editors: Dict[str, QGraphicsProxyWidget] = {}  # Store inline property editors (proxy, being phased out)
+        self._painted_editors: List[PaintedEditorBase] = []  # Zero-widget painted editors (new, fast)
+        self._active_painted_editor: Optional[PaintedEditorBase] = None  # Editor currently handling a drag
+        self._n_components_slider: Optional[BlenderSliderWidget] = None  # Reference to n_components slider for feature_selection
         self._insights_panel_proxy: Optional[QGraphicsProxyWidget] = None  # Insights panel for dataset nodes
         self._insights_panel: Optional[DatasetInsightsPanel] = None
+        self._arch_view_proxy: Optional[QGraphicsProxyWidget] = None
+        self._arch_view_widget = None
+        self._arch_view_expanded = False
+        self._arch_view_height = 0
+        self._arch_view_collapsed_width: Optional[float] = None
+        self._arch_view_collapsed_height: Optional[float] = None
         self.setFlags(
             QGraphicsItem.ItemIsMovable
             | QGraphicsItem.ItemIsSelectable
@@ -2058,21 +2197,17 @@ class NodeItem(QGraphicsItem):
         # Disable caching to prevent artifacts when moving (Blender-style fix)
         self.setCacheMode(QGraphicsItem.NoCache)
         
-        # For python_code nodes, parse the code to get dynamic parameters/ports
-        # This is needed when loading saved graphs
-        if instance.definition.type_name == "python_code":
-            code = instance.properties.get("code", "")
-            if code and code.strip():
-                from ..core.node_sdk.code_parser import update_node_from_code
-                changed, new_props = update_node_from_code(instance.properties, code)
-                if changed:
-                    instance.properties.update(new_props)
+
         
-        # Calculate size first (including space for editors), then create editors, then position ports
-        self._update_size()
-        self._create_inline_editors()  # Create inline property editors
-        self._update_ports()  # Position ports after editors (ports go below editors)
-        self._create_insights_panel()  # Create insights panel for dataset nodes
+        # Calculate size first (estimate), then create editors, then recalculate size (actual), then position ports
+        self._update_size()                  # Initial size estimate
+        self._create_inline_editors()        # Create inline property editors
+        self._update_size_from_editors()     # Recalculate size based on actual editor heights
+        self._update_ports()                 # Position ports after editors (ports go below editors)
+        self._create_insights_panel()        # Create insights panel for dataset nodes
+        # Apply saved collapsed state (ML nodes only; persisted in properties)
+        if self._is_ml_node_collapse_allowed() and self.instance.properties.get("_collapsed", "").lower() == "true":
+            self._set_collapsed(True)
         self.update_paused_state()
     
     def _get_node_width_for_type(self, type_name: str) -> float:
@@ -2080,21 +2215,23 @@ class NodeItem(QGraphicsItem):
         # Large nodes - complex with many properties
         large_nodes = {
             "random_forest", "gradient_boosting", "xgboost", "lightgbm", "catboost",
-            "hyperparameter_tuner", "grid_search", "random_search", "cross_validation",
+            "hyperparameter_tuner", "random_search", "cross_validation",
             "ensemble", "feature_selection", "data_balancer", "data_profiler",
-            "python_code", "shap_explainer", "data_validator",
+            "python_code", "shap_explainer",
             "categorical_encoding", "feature_scaling", "categorical_normalize",
-            "drop_columns", "select_columns",  # Multi-column selection nodes
+            "drop_columns", "select_columns", "group_by",  # Multi-column selection nodes
             # Visualization nodes - many configurable properties
-            "scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot",
-            "feature_distribution", "correlation_heatmap", "loss_curve",
+            "scatter_plot", "feature_distribution", "correlation_heatmap",
             # Dataset nodes - need dropdown for dataset selection
-            "dataset", "test_dataset"
+            "dataset", "test_dataset",
+            # Neural network - many layer/training parameters
+            "neural_network"
         }
         # Small nodes - simple with few or no properties  
         small_nodes = {
             "console", "log", "inspect", "breakpoint", "get_variable", "set_variable",
-            "increment_variable", "metrics", "prediction_output", "prediction_results"
+            "increment_variable", "metrics", "prediction_output", "prediction_results",
+            "render_plot",
         }
         
         if type_name in large_nodes:
@@ -2103,6 +2240,58 @@ class NodeItem(QGraphicsItem):
             return self.SMALL_NODE_WIDTH
         else:
             return self.DEFAULT_NODE_WIDTH
+
+    def _is_ml_node_collapse_allowed(self) -> bool:
+        """True if this node is an ML (pipeline) node and collapse is supported (excludes DL nodes)."""
+        t = self.instance.definition.type_name
+        return t not in self._ML_COLLAPSE_DL_TYPES and not t.startswith("dl_")
+
+    def _set_collapsed(self, collapsed: bool) -> None:
+        """Toggle collapsed state: hide/show property editors, keep ports; position and connections preserved."""
+        # Close any open text editor proxy before changing state so it doesn't
+        # get stranded when the node resizes or hides its editors.
+        for ped in self._painted_editors:
+            if getattr(ped, '_edit_proxy', None) is not None and getattr(ped, '_editing', False):
+                ped._editing = False
+                if ped._edit_proxy.scene():
+                    ped._edit_proxy.scene().removeItem(ped._edit_proxy)
+                ped._edit_proxy = None
+                self.update()
+
+        self.instance.properties["_collapsed"] = "true" if collapsed else "false"
+        self.prepareGeometryChange()
+        if collapsed:
+            for proxy in self._inline_editors.values():
+                proxy.setVisible(False)
+            if self._insights_panel_proxy:
+                self._insights_panel_proxy.setVisible(False)
+            effective_inputs = self.instance.get_effective_inputs() if hasattr(self.instance, "get_effective_inputs") else self.instance.definition.inputs
+            effective_outputs = self.instance.get_effective_outputs()
+            max_ports = max(len(effective_inputs), len(effective_outputs))
+            self.height = self._calculate_height(max_ports)
+            self._update_ports()
+        else:
+            for proxy in self._inline_editors.values():
+                proxy.setVisible(True)
+            if self._insights_panel_proxy:
+                self._insights_panel_proxy.setVisible(True)
+            # _update_size() first to recalculate the full expanded height
+            # (critical for nodes with special height logic like categorical_encoding)
+            self._update_size()
+            self._update_size_from_editors()
+            self._update_ports()
+        self.update()
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            # Refresh connections to follow port positions
+            scene.refresh_connections(dirty_node_ids={self.instance.node_id})
+            scene.state_changed.emit()
+
+    def _is_point_in_header(self, local_pos: QPointF) -> bool:
+        """True if local_pos is inside the node header (title bar used for dragging)."""
+        header_height = self.TITLE_HEIGHT + self.PADDING_TOP
+        top = -self.height / 2
+        return top <= local_pos.y() <= top + header_height and -self.width / 2 <= local_pos.x() <= self.width / 2
 
     def update_paused_state(self) -> None:
         """Update visual state based on paused property."""
@@ -2133,13 +2322,19 @@ class NodeItem(QGraphicsItem):
                 # Not transformed yet - keep the code editor button
                 pass
         
+        # Feature Router - special handling with Refresh button (before schema check)
+        if self.instance.definition.type_name == "feature_router":
+            self._create_feature_router_button()
+            return
+        
         if not schema:
             return
         
-        # Visualization nodes - show more properties
+        # Visualization nodes - show more properties (including histogram bar color, etc.)
         visualization_nodes = {
-            "scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot",
-            "feature_distribution", "correlation_heatmap", "loss_curve", "model_comparison"
+            "histogram", "scatter_plot", "box_plot", "line_plot",
+            "feature_distribution", "correlation_heatmap",
+            "roc_curve", "pr_curve", "confusion_matrix", "residual_plot", "prediction_vs_actual",
         }
         is_visualization_node = self.instance.definition.type_name in visualization_nodes
         
@@ -2160,20 +2355,25 @@ class NodeItem(QGraphicsItem):
             ml_model_nodes = {
                 "random_forest", "gradient_boosting", "xgboost", "lightgbm", "catboost",
                 "linear_regression", "logistic_regression", "decision_tree", "svm",
-                "adaboost", "knn", "naive_bayes"
+                "adaboost", "knn", "naive_bayes", "neural_network"
             }
             is_ml_model = self.instance.definition.type_name in ml_model_nodes
+            is_neural_network = self.instance.definition.type_name == "neural_network"
             
-            # For other nodes, skip styling/color properties
+            # For other nodes, skip only non-critical styling/text properties.
+            # Color properties are now shown inline using the ModernColorDialog-based picker.
             skip_patterns = [
-                "background_color", "grid_color", "line_color", "point_color", 
-                "curve_color", "bar_color", "train_color", "val_color", "value_color",
-                "diagonal_color", "gradient_start", "gradient_end", "colormap",
-                "x_label", "y_label", "z_label", "title", "legend_visible", 
+                "x_label", "y_label", "title", "legend_visible",
                 "grid_visible", "show_values", "show_ap", "show_auc",
-                "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
+                "smoothing_", "invert_x", "invert_y", "swap_axes", "colormap",
             ]
-            MAX_INLINE_EDITORS = 8 if is_ml_model else 5  # More for ML models to show save_model
+            # Neural networks have many parameters (epochs, layers, neurons, etc.), so allow more editors
+            if is_neural_network:
+                MAX_INLINE_EDITORS = 12
+            elif is_ml_model:
+                MAX_INLINE_EDITORS = 8  # More for ML models to show save_model
+            else:
+                MAX_INLINE_EDITORS = 5
         
         # Calculate starting Y position for editors (below title, above ports)
         editor_start_y = -self.height / 2 + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
@@ -2197,6 +2397,33 @@ class NodeItem(QGraphicsItem):
             elif strategy == "winsorize":
                 allowed_props.add("winsorize_limit")
         
+        # Special handling for feature_selection/extraction mode toggle
+        elif self.instance.definition.type_name == "feature_selection":
+            extraction_mode = self.instance.properties.get("extraction_mode", "false") == "true"
+            allowed_props = {"extraction_mode"}  # Checkbox always visible
+            if extraction_mode:
+                # Extraction mode: show extraction methods and n_components (no target needed)
+                allowed_props.update({"extraction_method", "n_components"})
+                # Show kernel only for kernel_pca
+                if self.instance.properties.get("extraction_method", "pca") == "kernel_pca":
+                    allowed_props.add("kernel")
+            else:
+                # Selection mode: show target column (required) and selection methods
+                allowed_props.update({"target_column", "method", "k"})
+        
+        # Special handling for dl_architecture: dynamic layer sliders based on num_hidden_layers
+        # Skip if architecture view is expanded (only show diagram)
+        elif self.instance.definition.type_name == "dl_architecture":
+            if self._arch_view_expanded:
+                # When expanded, hide all inline editors - only show the NN diagram
+                allowed_props = set()  # Empty set means no editors shown
+            else:
+                num_hidden = int(self.instance.properties.get("num_hidden_layers", "1") or 1)
+                allowed_props = {"num_hidden_layers"}
+                # Only show layer sliders up to the selected number of hidden layers
+                for i in range(1, num_hidden + 1):
+                    allowed_props.add(f"layer{i}_neurons")
+        
         # Create editors for each property in schema
         for prop_key, prop_field in schema.items():
             # Stop if we've reached the limit
@@ -2215,22 +2442,93 @@ class NodeItem(QGraphicsItem):
             if any(pattern in prop_key.lower() for pattern in skip_patterns):
                 continue
             
+            # Track how many painted editors exist before this call
+            _painted_before = len(self._painted_editors)
+
             editor_widget = self._create_property_editor(prop_key, prop_field, editor_width)
-            if editor_widget:
+
+            # Check if a painted editor was added (returned None but appended to _painted_editors)
+            _painted_added = len(self._painted_editors) > _painted_before
+
+            if _painted_added:
+                # A painted editor was created — no proxy needed, but count the height
+                new_ed = self._painted_editors[-1]
+                current_y += new_ed.TOTAL_HEIGHT + 4  # gap
+                editor_count += 1
+            elif editor_widget:
                 proxy = QGraphicsProxyWidget(self)
                 proxy.setWidget(editor_widget)
                 proxy.setFlags(
                     QGraphicsItem.ItemIsFocusable |
-                    QGraphicsItem.ItemIsSelectable |
-                    QGraphicsItem.ItemSendsGeometryChanges
+                    QGraphicsItem.ItemIsSelectable
                 )
                 proxy.setAcceptHoverEvents(True)
                 proxy.setAcceptedMouseButtons(Qt.LeftButton | Qt.RightButton)
                 proxy.setPos(editor_x, current_y)
                 proxy.setZValue(10)
                 self._inline_editors[prop_key] = proxy
-                current_y += self.EDITOR_SPACING
+                
+                # Use actual widget height if available (for dynamic-height editors like per-column encoding)
+                widget_height = editor_widget.height() if editor_widget.height() > 0 else editor_widget.sizeHint().height()
+                if widget_height > self.EDITOR_SPACING:
+                    current_y += widget_height + 4  # Add small gap
+                else:
+                    current_y += self.EDITOR_SPACING
                 editor_count += 1
+    
+    def _create_feature_router_button(self) -> None:
+        """Create the Refresh Ports button for Feature Router nodes."""
+        # Clear existing editors first
+        self._clear_inline_editors()
+        
+        # Calculate position
+        editor_start_y = -self.height / 2 + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
+        editor_x = -self.width / 2 + self.PADDING_HORIZONTAL
+        editor_width = max(200, self.width - 2 * self.PADDING_HORIZONTAL)
+        
+        # Create Refresh Ports button (icon-only)
+        refresh_btn = QPushButton("⟳")
+        btn_size = 26
+        refresh_btn.setFixedSize(btn_size, btn_size)
+        refresh_btn.setToolTip("Refresh ports")
+        refresh_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #6A1B9A;
+                border: 1px solid #9C27B0;
+                border-radius: 4px;
+                padding: 0px;
+                color: #ffffff;
+                font-size: 12px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #8E24AA;
+                border: 1px solid #CE93D8;
+            }
+            QPushButton:pressed {
+                background-color: #4A148C;
+            }
+        """)
+        
+        def on_refresh_clicked():
+            # Find the pipeline tab and call refresh
+            scene = self.scene()
+            if scene and hasattr(scene, '_pipeline_tab'):
+                tab = scene._pipeline_tab
+                success, error_msg = tab.refresh_feature_router_ports(self.instance.node_id)
+                if not success:
+                    # Use existing status message system
+                    tab.status_message.emit(f"Feature Router: {error_msg}", False)
+                else:
+                    tab.status_message.emit("Feature Router: Ports updated successfully", True)
+        
+        refresh_btn.clicked.connect(on_refresh_clicked)
+        
+        proxy = QGraphicsProxyWidget(self)
+        proxy.setWidget(refresh_btn)
+        proxy.setPos(editor_x + (editor_width - btn_size) / 2, editor_start_y)
+        proxy.setZValue(10)
+        self._inline_editors["_refresh_btn"] = proxy
     
     def _get_python_code_dynamic_schema(self) -> Dict[str, PropertyField]:
         """Get dynamic property schema for python_code nodes from parsed parameters."""
@@ -2256,17 +2554,13 @@ class NodeItem(QGraphicsItem):
                     default=str(param.get("default", 0)),
                     options=None,
                     required=False,
+                    property_type="slider",
+                    slider_min=param.get("min", 0),
+                    slider_max=param.get("max", 100),
+                    slider_step=param.get("step", 1),
+                    slider_decimals=param.get("decimals", 0),
                 )
-                # Store slider metadata for UI
-                from ..core.node_sdk.ui_generator import _SDK_PROPERTY_METADATA
-                if self.instance.definition.type_name not in _SDK_PROPERTY_METADATA:
-                    _SDK_PROPERTY_METADATA[self.instance.definition.type_name] = {}
-                _SDK_PROPERTY_METADATA[self.instance.definition.type_name][name] = {
-                    "min": param.get("min", 0),
-                    "max": param.get("max", 100),
-                    "step": param.get("step", 1),
-                    "is_float": param.get("step", 1) < 1,
-                }
+
             elif param_type == "checkbox":
                 schema[name] = PropertyField(
                     label=param.get("label", name.replace('_', ' ').title()),
@@ -2282,7 +2576,59 @@ class NodeItem(QGraphicsItem):
                     options=options,
                     required=False,
                 )
-        
+            elif param_type == "feature_select":
+                schema[name] = PropertyField(
+                    label=param.get("label", name.replace('_', ' ').title()),
+                    default=param.get("default", ""),
+                    options=None,
+                    required=False,
+                    property_type="column",
+                )
+            elif param_type == "multi_feature_select":
+                schema[name] = PropertyField(
+                    label=param.get("label", name.replace('_', ' ').title()),
+                    default=param.get("default", ""),
+                    options=None,
+                    required=False,
+                    property_type="multi_column",
+                )
+            elif param_type == "text":
+                schema[name] = PropertyField(
+                    label=param.get("label", name.replace('_', ' ').title()),
+                    default=param.get("default", ""),
+                    options=None,
+                    required=False,
+                    property_type="text",
+                )
+            elif param_type == "color_picker":
+                schema[name] = PropertyField(
+                    label=param.get("label", name.replace('_', ' ').title()),
+                    default=param.get("default", "#3498db"),
+                    options=None,
+                    required=False,
+                    property_type="color_picker",
+                )
+            elif param_type == "palette_picker":
+                schema[name] = PropertyField(
+                    label=param.get("label", name.replace('_', ' ').title()),
+                    default=param.get("default", ""),
+                    options=None,
+                    required=False,
+                    property_type="palette_picker",
+                )
+            elif param_type == "spinbox":
+                schema[name] = PropertyField(
+                    label=param.get("label", name.replace('_', ' ').title()),
+                    default=str(param.get("default", 10)),
+                    options=None,
+                    required=False,
+                    property_type="slider",
+                    slider_min=param.get("min", 0),
+                    slider_max=param.get("max", 100),
+                    slider_step=param.get("step", 1),
+                    slider_decimals=0,
+                )
+
         return schema
     
     def _clear_inline_editors(self) -> None:
@@ -2291,6 +2637,11 @@ class NodeItem(QGraphicsItem):
             if proxy.scene():
                 proxy.scene().removeItem(proxy)
         self._inline_editors.clear()
+        # Clear slider reference when editors are cleared
+        self._n_components_slider = None
+        # Clear painted editors
+        self._painted_editors.clear()
+        self._active_painted_editor = None
     
     def _clear_insights_panel(self) -> None:
         """Remove insights panel."""
@@ -2300,16 +2651,100 @@ class NodeItem(QGraphicsItem):
             self._insights_panel_proxy = None
         self._insights_panel = None
     
+    def _reposition_inline_editors(self) -> None:
+        """Reposition proxy editors based on current node height.
+        
+        Proxy editors are positioned below painted editors (which are drawn
+        at computed offsets during paint() and don't need explicit positioning).
+        """
+        if not self._inline_editors:
+            return
+        
+        # Calculate starting Y position: below title + painted editors
+        editor_start_y = -self.height / 2 + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
+        editor_start_y += self._total_painted_editor_height()  # skip past painted editors
+        editor_x = -self.width / 2 + self.PADDING_HORIZONTAL
+        
+        current_y = editor_start_y
+        for prop_key, proxy in self._inline_editors.items():
+            proxy.setPos(editor_x, current_y)
+            widget = proxy.widget()
+            if widget:
+                widget_height = widget.height() if widget.height() > 0 else self.EDITOR_SPACING
+                current_y += max(widget_height, self.EDITOR_SPACING)
+            else:
+                current_y += self.EDITOR_SPACING
+    
     def refresh_inline_editors(self) -> None:
         """Refresh inline editors (e.g., when properties change)."""
         self._update_size()  # Update size first to accommodate new editors
         self._create_inline_editors()
+        self._update_size_from_editors()  # Recalculate based on actual editor heights
+        self._update_ports()  # Reposition ports below editors (this will refresh connections)
+        # Update n_components slider max if it exists (for feature_selection nodes)
+        if self.instance.definition.type_name == "feature_selection":
+            self._update_n_components_slider_max()
+        if self.instance.definition.type_name == "dl_architecture" and self._arch_view_expanded:
+            layers = self._get_architecture_layers()
+            self._ensure_arch_view_widget(layers)
+            self._update_arch_view_position()
+        # Re-apply collapsed state if ML node was collapsed (e.g. after property-driven refresh)
+        if self._is_ml_node_collapse_allowed() and self.instance.properties.get("_collapsed", "").lower() == "true":
+            self._set_collapsed(True)
         self.prepareGeometryChange()
         self.update()
     
     def _create_property_editor(self, prop_key: str, prop_field: PropertyField, width: int) -> Optional[QWidget]:
         """Create an inline property editor widget."""
         current_value = self.instance.properties.get(prop_key, prop_field.default)
+        
+        node_type = self.instance.definition.type_name
+        
+        # Multi-column selector for Group By → PaintedMultiColumnSelector with JSON format
+        if prop_key == "group_by_columns" and node_type == "group_by":
+            self._painted_editors.append(PaintedMultiColumnSelector(
+                prop_key, prop_field.label, default=current_value,
+                column_source=self._get_available_columns,
+                use_json_format=True,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
+        
+        # Spawn Use: spawn_channel → PaintedSpawnSelector (lazy, always fresh)
+        if prop_key == "spawn_channel" and node_type == "spawn_use":
+            def _get_spawn_sources() -> list:
+                """Return [(channel_id, display_label), ...] for all Spawn nodes."""
+                scene = self.scene()
+                if not scene or not hasattr(scene, "graph_model") or not scene.graph_model:
+                    return []
+                result = []
+                for nid, inst in scene.graph_model.nodes.items():
+                    if inst.definition.type_name == "spawn" and nid != self.instance.node_id:
+                        ch = nid[:6]
+                        result.append((ch, f"Spawn #{ch}"))
+                result.sort(key=lambda x: x[0])
+                return result
+
+            self._painted_editors.append(PaintedSpawnSelector(
+                prop_key, "Source Spawn",
+                default=current_value,
+                spawn_source=_get_spawn_sources,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
+        
+        # Spawn Use: exec_order → PaintedPortCounter (min=2, max=99)
+        if prop_key == "exec_order" and node_type == "spawn_use":
+            try:
+                val = int(current_value)
+            except ValueError:
+                val = 2
+            self._painted_editors.append(PaintedPortCounter(
+                prop_key, prop_field.label,
+                value=val, min_val=2, max_val=99,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
         
         # Skip JSON array properties - these need special handling (too complex for inline)
         if "json array" in prop_field.label.lower():
@@ -2318,266 +2753,273 @@ class NodeItem(QGraphicsItem):
             return None
         
         # Multi-column selector for encoding, scaling, normalization, and column selection nodes
-        node_type = self.instance.definition.type_name
-        
-        # For python_code nodes, check if this property is a dynamic parameter
-        # by checking if there's SDK metadata for it
+        # For python_code nodes, route all SDK-defined parameter types properly
         if node_type == "python_code":
-            from ..core.node_sdk.ui_generator import _SDK_PROPERTY_METADATA
-            sdk_meta = _SDK_PROPERTY_METADATA.get(node_type, {}).get(prop_key)
-            if sdk_meta:
-                # This is a dynamic slider parameter - use numeric editor
-                return self._create_numeric_editor(prop_key, prop_field, current_value, width)
-            # Skip code property - double-click opens editor, no inline buttons needed
             if prop_key == "code":
                 return None
+            # Multi-column selector (FeatureSelect with multi=True)
+            if prop_field.property_type == "multi_column":
+                self._painted_editors.append(PaintedMultiColumnSelector(
+                    prop_key, prop_field.label, default=current_value,
+                    column_source=self._get_available_columns,
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Single-column selector (FeatureSelect)
+            if prop_field.property_type == "column":
+                self._painted_editors.append(PaintedColumnSelector(
+                    prop_key, prop_field.label, default=current_value,
+                    column_source=self._get_available_columns,
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Color picker (ColorPicker — modern HSV dialog)
+            if prop_field.property_type == "color_picker":
+                self._painted_editors.append(PaintedColorPicker(
+                    prop_key, prop_field.label,
+                    default=current_value or prop_field.default or "#3498db",
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Palette picker (PalettePicker — spectrum hue-range dialog)
+            if prop_field.property_type == "palette_picker":
+                self._painted_editors.append(PaintedSpectrumPalette(
+                    prop_key, prop_field.label,
+                    default=current_value or prop_field.default or "",
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Boolean checkbox (Toggle)
+            if prop_field.options and set(prop_field.options) == {"true", "false"}:
+                checked = (current_value or prop_field.default).lower() in ("true", "1", "yes")
+                self._painted_editors.append(PaintedCheckbox(
+                    prop_key, prop_field.label, checked,
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Regular dropdown (Dropdown)
+            if prop_field.options:
+                self._painted_editors.append(PaintedDropdown(
+                    prop_key, prop_field.label, prop_field.options,
+                    default=current_value or prop_field.default,
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Slider / SpinBox (property_type="slider")
+            slider = self._build_painted_slider(prop_key, prop_field, current_value)
+            if slider:
+                self._painted_editors.append(slider)
+                return None
+            # Text input (TextInput) and any remaining types
+            self._painted_editors.append(PaintedTextInput(
+                prop_key, prop_field.label,
+                default=current_value or prop_field.default,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
         
-        if prop_key == "columns" and node_type in ("categorical_encoding", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns", "outlier_treatment", "distribution_transform", "statistics"):
-            return self._create_multi_column_selector(prop_key, prop_field, current_value, width)
+        if prop_key == "columns" and node_type in ("categorical_encoding", "rename_columns", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns", "outlier_treatment", "distribution_transform", "statistics", "correlation_analysis", "distribution_analysis", "derived_expression"):
+            # For categorical_encoding, use the special per-column encoding selector (keep as proxy — complex widget)
+            if node_type == "categorical_encoding":
+                return self._create_per_column_encoding_selector(prop_key, prop_field, current_value, width)
+            # For rename_columns, use the special per-column renaming selector
+            if node_type == "rename_columns":
+                return self._create_per_column_rename_selector(prop_key, prop_field, current_value, width)
+            # Multi-column selector → PaintedMultiColumnSelector
+            self._painted_editors.append(PaintedMultiColumnSelector(
+                prop_key, prop_field.label, default=current_value,
+                column_source=self._get_available_columns,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
         
-        # Statistics methods multi-selector for statistics node
+        # Single-column selector for Target Column → PaintedColumnSelector
+        if prop_key == "target_column":
+            self._painted_editors.append(PaintedColumnSelector(
+                prop_key, prop_field.label, default=current_value,
+                column_source=self._get_available_columns,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
+
+        # Multi-column selector for DL Activation Config target columns
+        if prop_key == "target_columns" and node_type == "dl_activation_config":
+            self._painted_editors.append(PaintedMultiColumnSelector(
+                prop_key, prop_field.label, default=current_value,
+                column_source=self._get_available_columns,
+                use_json_format=True,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
+        
+        # For categorical_encoding: hide all other properties - only show per-column selector
+        if node_type == "categorical_encoding":
+            if prop_key == "column_encodings":
+                return None
+            if prop_key in ("encoding_method", "handle_unknown", "hash_features"):
+                return None
+        
+        # For rename_columns: hide all other properties - only show per-column selector
+        if node_type == "rename_columns":
+            if prop_key == "rename_mapping":
+                return None
+        
+        # Statistics methods multi-selector — keep as proxy (complex popup with checkboxes)
         if prop_key == "statistics_methods" and node_type == "statistics":
             return self._create_statistics_methods_selector(prop_key, prop_field, current_value, width)
         
-        # Dataset selector dropdown for dataset nodes
+        # Dataset selector → PaintedDatasetSelector
         if prop_key == "dataset_id" and node_type in ("dataset", "test_dataset"):
-            return self._create_dataset_dropdown(prop_key, prop_field, current_value, width)
+            self._painted_editors.append(PaintedDatasetSelector(
+                prop_key, prop_field.label, default=current_value,
+                dataset_source=self._get_dataset_list_for_painted_editor,
+                on_value_changed=self._on_painted_dataset_changed,
+            ))
+            return None
         
-        # Color properties - use color picker
-        if "color" in prop_key.lower() and prop_key != "color_by":
-            return self._create_color_editor(prop_key, prop_field, current_value, width)
+        # Spectrum Palette for visualization nodes that support multi-color palettes
+        if node_type in ("box_plot", "histogram", "scatter_plot", "line_plot") and prop_key == "color_palette":
+            self._painted_editors.append(PaintedSpectrumPalette(
+                prop_key, prop_field.label, default=current_value or "",
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
+
+        # Color properties → PaintedColorPicker (swatch + dialog)
+        if "color" in prop_key.lower() and prop_key != "color_by" and prop_key != "color_palette":
+            self._painted_editors.append(PaintedColorPicker(
+                prop_key, prop_field.label, default=current_value or prop_field.default or "#007acc",
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
         
-        # Column dropdown (with drag-and-drop support) - single column only
-        if any(col_key in prop_key.lower() for col_key in ["column", "feature", "x_column", "y_column", "z_column", "color_by"]):
-            # Only handle single column properties, not multi-column (JSON arrays)
-            if "json array" not in prop_field.label.lower():
-                return self._create_column_dropdown(prop_key, prop_field, current_value, width)
+        # Derived Expression — keep as proxy (multi-line QTextEdit with syntax highlighting)
+        if node_type == "derived_expression" and prop_key == "expression":
+            return self._create_derived_expression_editor(prop_key, prop_field, current_value, width)
+
+        # Visualization & generic column properties → PaintedColumnSelector
+        _viz_single_column_types = ("histogram", "scatter_plot", "box_plot", "line_plot")
+        _viz_single_column_props = ("column", "x_column", "y_column", "group_by", "series_by")
+        if node_type in _viz_single_column_types and prop_key in _viz_single_column_props:
+            self._painted_editors.append(PaintedColumnSelector(
+                prop_key, prop_field.label, default=current_value,
+                column_source=self._get_available_columns,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None
+
+        # Column dropdown (generic column properties) → PaintedColumnSelector
+        if not (node_type == "create_column" and prop_key == "column_name"):
+            if any(col_key in prop_key.lower() for col_key in ["column", "feature", "group_by", "series_by", "x_column", "y_column", "color_by"]):
+                if "json array" not in prop_field.label.lower():
+                    self._painted_editors.append(PaintedColumnSelector(
+                        prop_key, prop_field.label, default=current_value,
+                        column_source=self._get_available_columns,
+                        on_value_changed=self._on_painted_editor_changed,
+                    ))
+                    return None
         
-        # Options/choices - use ComboBox
+        # Options/choices — route to painted editors (zero-proxy) where possible
         if prop_field.options:
-            # Boolean checkbox for true/false
+            # Breakpoint active toggle → PaintedBreakpointToggle (red glow circle)
+            if prop_key == "active" and node_type == "breakpoint":
+                is_active = (current_value or prop_field.default).lower() == "true"
+                self._painted_editors.append(PaintedBreakpointToggle(
+                    prop_key, prop_field.label, active=is_active,
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Boolean checkbox → PaintedCheckbox (toggle switch)
             if len(prop_field.options) == 2 and set(prop_field.options) == {"true", "false"}:
-                return self._create_checkbox_editor(prop_key, prop_field, current_value, width)
-            # Regular dropdown
-            return self._create_dropdown_editor(prop_key, prop_field, current_value, width)
+                checked = current_value.lower() in ("true", "1", "yes")
+                self._painted_editors.append(PaintedCheckbox(
+                    prop_key, prop_field.label, checked,
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None  # skip proxy creation
+            # Regular dropdown → PaintedDropdown
+            self._painted_editors.append(PaintedDropdown(
+                prop_key, prop_field.label, prop_field.options,
+                default=current_value or prop_field.default,
+                on_value_changed=self._on_painted_editor_changed,
+            ))
+            return None  # skip proxy creation
         
-        # Numeric inputs - check by common keywords
-        # Special case: row_limit on dataset nodes should use snapping slider with dataset row count
+        # Dataset row_limit → PaintedSlider with dataset-aware max
         if prop_key == "row_limit" and node_type == "dataset":
+            row_slider = self._build_painted_row_limit_slider(prop_key, current_value)
+            if row_slider:
+                self._painted_editors.append(row_slider)
+                return None
+            # Fallback to proxy if build fails
             return self._create_row_limit_slider(prop_key, prop_field, current_value, width)
         
-        if any(key in prop_key.lower() for key in ["size", "width", "alpha", "bins", "window", "sigma", "degree", "ratio", "rate", "tolerance", "state", "iter", "percentile", "multiplier", "threshold", "limit", "n_", "max_", "min_", "num_"]):
+        # Numeric / slider properties → PaintedSlider
+        _is_numeric_prop = (
+            prop_field.property_type == "slider"
+            or any(key in prop_key.lower() for key in [
+                "size", "width", "alpha", "bins", "window", "sigma", "degree",
+                "ratio", "rate", "tolerance", "state", "iter", "percentile",
+                "multiplier", "threshold", "limit", "n_", "max_", "min_",
+                "num_", "epoch", "batch", "neurons", "layers", "dropout",
+            ])
+        )
+        if _is_numeric_prop:
+            # Port counter → PaintedPortCounter (up/down arrows)
+            if prop_key == "num_ports" and node_type == "breakpoint":
+                try:
+                    num_val = int(current_value) if current_value else 1
+                except ValueError:
+                    num_val = 1
+                self._painted_editors.append(PaintedPortCounter(
+                    prop_key, "Ports", value=num_val,
+                    on_value_changed=self._on_painted_editor_changed,
+                ))
+                return None
+            # Build PaintedSlider with the same range-detection logic as _create_numeric_editor
+            slider = self._build_painted_slider(prop_key, prop_field, current_value)
+            if slider:
+                self._painted_editors.append(slider)
+                return None  # skip proxy creation
+            # Fallback to proxy if we couldn't build a painted slider
             return self._create_numeric_editor(prop_key, prop_field, current_value, width)
         
-        # Default: text input
-        return self._create_text_editor(prop_key, prop_field, current_value, width)
+        # Default: text input → PaintedTextInput
+        self._painted_editors.append(PaintedTextInput(
+            prop_key, prop_field.label, default=current_value or prop_field.default,
+            on_value_changed=self._on_painted_editor_changed,
+        ))
+        return None
     
-    def _create_dataset_dropdown(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
-        """Create a dataset selector dropdown for dataset nodes.
+    # REMOVED: _create_dataset_dropdown — replaced by painted editor
+    
+    # REMOVED: _create_column_dropdown — replaced by painted editor
+    
+    # REMOVED: _create_multi_column_selector — replaced by painted editor
+    
+
+    # REMOVED: _create_single_column_selector — replaced by painted editor
+
+    def _create_per_column_encoding_selector(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a per-column encoding selector for categorical_encoding node.
         
-        Shows the current dataset name and allows selection from available datasets.
+        Displays:
+        1. A multi-column selector button to pick columns
+        2. For each selected column, a row with column name and encoding dropdown
         """
+        import json
+        
+        # Create main container with dynamic height
         container = QWidget()
-        container.setFixedHeight(42)
-        container.setFixedWidth(width)
         container.setStyleSheet("background: transparent;")
+        container.setMinimumWidth(width)
         
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        
-        # Label on top showing "Dataset" or the dataset name if selected
-        label = QLabel("Dataset")
-        label.setStyleSheet("""
-            QLabel {
-                color: #a0a0a0;
-                font-size: 10px;
-                font-weight: 500;
-                background: transparent;
-                padding: 0;
-                margin: 0;
-            }
-        """)
-        label.setFixedHeight(14)
-        layout.addWidget(label)
-        
-        # Dataset dropdown button
-        dropdown = DatasetDropdownButton(self)
-        dropdown.setFixedHeight(22)
-        dropdown.setStyleSheet("""
-            QPushButton {
-                background-color: #1e1e1e;
-                border: 1px solid #2a2a2a;
-                border-radius: 3px;
-                padding: 2px 8px;
-                padding-right: 18px;
-                color: #e0e0e0;
-                font-size: 10px;
-                text-align: left;
-            }
-            QPushButton:hover {
-                border: 1px solid #4a6fa5;
-                background-color: #252525;
-            }
-            QPushButton:pressed {
-                background-color: #1a1a1a;
-            }
-        """)
-        
-        # Add datasets from dataset manager
-        dropdown.addItem("— Select Dataset —", "")
-        
-        # Try to get dataset manager from scene
-        scene = self.scene()
-        dataset_manager = None
-        if scene and hasattr(scene, 'dataset_manager'):
-            dataset_manager = scene.dataset_manager
-        
-        current_dataset_name = None
-        if dataset_manager:
-            datasets = dataset_manager.list_datasets()
-            for ref in datasets:
-                display_text = f"{ref.name} ({ref.shape_text})"
-                dropdown.addItem(display_text, ref.dataset_id)
-                if ref.dataset_id == current_value:
-                    current_dataset_name = ref.name
-        
-        # Set current value
-        if current_value:
-            dropdown.setCurrentByData(current_value)
-            # If we couldn't find the dataset name but have an ID, add it anyway
-            if not current_dataset_name and dropdown.findData(current_value) < 0:
-                dropdown.addItem(f"Dataset: {current_value[:8]}...", current_value)
-                dropdown.setCurrentByData(current_value)
-        
-        def on_changed(value: str):
-            self.instance.properties[prop_key] = value
-            self._emit_property_changed()
-            # Update the row_limit to dataset size
-            current_scene = self.scene()
-            if value and current_scene and hasattr(current_scene, 'dataset_manager') and current_scene.dataset_manager:
-                ref = current_scene.dataset_manager.get_dataset(value)
-                if ref and ref.dataframe is not None:
-                    rows = len(ref.dataframe)
-                    self.instance.properties["row_limit"] = str(rows)
-                    # Refresh editors to update row_limit slider
-                    self.refresh_inline_editors()
-                    # Trigger insights analysis (only if panel exists)
-                    if self._insights_panel:
-                        self._trigger_insights_analysis(ref)
-            else:
-                # Dataset cleared - clear insights
-                if self._insights_panel:
-                    self._insights_panel._clear_content()
-                    self._insights_panel.stop_loading()
-        
-        dropdown.valueChanged.connect(on_changed)
-        layout.addWidget(dropdown)
-        
-        return container
-    
-    def _create_column_dropdown(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
-        """Create a column dropdown that supports drag-and-drop with vertical layout."""
-        container = QWidget()
-        container.setFixedHeight(42)
-        container.setFixedWidth(width)
-        container.setStyleSheet("background: transparent;")
-        
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        
-        # Clean up label text
-        label_text = prop_field.label
-        if "(" in label_text:
-            label_text = label_text.split("(")[0].strip()
-        if label_text.endswith(":"):
-            label_text = label_text[:-1]
-        
-        # Label on top (Blender-style muted text)
-        label = QLabel(label_text)
-        label.setStyleSheet("""
-            QLabel {
-                color: #a0a0a0;
-                font-size: 10px;
-                font-weight: 500;
-                background: transparent;
-                padding: 0;
-                margin: 0;
-            }
-        """)
-        label.setFixedHeight(14)
-        layout.addWidget(label)
-        
-        # Custom dropdown button (Blender-style with dark background)
-        dropdown = ColumnDropdownButton(self, prop_key)
-        dropdown.setFixedHeight(22)
-        btn_style = """
-            QPushButton {
-                background-color: #1e1e1e;
-                border: 1px solid #2a2a2a;
-                border-radius: 3px;
-                padding: 2px 8px;
-                padding-right: 18px;
-                color: #e0e0e0;
-                font-size: 10px;
-                text-align: left;
-            }
-            QPushButton:hover {
-                border: 1px solid #4a6fa5;
-                background-color: #252525;
-            }
-            QPushButton:pressed {
-                background-color: #1a1a1a;
-            }
-        """
-        dropdown.setStyleSheet(btn_style)
-        dropdown.setNormalStyle(btn_style)
-        
-        # Populate with available columns
-        columns = self._get_available_columns()
-        dropdown.addItem("— Select —", "")
-        for col in columns:
-            dropdown.addItem(col, col)
-        
-        # Set current value
-        if current_value:
-            dropdown.setCurrentByData(current_value)
-        
-        # Handle selection change
-        def on_changed(value: str):
-            if value:
-                self.instance.properties[prop_key] = value
-                self._emit_property_changed()
-            else:
-                self.instance.properties.pop(prop_key, None)
-                self._emit_property_changed()
-        
-        dropdown.valueChanged.connect(on_changed)
-        layout.addWidget(dropdown)
-        
-        return container
-    
-    def _create_multi_column_selector(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
-        """Create a multi-column selector for categorical_encoding and feature_scaling nodes."""
-        container = QWidget()
-        container.setFixedHeight(40)
-        container.setFixedWidth(width)
-        container.setStyleSheet("background: transparent;")
-        
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        
-        # Clean up label text
-        label_text = prop_field.label
-        if "(" in label_text:
-            label_text = label_text.split("(")[0].strip()
-        if label_text.endswith(":"):
-            label_text = label_text[:-1]
+        main_layout = QVBoxLayout(container)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(4)
         
         # Label on top
-        label = QLabel(label_text)
+        label = QLabel("Columns & Encodings")
         label.setStyleSheet("""
             QLabel {
                 color: #a0a0a0;
@@ -2589,9 +3031,9 @@ class NodeItem(QGraphicsItem):
             }
         """)
         label.setFixedHeight(14)
-        layout.addWidget(label)
+        main_layout.addWidget(label)
         
-        # Multi-column selector button
+        # Column selector button (using existing MultiColumnSelectorButton)
         selector = MultiColumnSelectorButton(self, prop_key)
         selector.setFixedHeight(22)
         selector.setStyleSheet("""
@@ -2612,20 +3054,393 @@ class NodeItem(QGraphicsItem):
                 background-color: #1a1a1a;
             }
         """)
-        
-        # Set current value
         if current_value:
             selector.setSelectedColumns(current_value)
+        main_layout.addWidget(selector)
         
-        # Handle selection change
-        def on_changed(columns_str: str):
-            self.instance.properties[prop_key] = columns_str
-            self._emit_property_changed()
+        # Container for column-encoding rows
+        rows_widget = QWidget()
+        rows_widget.setStyleSheet("background: transparent;")
+        rows_layout = QVBoxLayout(rows_widget)
+        rows_layout.setContentsMargins(0, 8, 0, 0)
+        rows_layout.setSpacing(8)
+        main_layout.addWidget(rows_widget)
         
-        selector.columnsChanged.connect(on_changed)
-        layout.addWidget(selector)
+        # Store references
+        container._rows_widget = rows_widget
+        container._rows_layout = rows_layout
+        container._row_widgets = []
+        
+        encoding_options = ["one_hot", "ordinal", "nominal", "binary", "frequency", "hashing", "target"]
+        default_encoding = self.instance.properties.get("encoding_method", "one_hot")
+        node_item = self  # Capture reference for closures
+        
+        def get_column_encodings() -> dict:
+            """Parse column_encodings from instance properties."""
+            encodings_str = node_item.instance.properties.get("column_encodings", "{}")
+            try:
+                return json.loads(encodings_str)
+            except json.JSONDecodeError:
+                return {}
+        
+        def save_column_encodings(encodings: dict):
+            """Save column_encodings to instance properties."""
+            node_item.instance.properties["column_encodings"] = json.dumps(encodings)
+            node_item._emit_property_changed("column_encodings")
+        
+        def create_encoding_dropdown(col_name: str, current_enc: str) -> QPushButton:
+            """Create an encoding dropdown button using NodeDropdownButton pattern."""
+            btn = NodeDropdownButton()
+            btn.setFixedHeight(20)
+            btn.setFixedWidth(width // 2 - 4)
+            btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #2a3a4a;
+                    border: 1px solid #3a4a5a;
+                    border-radius: 2px;
+                    padding: 2px 6px;
+                    color: #e0e0e0;
+                    font-size: 10px;
+                    text-align: left;
+                }
+                QPushButton:hover {
+                    background-color: #3a4a5a;
+                    border: 1px solid #4a6fa5;
+                }
+            """)
+            
+            # Add encoding options
+            for enc in encoding_options:
+                btn.addItem(enc, enc)
+            btn.setCurrentByData(current_enc)
+            
+            def on_encoding_changed(new_enc: str):
+                encodings = get_column_encodings()
+                encodings[col_name] = new_enc
+                save_column_encodings(encodings)
+            
+            btn.valueChanged.connect(on_encoding_changed)
+            return btn
+        
+        def create_column_row(col_name: str, encoding: str) -> QWidget:
+            """Create a row with column name label and encoding dropdown."""
+            row = QWidget()
+            row.setFixedHeight(28)
+            row.setStyleSheet("background: transparent;")
+            
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(4)
+            
+            # Column name label (truncated if too long)
+            display_name = col_name if len(col_name) <= 12 else col_name[:10] + "..."
+            col_label = QLabel(display_name)
+            col_label.setFixedWidth(width // 2 - 4)
+            col_label.setFixedHeight(20)
+            col_label.setStyleSheet("""
+                QLabel {
+                    color: #c0c0c0;
+                    font-size: 10px;
+                    background: #1e1e1e;
+                    border: 1px solid #2a2a2a;
+                    border-radius: 2px;
+                    padding: 2px 4px;
+                }
+            """)
+            col_label.setToolTip(col_name)
+            row_layout.addWidget(col_label)
+            
+            # Encoding dropdown
+            encoding_dropdown = create_encoding_dropdown(col_name, encoding)
+            row_layout.addWidget(encoding_dropdown)
+            
+            return row
+        
+        def rebuild_rows():
+            """Rebuild all column-encoding rows based on current selection."""
+            # Clear existing rows
+            for row_widget in container._row_widgets:
+                rows_layout.removeWidget(row_widget)
+                row_widget.deleteLater()
+            container._row_widgets.clear()
+            
+            # Get selected columns
+            columns_str = node_item.instance.properties.get(prop_key, "")
+            if not columns_str:
+                # No columns selected - set minimum height
+                container.setFixedHeight(42)
+                node_item.prepareGeometryChange()
+                node_item._update_size()
+                node_item._reposition_inline_editors()  # Reposition editors after size change
+                node_item._update_ports()  # Reposition ports after size change (this will refresh connections)
+                node_item.update()
+                return
+            
+            # Parse columns (JSON array or comma-separated)
+            columns = []
+            if columns_str.startswith("["):
+                try:
+                    columns = json.loads(columns_str)
+                except json.JSONDecodeError:
+                    pass
+            if not columns:
+                columns = [c.strip() for c in columns_str.split(",") if c.strip()]
+            
+            if not columns:
+                container.setFixedHeight(42)
+                node_item.prepareGeometryChange()
+                node_item._update_size()
+                node_item._reposition_inline_editors()  # Reposition editors after size change
+                node_item._update_ports()  # Reposition ports after size change (this will refresh connections)
+                node_item.update()
+                return
+            
+            # Get existing encodings
+            encodings = get_column_encodings()
+            updated = False
+            
+            # Create rows for each column
+            for col in columns:
+                enc = encodings.get(col, default_encoding)
+                if col not in encodings:
+                    encodings[col] = enc
+                    updated = True
+                row = create_column_row(col, enc)
+                rows_layout.addWidget(row)
+                container._row_widgets.append(row)
+            
+            # Save updated encodings if any were defaulted
+            if updated:
+                save_column_encodings(encodings)
+            
+            # Calculate new height: 50 (label + selector + padding) + 36 per row (28 height + 8 spacing)
+            row_count = len(columns)
+            new_height = 50 + (row_count * 36)
+            container.setFixedHeight(new_height)
+            
+            # Trigger node resize and reposition everything
+            node_item.prepareGeometryChange()
+            node_item._update_size()
+            node_item._reposition_inline_editors()  # Reposition editors after size change
+            node_item._update_ports()  # Reposition ports after size change
+            node_item.update()
+        
+        # Handle column selection change
+        def on_columns_changed(columns_str: str):
+            node_item.instance.properties[prop_key] = columns_str
+            node_item._emit_property_changed(prop_key)
+            # Rebuild rows after a short delay to allow UI to settle
+            QTimer.singleShot(10, rebuild_rows)
+        
+        selector.columnsChanged.connect(on_columns_changed)
+        
+        # Initial build
+        rebuild_rows()
         
         return container
+
+    def _create_per_column_rename_selector(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create a per-column rename selector for rename_columns node."""
+        import json
+        
+        container = QWidget()
+        container.setStyleSheet("background: transparent;")
+        container.setMinimumWidth(width)
+        
+        main_layout = QVBoxLayout(container)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(4)
+        
+        label = QLabel("Columns & Renaming")
+        label.setStyleSheet("""
+            QLabel {
+                color: #a0a0a0;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        main_layout.addWidget(label)
+        
+        selector = MultiColumnSelectorButton(self, prop_key)
+        selector.setFixedHeight(22)
+        selector.setStyleSheet("""
+            QPushButton {
+                background-color: #1e1e1e;
+                border: 1px solid #2a2a2a;
+                border-radius: 3px;
+                padding: 2px 8px;
+                color: #e0e0e0;
+                font-size: 10px;
+                text-align: left;
+            }
+            QPushButton:hover {
+                border: 1px solid #4a6fa5;
+                background-color: #252525;
+            }
+            QPushButton:pressed {
+                background-color: #1a1a1a;
+            }
+        """)
+        if current_value:
+            selector.setSelectedColumns(current_value)
+        main_layout.addWidget(selector)
+        
+        rows_widget = QWidget()
+        rows_widget.setStyleSheet("background: transparent;")
+        rows_layout = QVBoxLayout(rows_widget)
+        rows_layout.setContentsMargins(0, 8, 0, 0)
+        rows_layout.setSpacing(8)
+        main_layout.addWidget(rows_widget)
+        
+        container._rows_widget = rows_widget
+        container._rows_layout = rows_layout
+        container._row_widgets = []
+        
+        node_item = self
+        
+        def get_rename_mapping() -> dict:
+            mapping_str = node_item.instance.properties.get("rename_mapping", "{}")
+            try:
+                return json.loads(mapping_str)
+            except json.JSONDecodeError:
+                return {}
+        
+        def save_rename_mapping(mapping: dict):
+            node_item.instance.properties["rename_mapping"] = json.dumps(mapping)
+            node_item._emit_property_changed("rename_mapping")
+        
+        def create_rename_input(col_name: str, current_name: str) -> QLineEdit:
+            inp = QLineEdit()
+            inp.setFixedHeight(20)
+            inp.setFixedWidth(width // 2 - 4)
+            inp.setStyleSheet("""
+                QLineEdit {
+                    background-color: #2a3a4a;
+                    border: 1px solid #3a4a5a;
+                    border-radius: 2px;
+                    padding: 2px 6px;
+                    color: #e0e0e0;
+                    font-size: 10px;
+                }
+                QLineEdit:focus {
+                    background-color: #3a4a5a;
+                    border: 1px solid #4a6fa5;
+                }
+            """)
+            inp.setText(current_name)
+            
+            def on_text_changed(text: str):
+                mapping = get_rename_mapping()
+                mapping[col_name] = text
+                save_rename_mapping(mapping)
+            
+            inp.textChanged.connect(on_text_changed)
+            return inp
+        
+        def create_column_row(col_name: str, current_name: str) -> QWidget:
+            row = QWidget()
+            row.setFixedHeight(28)
+            row.setStyleSheet("background: transparent;")
+            
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(4)
+            
+            display_name = col_name if len(col_name) <= 12 else col_name[:10] + "..."
+            col_label = QLabel(display_name)
+            col_label.setFixedWidth(width // 2 - 4)
+            col_label.setFixedHeight(20)
+            col_label.setStyleSheet("""
+                QLabel {
+                    color: #c0c0c0;
+                    font-size: 10px;
+                    background: #1e1e1e;
+                    border: 1px solid #2a2a2a;
+                    border-radius: 2px;
+                    padding: 2px 4px;
+                }
+            """)
+            col_label.setToolTip(col_name)
+            row_layout.addWidget(col_label)
+            
+            rename_input = create_rename_input(col_name, current_name)
+            row_layout.addWidget(rename_input)
+            
+            return row
+        
+        def rebuild_rows():
+            for row_widget in container._row_widgets:
+                rows_layout.removeWidget(row_widget)
+                row_widget.deleteLater()
+            container._row_widgets.clear()
+            
+            columns_str = node_item.instance.properties.get(prop_key, "")
+            if not columns_str:
+                container.setFixedHeight(42)
+                node_item.prepareGeometryChange()
+                node_item._update_size()
+                node_item._reposition_inline_editors()
+                node_item._update_ports()
+                node_item.update()
+                return
+            
+            columns = []
+            if columns_str.startswith("["):
+                try:
+                    columns = json.loads(columns_str)
+                except json.JSONDecodeError:
+                    pass
+            if not columns:
+                columns = [c.strip() for c in columns_str.split(",") if c.strip()]
+            
+            if not columns:
+                container.setFixedHeight(42)
+                node_item.prepareGeometryChange()
+                node_item._update_size()
+                node_item._reposition_inline_editors()
+                node_item._update_ports()
+                node_item.update()
+                return
+            
+            mapping = get_rename_mapping()
+            updated = False
+            
+            for col in columns:
+                if col not in mapping:
+                    mapping[col] = col
+                    updated = True
+                row = create_column_row(col, mapping[col])
+                rows_layout.addWidget(row)
+                container._row_widgets.append(row)
+            
+            if updated:
+                save_rename_mapping(mapping)
+            
+            row_count = len(columns)
+            new_height = 50 + (row_count * 36)
+            container.setFixedHeight(new_height)
+            
+            node_item.prepareGeometryChange()
+            node_item._update_size()
+            node_item._reposition_inline_editors()
+            node_item._update_ports()
+            node_item.update()
+        
+        def on_columns_changed(columns_str: str):
+            node_item.instance.properties[prop_key] = columns_str
+            node_item._emit_property_changed(prop_key)
+            QTimer.singleShot(10, rebuild_rows)
+        
+        selector.columnsChanged.connect(on_columns_changed)
+        
+        rebuild_rows()
+        
+        return container
+    
     
     def _create_statistics_methods_selector(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
         """Create a statistics methods multi-selector for the statistics node."""
@@ -2682,143 +3497,20 @@ class NodeItem(QGraphicsItem):
         # Handle selection change
         def on_changed(methods_str: str):
             self.instance.properties[prop_key] = methods_str
-            self._emit_property_changed()
+            self._emit_property_changed(prop_key)
         
         selector.methodsChanged.connect(on_changed)
         layout.addWidget(selector)
         
         return container
     
-    def _create_dropdown_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
-        """Create a dropdown editor with vertical layout using custom popup button."""
-        container = QWidget()
-        container.setFixedHeight(40)
-        container.setFixedWidth(width)
-        container.setStyleSheet("background: transparent;")
-        
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        
-        # Clean up label text
-        label_text = prop_field.label
-        if "(" in label_text:
-            label_text = label_text.split("(")[0].strip()
-        if label_text.endswith(":"):
-            label_text = label_text[:-1]
-        
-        # Label on top (Blender-style muted text)
-        label = QLabel(label_text)
-        label.setStyleSheet("""
-            QLabel {
-                color: #a0a0a0;
-                font-size: 10px;
-                font-weight: 500;
-                background: transparent;
-                padding: 0;
-                margin: 0;
-            }
-        """)
-        label.setFixedHeight(14)
-        layout.addWidget(label)
-        
-        # Custom dropdown button (Blender-style)
-        dropdown = NodeDropdownButton()
-        dropdown.setFixedHeight(22)
-        dropdown.setStyleSheet("""
-            QPushButton {
-                background-color: #1e1e1e;
-                border: 1px solid #2a2a2a;
-                border-radius: 3px;
-                padding: 2px 8px;
-                padding-right: 18px;
-                color: #e0e0e0;
-                font-size: 10px;
-                text-align: left;
-            }
-            QPushButton:hover {
-                border: 1px solid #4a6fa5;
-                background-color: #252525;
-            }
-            QPushButton:pressed {
-                background-color: #1a1a1a;
-            }
-        """)
-        
-        # Add options
-        for option in prop_field.options:
-            dropdown.addItem(option, option)
-        
-        # Set current value
-        if current_value:
-            dropdown.setCurrentByData(current_value)
-        elif prop_field.default:
-            dropdown.setCurrentByData(prop_field.default)
-        
-        def on_changed(value: str):
-            self.instance.properties[prop_key] = value
-            self._emit_property_changed()
-        
-        dropdown.valueChanged.connect(on_changed)
-        layout.addWidget(dropdown)
-        
-        return container
+    # REMOVED: _create_dropdown_editor — replaced by painted editor
     
-    def _create_checkbox_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
-        """Create a checkbox editor with Blender-style toggle."""
-        container = QWidget()
-        container.setFixedHeight(26)  # Single row height for checkbox
-        container.setFixedWidth(width)
-        container.setStyleSheet("background: transparent;")
-        
-        layout = QHBoxLayout(container)
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(8)
-        
-        # Clean up label text
-        label_text = prop_field.label
-        if "(" in label_text:
-            label_text = label_text.split("(")[0].strip()
-        
-        checkbox = QCheckBox(label_text)
-        checkbox.setStyleSheet("""
-            QCheckBox {
-                color: #a0a0a0;
-                font-size: 10px;
-                font-weight: 400;
-                background: transparent;
-                spacing: 6px;
-            }
-            QCheckBox::indicator {
-                width: 14px;
-                height: 14px;
-                border: 1px solid #2a2a2a;
-                border-radius: 2px;
-                background-color: #1e1e1e;
-            }
-            QCheckBox::indicator:hover {
-                border-color: #4a6fa5;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #4a6fa5;
-                border-color: #4a6fa5;
-            }
-            QCheckBox::indicator:checked:hover {
-                background-color: #5a7fb5;
-                border-color: #5a7fb5;
-            }
-        """)
-        checkbox.setChecked(current_value.lower() == "true" if current_value else prop_field.default.lower() == "true")
-        
-        def on_toggled(checked: bool):
-            self.instance.properties[prop_key] = "true" if checked else "false"
-            self._emit_property_changed()
-        
-        checkbox.toggled.connect(on_toggled)
-        layout.addWidget(checkbox)
-        layout.addStretch()
-        
-        return container
+    # REMOVED: _create_port_counter_editor — replaced by painted editor
+    
+    # REMOVED: _create_breakpoint_toggle — replaced by painted editor
+    
+    # REMOVED: _create_checkbox_editor — replaced by painted editor
     
     def _create_numeric_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
         """Create a Blender-style slider editor for numeric values."""
@@ -2854,79 +3546,69 @@ class NodeItem(QGraphicsItem):
                 decimals = prop_field.slider_decimals
                 is_float = decimals > 0
             else:
-                # Priority 2: Check for SDK node property metadata
+                # Priority 2: Not an SDK node, use heuristics
                 node_type = self.instance.definition.type_name
-                sdk_metadata = None
-                try:
-                    from ..core.node_sdk.ui_generator import get_sdk_property_metadata
-                    sdk_metadata = get_sdk_property_metadata(node_type, prop_key)
-                except ImportError:
-                    pass  # SDK not available, use heuristics
                 
-                if sdk_metadata:
-                    # Use SDK metadata for slider properties
-                    min_val = sdk_metadata["min"]
-                    max_val = sdk_metadata["max"]
-                    step = sdk_metadata["step"]
-                    is_float = sdk_metadata.get("is_float", False)
-                    # Calculate decimals from step
-                    if step < 1.0:
-                        step_str = str(step)
-                        if '.' in step_str:
-                            decimals = len(step_str.split('.')[-1].rstrip('0'))
-                        else:
-                            decimals = 2
-                    elif is_float:
-                        decimals = 2
-                    else:
-                        decimals = 0
-                else:
-                    # Fall back to heuristics for non-SDK nodes
-                    # Float properties (0-1 range): test_size, ratio, alpha, rate, threshold
-                    if any(key in prop_key.lower() for key in ["test_size", "ratio", "alpha", "rate", "threshold", "tolerance"]):
-                        is_float = True
-                        min_val = 0.0
-                        max_val = 1.0
-                        decimals = 2
-                    # Integer properties with specific ranges
-                    elif "random_state" in prop_key.lower() or "state" in prop_key.lower():
-                        min_val = 0
-                        max_val = 9999
-                    elif "iter" in prop_key.lower():
-                        min_val = 1
-                        max_val = 10000
-                    elif "bins" in prop_key.lower():
-                        min_val = 2
-                        max_val = 100
-                    elif "window" in prop_key.lower():
-                        min_val = 1
-                        max_val = 100
-                    elif "degree" in prop_key.lower():
-                        min_val = 1
-                        max_val = 10
-                    elif "percentile" in prop_key.lower():
-                        min_val = 0
-                        max_val = 100
-                    elif "multiplier" in prop_key.lower():
-                        is_float = True
-                        min_val = 0.1
-                        max_val = 10.0
-                        decimals = 1
-                    elif "limit" in prop_key.lower():
-                        min_val = 1
-                        max_val = 1000
-                    elif "size" in prop_key.lower():
-                        # For sizes other than test_size (which is already handled above)
-                        min_val = 1
-                        max_val = 1000
-                    elif "width" in prop_key.lower():
-                        min_val = 1
-                        max_val = 500
-                    elif "sigma" in prop_key.lower():
-                        is_float = True
-                        min_val = 0.1
-                        max_val = 10.0
-                        decimals = 1
+                # Fall back to heuristics
+
+                # Float properties (0-1 range): test_size, ratio, alpha, rate, threshold
+                if any(key in prop_key.lower() for key in ["test_size", "ratio", "alpha", "rate", "threshold", "tolerance"]):
+                    is_float = True
+                    min_val = 0.0
+                    max_val = 1.0
+                    decimals = 2
+                
+                # Special handling for Feature Selection n_components
+                elif prop_key == "n_components" and self.instance.definition.type_name == "feature_selection":
+                    min_val = 1
+                    max_val = 100 # Default fallback
+                    
+                    # Try to get columns from input to set dynamic max
+                    columns = self._get_available_columns()
+                    if columns:
+                        n_features = len(columns)
+                        # Cap at n-1, floor at 1
+                        max_val = max(1, n_features - 1)
+                
+                # Integer properties with specific ranges
+                elif "random_state" in prop_key.lower() or "state" in prop_key.lower():
+                    min_val = 0
+                    max_val = 9999
+                elif "iter" in prop_key.lower():
+                    min_val = 1
+                    max_val = 10000
+                elif "bins" in prop_key.lower():
+                    min_val = 2
+                    max_val = 100
+                elif "window" in prop_key.lower():
+                    min_val = 1
+                    max_val = 100
+                elif "degree" in prop_key.lower():
+                    min_val = 1
+                    max_val = 10
+                elif "percentile" in prop_key.lower():
+                    min_val = 0
+                    max_val = 100
+                elif "multiplier" in prop_key.lower():
+                    is_float = True
+                    min_val = 0.1
+                    max_val = 10.0
+                    decimals = 1
+                elif "limit" in prop_key.lower():
+                    min_val = 1
+                    max_val = 1000
+                elif "size" in prop_key.lower():
+                    # For sizes other than test_size (which is already handled above)
+                    min_val = 1
+                    max_val = 1000
+                elif "width" in prop_key.lower():
+                    min_val = 1
+                    max_val = 500
+                elif "sigma" in prop_key.lower():
+                    is_float = True
+                    min_val = 0.1
+                    max_val = 10.0
+                    decimals = 1
             
             # Create the Blender-style slider
             slider = BlenderSliderWidget(
@@ -2944,15 +3626,43 @@ class NodeItem(QGraphicsItem):
                     self.instance.properties[prop_key] = str(value)
                 else:
                     self.instance.properties[prop_key] = str(int(value))
-                self._emit_property_changed()
+                self._emit_property_changed(prop_key)
             
             slider.valueChanged.connect(on_changed)
             layout.addWidget(slider)
+            
+            # Store slider reference for feature_selection n_components to update max dynamically
+            if prop_key == "n_components" and self.instance.definition.type_name == "feature_selection":
+                self._n_components_slider = slider
+                # Update max value if columns are available
+                self._update_n_components_slider_max()
             
         except (ValueError, TypeError):
             return self._create_text_editor(prop_key, prop_field, current_value, width)
         
         return container
+    
+    def _update_n_components_slider_max(self) -> None:
+        """Update the n_components slider max value based on available columns."""
+        if not self._n_components_slider:
+            return
+        
+        if self.instance.definition.type_name != "feature_selection":
+            return
+        
+        # Get available columns from connected input
+        columns = self._get_available_columns()
+        if columns:
+            n_features = len(columns)
+            # Cap at n-1, floor at 1
+            max_val = max(1, n_features - 1)
+            current_value = self._n_components_slider.value()
+            # Update the slider range (this will clamp the current value if needed)
+            self._n_components_slider.setRange(1, max_val)
+            # Update the property if it was clamped
+            if current_value > max_val:
+                self.instance.properties["n_components"] = str(int(max_val))
+                self._emit_property_changed("n_components")
     
     def _create_row_limit_slider(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
         """Create a snapping slider for dataset row limit with 10 discrete segments."""
@@ -2968,24 +3678,27 @@ class NodeItem(QGraphicsItem):
         try:
             num_value = int(current_value) if current_value else 0
             
-            # Get max value from dataset
-            max_val = 10000  # Default fallback
+            # Cap max to actual dataset row count so slider never exceeds available rows
+            max_val = 0  # No dataset: 0 = "all rows" only
             dataset_id = self.instance.properties.get("dataset_id")
             if dataset_id:
                 scene = self.scene()
-                if hasattr(scene, 'dataset_manager') and scene.dataset_manager:
+                if scene and getattr(scene, "dataset_manager", None):
                     dataset_ref = scene.dataset_manager.get_dataset(dataset_id)
                     if dataset_ref and dataset_ref.dataframe is not None:
                         max_val = len(dataset_ref.dataframe)
+            # Clamp current value to actual max so we don't store row_limit > dataset size
+            if max_val > 0 and num_value > max_val:
+                num_value = max_val
+                self.instance.properties[prop_key] = str(num_value)
+                self._emit_property_changed(prop_key)
             
             # Calculate nice snap step (10 segments, rounded to nice number)
             # e.g., 1296675 rows -> step ~130000 -> round to 150000
-            raw_step = max_val / 10
+            raw_step = max_val / 10 if max_val > 0 else 1
             if raw_step > 0:
-                # Find order of magnitude
                 import math
                 magnitude = 10 ** int(math.floor(math.log10(raw_step)))
-                # Round to 1, 2, or 5 times the magnitude
                 normalized = raw_step / magnitude
                 if normalized <= 1.5:
                     snap_step = magnitude
@@ -2996,9 +3709,7 @@ class NodeItem(QGraphicsItem):
                 else:
                     snap_step = 10 * magnitude
             else:
-                snap_step = 1000
-            
-            # Ensure snap_step is at least 1
+                snap_step = 1
             snap_step = max(1, int(snap_step))
             
             slider = BlenderSliderWidget(
@@ -3014,7 +3725,7 @@ class NodeItem(QGraphicsItem):
             
             def on_changed(value):
                 self.instance.properties[prop_key] = str(int(value))
-                self._emit_property_changed()
+                self._emit_property_changed(prop_key)
             
             slider.valueChanged.connect(on_changed)
             layout.addWidget(slider)
@@ -3024,50 +3735,7 @@ class NodeItem(QGraphicsItem):
         
         return container
     
-    def _create_color_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
-        """Create a color picker editor with vertical layout."""
-        container = QWidget()
-        container.setFixedHeight(42)
-        container.setFixedWidth(width)
-        container.setStyleSheet("background: transparent;")
-        
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
-        
-        # Clean up label text
-        label_text = prop_field.label
-        if "(" in label_text:
-            label_text = label_text.split("(")[0].strip()
-        if label_text.endswith(":"):
-            label_text = label_text[:-1]
-        
-        # Label on top
-        label = QLabel(label_text)
-        label.setStyleSheet("""
-            QLabel {
-                color: #9d9d9d;
-                font-size: 10px;
-                font-weight: 500;
-                background: transparent;
-                padding: 0;
-                margin: 0;
-            }
-        """)
-        label.setFixedHeight(14)
-        layout.addWidget(label)
-        
-        # Color picker
-        color_picker = ColorPickerWidget(current_value or prop_field.default or "#007acc")
-        
-        def on_color_changed(color_hex: str):
-            self.instance.properties[prop_key] = color_hex
-            self._emit_property_changed()
-        
-        color_picker.color_changed.connect(on_color_changed)
-        layout.addWidget(color_picker)
-        
-        return container
+    # REMOVED: _create_color_editor — replaced by painted editor
     
     def _create_code_editor_launcher(self, prop_key: str, current_value: str, width: int) -> QWidget:
         """Create buttons to launch the code editor and convert to node."""
@@ -3099,9 +3767,8 @@ class NodeItem(QGraphicsItem):
         node_instance = self.instance  # Capture reference
         
         def open_editor():
-            # Try external editor first
-            self._open_external_code_editor()
-        
+            self._open_scripting_tab_for_node()
+
         btn.clicked.connect(open_editor)
         layout.addWidget(btn)
         
@@ -3184,126 +3851,442 @@ class NodeItem(QGraphicsItem):
         """)
         
         def on_changed():
-            self.instance.properties[prop_key] = line_edit.text()
-            self._emit_property_changed()
+            text = line_edit.text()
+            if self.instance:
+                self.instance.properties[prop_key] = text
+            self._emit_property_changed(prop_key)
         
         line_edit.editingFinished.connect(on_changed)
         layout.addWidget(line_edit)
         
         return container
+
+    def _create_derived_expression_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Editor for Derived Expression: multi-line expression only. Column list uses same multi-column selector as drop_columns."""
+        from PySide6.QtWidgets import QTextEdit
+        from PySide6.QtGui import QFontDatabase
+        from .code_editor import PythonHighlighter
+
+        container = QWidget()
+        container.setFixedHeight(90)
+        container.setFixedWidth(width)
+        container.setStyleSheet("background: transparent;")
+
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        label = QLabel(label_text)
+        label.setStyleSheet(
+            """
+            QLabel {
+                color: #a0a0a0;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """
+        )
+        label.setFixedHeight(14)
+        layout.addWidget(label)
+
+        text_edit = QTextEdit()
+        font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        font.setPointSize(10)
+        text_edit.setFont(font)
+        text_edit.setPlainText(str(current_value) if current_value else (prop_field.default or ""))
+        PythonHighlighter(text_edit.document())
+        text_edit.setStyleSheet(
+            """
+            QTextEdit {
+                background-color: #1e1e1e;
+                border: 1px solid #2a2a2a;
+                border-radius: 3px;
+                padding: 4px 8px;
+                color: #e0e0e0;
+                font-size: 10px;
+            }
+            QTextEdit:hover {
+                border: 1px solid #4a6fa5;
+                background-color: #252525;
+            }
+            QTextEdit:focus {
+                border: 1px solid #4a6fa5;
+            }
+        """
+        )
+        layout.addWidget(text_edit, 1)
+
+        def on_text_changed() -> None:
+            text = text_edit.toPlainText()
+            if self.instance:
+                self.instance.properties[prop_key] = text
+            self._emit_property_changed(prop_key)
+
+        text_edit.textChanged.connect(on_text_changed)
+
+        return container
     
     def _get_available_columns(self) -> List[str]:
         """Get available columns from connected dataframe input.
         
-        Traces backwards through the graph to find the source dataset node,
-        handling intermediate processing nodes that pass data through.
+        Uses upstream schema so that after Drop Columns (or similar) nodes,
+        downstream dropdowns only show columns that still exist.
         """
         scene = self.scene()
-        if not isinstance(scene, NodeGraphScene) or not scene.dataset_manager:
+        if not isinstance(scene, NodeGraphScene):
             return []
         
-        # Common dataframe-like input port names
+        # Prefer pipeline tab's upstream columns (respects Drop Columns, Select Columns, etc.)
+        if hasattr(scene, "_pipeline_tab") and scene._pipeline_tab is not None:
+            columns = scene._pipeline_tab.get_upstream_columns_for_node(self.instance.node_id)
+            if columns:
+                return columns
+        
+        # Fallback: trace to dataset (for when no pipeline tab or no run yet)
+        if not scene.dataset_manager:
+            return []
+        
         dataframe_ports = ["dataframe", "data", "input", "train", "test", "df"]
         
         def find_dataset_from_node(node_id: str, visited: set) -> Optional[List[str]]:
-            """Recursively trace back to find the source dataset."""
             if node_id in visited:
                 return None
             visited.add(node_id)
-            
             node = scene.graph_model.nodes.get(node_id)
             if not node:
                 return None
-            
-            # If this is a dataset node, get its columns
             if node.definition.type_name == "dataset":
                 dataset_id = node.properties.get("dataset_id")
                 if dataset_id:
                     dataset = scene.dataset_manager.get_dataset(dataset_id)
-                    if dataset and hasattr(dataset, 'dataframe'):
+                    if dataset and hasattr(dataset, "dataframe"):
                         return list(dataset.dataframe.columns)
                 return None
-            
-            # Otherwise, look for incoming dataframe connections and trace back
             for connection in scene.graph_model.connections:
-                if connection.target_node == node_id:
-                    # Check if target port is a dataframe-like port
-                    if any(port in connection.target_port.lower() for port in dataframe_ports):
-                        result = find_dataset_from_node(connection.source_node, visited)
-                        if result:
-                            return result
-            
+                if connection.target_node == node_id and any(
+                    p in connection.target_port.lower() for p in dataframe_ports
+                ):
+                    result = find_dataset_from_node(connection.source_node, visited)
+                    if result:
+                        return result
             return None
         
-        # Find connection to this node's dataframe input
         for connection in scene.graph_model.connections:
-            if connection.target_node == self.instance.node_id:
-                # Check if target port is a dataframe-like port
-                if any(port in connection.target_port.lower() for port in dataframe_ports):
-                    columns = find_dataset_from_node(connection.source_node, set())
-                    if columns:
-                        return columns
-        
+            if connection.target_node == self.instance.node_id and any(
+                p in connection.target_port.lower() for p in dataframe_ports
+            ):
+                columns = find_dataset_from_node(connection.source_node, set())
+                if columns:
+                    return columns
         return []
     
     def _refresh_column_dropdown(self, prop_key: str, new_column: Optional[str] = None) -> None:
-        """Refresh a column dropdown when columns become available or column is dropped."""
-        proxy = self._inline_editors.get(prop_key)
-        if not proxy:
-            return
-        
-        widget = proxy.widget()
-        if not widget:
-            return
-        
-        # Find the dropdown button in the widget
-        dropdown = widget.findChild(ColumnDropdownButton)
-        if not dropdown:
-            return
-        
-        # Get current selection
-        current_selection = dropdown.currentData()
-        
-        # Refresh available columns
-        columns = self._get_available_columns()
-        
-        # Clear and repopulate
-        dropdown.clear()
-        dropdown.addItem("— Select —", "")
-        
-        for col in columns:
-            dropdown.addItem(col, col)
-        
-        # If new_column was provided but not found, add it
-        if new_column and dropdown.findData(new_column) < 0:
-            dropdown.addItem(new_column, new_column)
-        
-        # Set selection
-        target = new_column or current_selection
-        if target:
-            dropdown.setCurrentByData(target)
+        """No-op: painted column selectors fetch columns lazily on each click."""
+        pass
     
     def _refresh_all_column_dropdowns(self) -> None:
-        """Refresh all column dropdowns (e.g., when a dataset connection is made)."""
-        schema = PROPERTY_SCHEMAS.get(self.instance.definition.type_name, {})
-        for prop_key in schema.keys():
-            if any(col_key in prop_key.lower() for col_key in ["column", "feature", "group_by", "x_column", "y_column", "z_column", "color_by"]):
-                self._refresh_column_dropdown(prop_key)
+        """No-op: painted column selectors fetch columns lazily on each click."""
+        pass
     
-    def _emit_property_changed(self) -> None:
-        """Emit property changed signal."""
+    def _emit_property_changed(self, changed_prop_key: str = None) -> None:
+        """Emit property changed signal.
+        
+        Args:
+            changed_prop_key: The property key that changed, if known. Used to determine
+                              if ports need to be refreshed (only for num_ports).
+        """
         scene = self.scene()
         if isinstance(scene, NodeGraphScene):
             scene.properties_changed.emit(self.instance.node_id, dict(self.instance.properties))
-            # Refresh ports if needed (for dynamic outputs or inputs)
+            
+            # Refresh ports only when num_ports changes (not for other properties)
             if self.instance.definition.supports_dynamic_outputs or self.instance.definition.supports_dynamic_inputs:
-                self.refresh_ports()
+                if changed_prop_key == "num_ports":
+                    self.refresh_ports()
             
             # Refresh inline editors for nodes with dynamic properties
-            if self.instance.definition.type_name in ("outlier_treatment", "dataset"):
+            # BUT skip refresh for breakpoint nodes when only "active" changes
+            # to avoid disconnecting connections
+            if self.instance.definition.type_name == "breakpoint":
+                # For breakpoint, only refresh editors if num_ports changes, not for active toggle
+                if changed_prop_key == "num_ports":
+                    QTimer.singleShot(0, self.refresh_inline_editors)
+                elif changed_prop_key == "active":
+                    # Just update the visual, don't refresh editors
+                    self.update()
+            elif self.instance.definition.type_name in ("outlier_treatment", "dataset", "feature_selection"):
                 # Use singleShot to defer the refresh, preventing crash due to
                 # destroying widget while it's still processing the signal
                 QTimer.singleShot(0, self.refresh_inline_editors)
+            elif self.instance.definition.type_name == "python_code" and changed_prop_key == "code":
+                # Code was saved — trigger Unity-style parse-on-save
+                QTimer.singleShot(0, self._trigger_parse_and_refresh)
+            elif self.instance.definition.type_name == "box_plot" and changed_prop_key == "group_by":
+                # Refresh editors so the Color Palette appears/disappears
+                QTimer.singleShot(0, self.refresh_inline_editors)
+
+            # Auto-propagate target_column to downstream nodes when it changes
+            if changed_prop_key == "target_column":
+                target_value = self.instance.properties.get("target_column", "")
+                if target_value and target_value.strip():
+                    scene._propagate_target_column_downstream(
+                        self.instance.node_id, target_value
+                    )
+    
+    def _trigger_parse_and_refresh(self) -> None:
+        """Parse the stored @node script and rebuild this node's UI (Unity-style compile-on-save)."""
+        code = self.instance.properties.get("code", "")
+        if not code.strip():
+            return
+
+        # Show "Parsing Script..." overlay on the node
+        self.instance.properties["_parse_status"] = "parsing"
+        self.update()
+
+        try:
+            from ..core.custom_node_engine import CustomNodeEngine
+            result = CustomNodeEngine.parse_and_apply(self.instance)
+        except Exception as exc:
+            result = None
+            self.instance.properties["_parse_status"] = f"error:{exc}"
+            self.update()
+            return
+
+        if result is None:
+            return
+
+        if result.success:
+            self.instance.properties["_parse_status"] = "ok"
+            # Refresh ports so input/output pins match the new signature
+            self.refresh_ports()
+            # Rebuild inline editors to show the new param controls
+            self.refresh_inline_editors()
+            self.update()
+        else:
+            self.instance.properties["_parse_status"] = f"error:{result.error}"
+            self.update()
+            # Surface the parse error in the console without crashing
+            print(f"[Custom Node] Parse error in node '{self.instance.node_id}':\n{result.error}")
+
+    def _total_painted_editor_height(self) -> float:
+        """Return the sum of TOTAL_HEIGHT for all painted editors (plus gap per editor)."""
+        if not self._painted_editors:
+            return 0.0
+        return sum(ped.TOTAL_HEIGHT + 4 for ped in self._painted_editors)
+
+    def _on_painted_editor_changed(self, prop_key: str, value: str) -> None:
+        """Callback for painted editors — writes the new value and emits the change signal."""
+        # Handle spawn_use execution order collisions
+        if prop_key == "exec_order" and self.instance.definition.type_name == "spawn_use":
+            try:
+                target_val = int(value)
+                scene = self.scene()
+                if scene and hasattr(scene, "graph_model") and scene.graph_model:
+                    # Find used exec_orders in other spawn_use nodes
+                    used_orders = set()
+                    for nid, inst in scene.graph_model.nodes.items():
+                        if inst.definition.type_name == "spawn_use" and nid != self.instance.node_id:
+                            val = inst.properties.get("exec_order", "2")
+                            try:
+                                used_orders.add(int(val))
+                            except ValueError:
+                                pass
+                    
+                    # Jump if conflict
+                    while target_val in used_orders:
+                        target_val += 1
+                        
+                    value = str(target_val)
+                    # To sync the painted editor UI with the jumped value:
+                    for editor in self._painted_editors:
+                        if editor.prop_key == "exec_order":
+                            editor.set_value(value)
+                            break
+            except ValueError:
+                pass
+
+        self.instance.properties[prop_key] = value
+        self._emit_property_changed(prop_key)
+        self.update()
+
+    def _get_dataset_list_for_painted_editor(self) -> List[tuple]:
+        """Return list of (dataset_id, name, shape_text) for PaintedDatasetSelector."""
+        scene = self.scene()
+        if not scene or not hasattr(scene, 'dataset_manager') or not scene.dataset_manager:
+            return []
+        result = []
+        for ref in scene.dataset_manager.list_datasets():
+            result.append((ref.dataset_id, ref.name, ref.shape_text))
+        return result
+
+    def _on_painted_dataset_changed(self, prop_key: str, value: str) -> None:
+        """Callback for PaintedDatasetSelector — handles row_limit and insights side-effects."""
+        self.instance.properties[prop_key] = value
+        self._emit_property_changed(prop_key)
+        scene = self.scene()
+        if value and scene and hasattr(scene, 'dataset_manager') and scene.dataset_manager:
+            ref = scene.dataset_manager.get_dataset(value)
+            if ref and ref.dataframe is not None:
+                rows = len(ref.dataframe)
+                self.instance.properties["row_limit"] = str(rows)
+                self.refresh_inline_editors()
+                if self._insights_panel:
+                    self._trigger_insights_analysis(ref)
+        else:
+            if self._insights_panel:
+                self._insights_panel._clear_content()
+                self._insights_panel.stop_loading()
+
+    def _build_painted_slider(self, prop_key: str, prop_field, current_value: str) -> Optional[PaintedSlider]:
+        """Build a PaintedSlider with the correct range, mirroring _create_numeric_editor logic."""
+        label_text = prop_field.label
+        if "(" in label_text:
+            label_text = label_text.split("(")[0].strip()
+        if label_text.endswith(":"):
+            label_text = label_text[:-1]
+
+        try:
+            num_value = float(current_value) if current_value else float(prop_field.default)
+        except (ValueError, TypeError):
+            return None
+
+        is_float = False
+        min_val = 0.0
+        max_val = 100.0
+        decimals = 0
+        snap_step = 0.0
+
+        if prop_field.property_type == "slider":
+            min_val = prop_field.slider_min
+            max_val = prop_field.slider_max
+            decimals = prop_field.slider_decimals
+            is_float = decimals > 0
+            if prop_field.slider_step > 0:
+                snap_step = prop_field.slider_step
+        else:
+            node_type = self.instance.definition.type_name
+            if any(k in prop_key.lower() for k in ["test_size", "ratio", "alpha", "rate", "threshold", "tolerance"]):
+                is_float, min_val, max_val, decimals = True, 0.0, 1.0, 2
+            elif prop_key == "n_components" and node_type == "feature_selection":
+                min_val, max_val = 1, 100
+                columns = self._get_available_columns()
+                if columns:
+                    max_val = max(1, len(columns) - 1)
+            elif "random_state" in prop_key.lower() or "state" in prop_key.lower():
+                min_val, max_val = 0, 9999
+            elif "iter" in prop_key.lower():
+                min_val, max_val = 1, 10000
+            elif "bins" in prop_key.lower():
+                min_val, max_val = 2, 100
+            elif "window" in prop_key.lower():
+                min_val, max_val = 1, 100
+            elif "degree" in prop_key.lower():
+                min_val, max_val = 1, 10
+            elif "percentile" in prop_key.lower():
+                min_val, max_val = 0, 100
+            elif "multiplier" in prop_key.lower():
+                is_float, min_val, max_val, decimals = True, 0.1, 10.0, 1
+            elif "limit" in prop_key.lower():
+                min_val, max_val = 1, 1000
+            elif "size" in prop_key.lower():
+                min_val, max_val = 1, 1000
+            elif "width" in prop_key.lower():
+                min_val, max_val = 1, 500
+            elif "sigma" in prop_key.lower():
+                is_float, min_val, max_val, decimals = True, 0.1, 10.0, 1
+            elif "dropout" in prop_key.lower():
+                is_float, min_val, max_val, decimals = True, 0.0, 0.9, 2
+            elif "epoch" in prop_key.lower():
+                min_val, max_val = 1, 1000
+            elif "batch" in prop_key.lower():
+                min_val, max_val = 1, 512
+            elif "neurons" in prop_key.lower() or "layers" in prop_key.lower():
+                min_val, max_val = 1, 512
+            elif "n_" in prop_key.lower() or "num_" in prop_key.lower():
+                min_val, max_val = 1, 500
+
+        num_value = max(min_val, min(max_val, num_value))
+
+        return PaintedSlider(
+            prop_key=prop_key,
+            label=label_text,
+            value=num_value,
+            min_val=min_val,
+            max_val=max_val,
+            is_float=is_float,
+            decimals=decimals,
+            snap_step=snap_step,
+            on_value_changed=self._on_painted_editor_changed,
+        )
+
+    def _build_painted_row_limit_slider(self, prop_key: str, current_value: str) -> Optional[PaintedSlider]:
+        """Build a PaintedSlider for dataset row_limit with dataset-aware max and snap."""
+        try:
+            num_value = int(current_value) if current_value else 0
+        except (ValueError, TypeError):
+            return None
+
+        max_val = 0
+        dataset_id = self.instance.properties.get("dataset_id")
+        if dataset_id:
+            scene = self.scene()
+            if scene and getattr(scene, "dataset_manager", None):
+                dataset_ref = scene.dataset_manager.get_dataset(dataset_id)
+                if dataset_ref and dataset_ref.dataframe is not None:
+                    max_val = len(dataset_ref.dataframe)
+
+        if max_val > 0 and num_value > max_val:
+            num_value = max_val
+
+        # Calculate nice snap step (10 segments)
+        import math
+        raw_step = max_val / 10 if max_val > 0 else 1
+        if raw_step > 1:
+            magnitude = 10 ** int(math.floor(math.log10(raw_step)))
+            normalized = raw_step / magnitude
+            if normalized <= 1.5:
+                snap_step = magnitude
+            elif normalized <= 3.5:
+                snap_step = 2 * magnitude
+            elif normalized <= 7.5:
+                snap_step = 5 * magnitude
+            else:
+                snap_step = 10 * magnitude
+            snap_step = max(1, int(snap_step))
+        else:
+            snap_step = 1
+
+        return PaintedSlider(
+            prop_key=prop_key,
+            label="Rows",
+            value=float(num_value),
+            min_val=0,
+            max_val=float(max_val) if max_val > 0 else 100000,
+            is_float=False,
+            decimals=0,
+            snap_step=float(snap_step),
+            on_value_changed=self._on_painted_editor_changed,
+        )
+
+    def _show_deep_learning_dialog(self) -> None:
+        """Show dialog suggesting deep learning mode for neural networks with >3 layers."""
+        # Get the main window as parent
+        view = self.scene().views()[0] if self.scene() and self.scene().views() else None
+        parent_widget = view.window() if view else None
+        
+        dialog = DeepLearningModeDialog(parent_widget)
+        result = dialog.exec()
+        
+        if result == QDialog.Accepted:
+            # Coming soon — silently ignore, user can continue with the current node
+            pass
+        # If rejected (Ignore), just continue - user can use the node as-is
 
     def _update_ports(self) -> None:
         """Update ports based on current instance definition and properties."""
@@ -3314,15 +4297,34 @@ class NodeItem(QGraphicsItem):
         self.input_ports.clear()
         self.output_ports.clear()
         
-        # Calculate number of editors for port positioning
-        num_editors = len(self._inline_editors)
+        # Calculate actual total editor height for port positioning (0 when collapsed)
+        collapsed = self.instance.properties.get("_collapsed", "").lower() == "true"
+        total_editor_height = 0
+        if not collapsed:
+            # Painted editors (zero-widget)
+            total_editor_height += self._total_painted_editor_height()
+            # Proxy editors (legacy)
+            for proxy in self._inline_editors.values():
+                widget = proxy.widget()
+                if widget:
+                    widget_height = widget.height() if widget.height() > 0 else widget.sizeHint().height()
+                    if widget_height > 0:
+                        total_editor_height += max(widget_height, self.EDITOR_SPACING)
+                    else:
+                        total_editor_height += self.EDITOR_SPACING
+
+        # Calculate port Y offset using actual editor height
+        base_offset = self.PADDING_TOP + self.TITLE_HEIGHT + (0 if collapsed else self.EDITOR_SECTION_HEIGHT)
+        if total_editor_height > 0:
+            port_y_offset = base_offset + total_editor_height + 8 + self.TITLE_PORT_GAP
+        else:
+            port_y_offset = base_offset + self.TITLE_PORT_GAP
         
         # Add input ports
         effective_inputs = self.instance.get_effective_inputs() if hasattr(self.instance, 'get_effective_inputs') else self.instance.definition.inputs
         for idx, spec in enumerate(effective_inputs):
             port_item = PortItem(self, spec, idx)
-            # Manually position port to account for editors
-            port_y = self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
+            port_y = port_y_offset + idx * self.PORT_SPACING
             port_x = -self.width / 2 + self.PORT_INSET
             port_item.setPos(QPointF(port_x, -self.height / 2 + port_y))
             self.input_ports[spec.name] = port_item
@@ -3331,11 +4333,16 @@ class NodeItem(QGraphicsItem):
         effective_outputs = self.instance.get_effective_outputs()
         for idx, spec in enumerate(effective_outputs):
             port_item = PortItem(self, spec, idx)
-            # Manually position port to account for editors
-            port_y = self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
+            port_y = port_y_offset + idx * self.PORT_SPACING
             port_x = self.width / 2 - self.PORT_INSET
             port_item.setPos(QPointF(port_x, -self.height / 2 + port_y))
             self.output_ports[spec.name] = port_item
+        
+        # CRITICAL: Refresh all connections after ports are repositioned
+        # This ensures connection paths update to follow the new port positions
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.refresh_connections()
     
     def _update_size(self) -> None:
         """Update node size based on current ports and inline editors."""
@@ -3350,6 +4357,13 @@ class NodeItem(QGraphicsItem):
         # Calculate base height for ports
         base_height = self._calculate_height(max_ports)
         
+        # Collapsed (ML only): use title + ports height only
+        if self.instance.properties.get("_collapsed", "").lower() == "true":
+            self.height = base_height
+            if self._arch_view_expanded:
+                self._update_arch_view_position()
+            return
+
         # Count inline editors with same logic as _create_inline_editors
         is_transformed_python_code = False
         if self.instance.definition.type_name == "python_code":
@@ -3362,10 +4376,11 @@ class NodeItem(QGraphicsItem):
             skip_patterns = []
             schema = dynamic_schema  # Use dynamic schema for size calculation
         else:
-            # Check for visualization nodes
+            # Check for visualization nodes (must match set in _create_inline_editors)
             visualization_nodes = {
-                "scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot",
-                "feature_distribution", "correlation_heatmap", "loss_curve", "model_comparison"
+                "histogram", "scatter_plot", "box_plot", "line_plot",
+                "feature_distribution", "correlation_heatmap",
+                "roc_curve", "pr_curve", "confusion_matrix", "residual_plot", "prediction_vs_actual",
             }
             is_visualization_node = self.instance.definition.type_name in visualization_nodes
             
@@ -3373,9 +4388,10 @@ class NodeItem(QGraphicsItem):
             ml_model_nodes = {
                 "random_forest", "gradient_boosting", "xgboost", "lightgbm", "catboost",
                 "linear_regression", "logistic_regression", "decision_tree", "svm",
-                "adaboost", "knn", "naive_bayes"
+                "adaboost", "knn", "naive_bayes", "neural_network"
             }
             is_ml_model = self.instance.definition.type_name in ml_model_nodes
+            is_neural_network = self.instance.definition.type_name == "neural_network"
             
             if is_visualization_node:
                 MAX_INLINE_EDITORS = 15
@@ -3383,25 +4399,27 @@ class NodeItem(QGraphicsItem):
                     "smoothing_alpha", "smoothing_polyorder", "smoothing_sigma", "smoothing_expression",
                     "gradient_start", "gradient_end"
                 ]
+            elif is_neural_network:
+                # Neural networks have many parameters (epochs, layers, neurons, etc.)
+                MAX_INLINE_EDITORS = 12
+                skip_patterns = [
+                    "x_label", "y_label", "title", "legend_visible",
+                    "grid_visible", "show_values", "show_ap", "show_auc",
+                    "smoothing_", "invert_x", "invert_y", "swap_axes", "colormap",
+                ]
             elif is_ml_model:
                 MAX_INLINE_EDITORS = 8
                 skip_patterns = [
-                    "background_color", "grid_color", "line_color", "point_color", 
-                    "curve_color", "bar_color", "train_color", "val_color", "value_color",
-                    "diagonal_color", "gradient_start", "gradient_end", "colormap",
-                    "x_label", "y_label", "z_label", "title", "legend_visible", 
+                    "x_label", "y_label", "title", "legend_visible",
                     "grid_visible", "show_values", "show_ap", "show_auc",
-                    "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
+                    "smoothing_", "invert_x", "invert_y", "swap_axes", "colormap",
                 ]
             else:
                 MAX_INLINE_EDITORS = 5
                 skip_patterns = [
-                    "background_color", "grid_color", "line_color", "point_color", 
-                    "curve_color", "bar_color", "train_color", "val_color", "value_color",
-                    "diagonal_color", "gradient_start", "gradient_end", "colormap",
-                    "x_label", "y_label", "z_label", "title", "legend_visible", 
+                    "x_label", "y_label", "title", "legend_visible",
                     "grid_visible", "show_values", "show_ap", "show_auc",
-                    "smoothing_", "color_scheme", "invert_x", "invert_y", "swap_axes"
+                    "smoothing_", "invert_x", "invert_y", "swap_axes", "colormap",
                 ]
             schema = PROPERTY_SCHEMAS.get(self.instance.definition.type_name, {})
         
@@ -3418,6 +4436,40 @@ class NodeItem(QGraphicsItem):
                 allowed_props.add("zscore_threshold")
             elif strategy == "winsorize":
                 allowed_props.add("winsorize_limit")
+        
+        # Special handling for feature_selection (same as _create_inline_editors)
+        if self.instance.definition.type_name == "feature_selection":
+            extraction_mode = self.instance.properties.get("extraction_mode", "false") == "true"
+            allowed_props = {"extraction_mode"}
+            if extraction_mode:
+                allowed_props.update({"extraction_method", "n_components"})
+                if self.instance.properties.get("extraction_method", "pca") == "kernel_pca":
+                    allowed_props.add("kernel")
+            else:
+                allowed_props.update({"target_column", "method", "k"})
+        
+        # Special handling for categorical_encoding and rename_columns - use actual editor widget height
+        if self.instance.definition.type_name in ("categorical_encoding", "rename_columns"):
+            # Calculate height based on the per-column encoding widget
+            import json
+            columns_str = self.instance.properties.get("columns", "")
+            num_columns = 0
+            if columns_str:
+                if columns_str.startswith("["):
+                    try:
+                        num_columns = len(json.loads(columns_str))
+                    except json.JSONDecodeError:
+                        num_columns = len([c.strip() for c in columns_str.split(",") if c.strip()])
+                else:
+                    num_columns = len([c.strip() for c in columns_str.split(",") if c.strip()])
+            
+            # Widget height: 50 (label + selector + padding) + 36 per row (28 height + 8 spacing)
+            widget_height = 50 + (num_columns * 36) if num_columns > 0 else 42
+            
+            # Total height: base + widget + gap + ports
+            port_offset = self.TITLE_PORT_GAP
+            self.height = base_height + widget_height + port_offset + 16
+            return  # Skip generic calculation
         
         num_editors = 0
         for prop_key in schema.keys():
@@ -3441,6 +4493,54 @@ class NodeItem(QGraphicsItem):
             self.height = base_height + editor_height + port_offset
         else:
             self.height = base_height
+
+        if self._arch_view_expanded:
+            self._update_arch_view_position()
+    
+    def _update_size_from_editors(self) -> None:
+        """Recalculate node size based on actual inline editor heights.
+        
+        This is called AFTER editors are created to account for dynamic-height
+        editors like the per-column encoding selector.
+        """
+        if not self._inline_editors and not self._painted_editors:
+            return  # No editors at all, keep existing size
+        if self.instance.properties.get("_collapsed", "").lower() == "true":
+            return  # Collapsed state keeps minimal height; don't expand
+
+        self.prepareGeometryChange()
+        
+        # For categorical_encoding and rename_columns, use the special height calculation (already done in _update_size)
+        # Just need to reposition editors based on current height
+        if self.instance.definition.type_name in ("categorical_encoding", "rename_columns"):
+            self._reposition_inline_editors()
+            return
+        
+        # Calculate actual total editor height (painted + proxy)
+        total_editor_height = self._total_painted_editor_height()
+        for proxy in self._inline_editors.values():
+            widget = proxy.widget()
+            if widget:
+                widget_height = widget.height() if widget.height() > 0 else widget.sizeHint().height()
+                if widget_height > 0:
+                    total_editor_height += max(widget_height, self.EDITOR_SPACING)
+                else:
+                    total_editor_height += self.EDITOR_SPACING
+        
+        # Calculate node height based on actual editor heights
+        effective_outputs = self.instance.get_effective_outputs()
+        effective_inputs = self.instance.get_effective_inputs() if hasattr(self.instance, 'get_effective_inputs') else self.instance.definition.inputs
+        max_ports = max(len(effective_inputs), len(effective_outputs))
+        base_height = self._calculate_height(max_ports)
+        
+        port_offset = self.TITLE_PORT_GAP
+        self.height = base_height + total_editor_height + port_offset + 8
+        
+        # Reposition proxy editors (painted editors are positioned during paint())
+        self._reposition_inline_editors()
+
+        if self._arch_view_expanded:
+            self._update_arch_view_position()
     
     def refresh_ports(self) -> None:
         """Refresh ports when properties change (for dynamic inputs/outputs)."""
@@ -3450,30 +4550,40 @@ class NodeItem(QGraphicsItem):
         scene = self.scene()
         is_node_graph_scene = isinstance(scene, NodeGraphScene)
         
-        # BEFORE updating ports, remove ALL connections involving this node
-        # This prevents orphaned connections from hanging in the air
+        # Save joints and collect connections BEFORE updating ports
+        connections_to_preserve = []  # Connections that should be kept (ports still exist)
+        connections_to_remove = []   # Connections that should be removed (ports don't exist)
+        
         if is_node_graph_scene:
-            # Collect all connections involving this node
-            connections_to_remove = []
+            # First, save all joints to connection objects before any changes
             for key, conn_item in list(scene._connection_items.items()):
                 source_node, source_port, target_node, target_port = key
                 if source_node == self.instance.node_id or target_node == self.instance.node_id:
-                    connections_to_remove.append(key)
+                    # Save joints before we potentially lose the connection item
+                    if conn_item and conn_item.connection:
+                        conn_item._save_joints_to_connection()
             
-            # Remove all connection items from scene
-            for key in connections_to_remove:
-                conn_item = scene._connection_items.pop(key, None)
-                if conn_item and conn_item.scene():
-                    scene.removeItem(conn_item)
-            
-            # Remove from graph model
-            if connections_to_remove:
-                scene.graph_model.connections = [
-                    c for c in scene.graph_model.connections
-                    if not (c.source_node == self.instance.node_id or c.target_node == self.instance.node_id)
-                ]
-                # Play disconnect sound
-                scene._sound_manager.play_disconnect()
+            # Now collect connections and determine which to keep/remove
+            for key, conn_item in list(scene._connection_items.items()):
+                source_node, source_port, target_node, target_port = key
+                if source_node == self.instance.node_id or target_node == self.instance.node_id:
+                    # Check if the port still exists (will exist after refresh)
+                    if source_node == self.instance.node_id:
+                        # This is an output connection - check if output port will still exist
+                        if source_port in old_output_port_names:
+                            # Port exists, preserve connection
+                            connections_to_preserve.append((key, conn_item))
+                        else:
+                            # Port doesn't exist, remove connection
+                            connections_to_remove.append((key, conn_item))
+                    else:
+                        # This is an input connection - check if input port will still exist
+                        if target_port in old_input_port_names:
+                            # Port exists, preserve connection
+                            connections_to_preserve.append((key, conn_item))
+                        else:
+                            # Port doesn't exist, remove connection
+                            connections_to_remove.append((key, conn_item))
         
         # Now update size and ports
         self._update_size()  # Update size first, then ports
@@ -3482,25 +4592,72 @@ class NodeItem(QGraphicsItem):
         new_output_port_names = set(self.output_ports.keys())
         new_input_port_names = set(self.input_ports.keys())
         
-        # Rebuild connections for ports that still exist (if any were preserved)
+        # Process connections
         if is_node_graph_scene:
-            # Check if any connections in the graph model still reference this node
-            # (they shouldn't after the cleanup above, but just in case)
+            # Remove connections whose ports no longer exist
+            removed_any = False
+            for key, conn_item in connections_to_remove:
+                scene._connection_items.pop(key, None)
+                if conn_item and conn_item.scene():
+                    scene.removeItem(conn_item)
+                # Remove from graph model
+                conn = conn_item.connection if conn_item else None
+                if conn and conn in scene.graph_model.connections:
+                    scene.graph_model.connections.remove(conn)
+                removed_any = True
+            
+
+            
+            # For preserved connections, recreate connection items with new port references
+            # This ensures ports are properly linked after refresh
+            for key, old_conn_item in connections_to_preserve:
+                source_node, source_port, target_node, target_port = key
+                conn = old_conn_item.connection if old_conn_item else None
+                
+                if not conn:
+                    continue
+                
+                # Get new port references
+                source_item = scene._node_items.get(conn.source_node)
+                target_item = scene._node_items.get(conn.target_node)
+                
+                if source_item and target_item:
+                    new_source_port = source_item.output_ports.get(conn.source_port)
+                    new_target_port = target_item.input_ports.get(conn.target_port)
+                    
+                    if new_source_port and new_target_port:
+                        # Remove old connection item
+                        scene._connection_items.pop(key, None)
+                        if old_conn_item and old_conn_item.scene():
+                            scene.removeItem(old_conn_item)
+                        
+                        # Create new connection item with preserved joints
+                        new_conn_item = ConnectionItem(new_source_port, new_target_port, conn)
+                        scene.addItem(new_conn_item)
+                        new_key = (conn.source_node, conn.source_port, conn.target_node, conn.target_port)
+                        scene._connection_items[new_key] = new_conn_item
+                        
+                        # Joints are already saved in conn.joints, so they'll be loaded automatically
+            
+            # Also check graph model for any connections we might have missed
             connections_to_rebuild = []
             for conn in scene.graph_model.connections:
                 if conn.source_node == self.instance.node_id or conn.target_node == self.instance.node_id:
-                    # Only rebuild if both ports still exist
-                    source_item = scene._node_items.get(conn.source_node)
-                    target_item = scene._node_items.get(conn.target_node)
-                    
-                    if source_item and target_item:
-                        source_port = source_item.output_ports.get(conn.source_port)
-                        target_port = target_item.input_ports.get(conn.target_port)
+                    # Check if connection item already exists
+                    key = (conn.source_node, conn.source_port, conn.target_node, conn.target_port)
+                    if key not in scene._connection_items:
+                        # Connection exists in model but not in scene - rebuild it
+                        source_item = scene._node_items.get(conn.source_node)
+                        target_item = scene._node_items.get(conn.target_node)
                         
-                        if source_port and target_port:
-                            connections_to_rebuild.append(conn)
+                        if source_item and target_item:
+                            source_port = source_item.output_ports.get(conn.source_port)
+                            target_port = target_item.input_ports.get(conn.target_port)
+                            
+                            if source_port and target_port:
+                                connections_to_rebuild.append(conn)
             
-            # Recreate connection items with new port references
+            # Recreate missing connection items
             for conn in connections_to_rebuild:
                 source_item = scene._node_items.get(conn.source_node)
                 target_item = scene._node_items.get(conn.target_node)
@@ -3566,6 +4723,285 @@ class NodeItem(QGraphicsItem):
         panel_y = self.height / 2  # Below the node
         self._insights_panel_proxy.setPos(panel_x, panel_y)
         self._insights_panel_proxy.setZValue(5)  # Above node body but below connections
+
+    def _get_architecture_layers(self) -> List[int]:
+        """Parse architecture layers from node properties."""
+        raw = self.instance.properties.get("layers", "")
+        num_hidden = int(self.instance.properties.get("num_hidden_layers", "1") or 1)
+        try:
+            import json
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(data, list):
+                layers: List[int] = []
+                for item in data:
+                    if isinstance(item, int):
+                        layers.append(item)
+                    elif isinstance(item, dict):
+                        for key in ("units", "neurons", "count"):
+                            if key in item and isinstance(item[key], int):
+                                layers.append(item[key])
+                                break
+                if layers:
+                    return layers
+        except Exception:
+            pass
+        # Fallback: comma-separated numbers
+        parts = [p.strip() for p in str(raw).split(",") if p.strip()]
+        layers = []
+        for part in parts:
+            try:
+                layers.append(int(part))
+            except ValueError:
+                continue
+        if layers:
+            return layers
+
+        # Build from sliders - use defaults matching schema
+        defaults = [32, 16, 8, 8, 8]  # Match dl_architecture schema defaults
+        hidden_layers = []
+        for idx in range(1, max(1, num_hidden) + 1):
+            key = f"layer{idx}_neurons"
+            default_val = defaults[idx - 1] if idx <= len(defaults) else 8
+            hidden_layers.append(int(self.instance.properties.get(key, str(default_val)) or default_val))
+        return hidden_layers[:num_hidden]
+
+    def _can_expand_architecture(self, layers: List[int]) -> bool:
+        if not layers:
+            return False
+        if len(layers) > self.ARCH_MAX_LAYERS:
+            return False
+        if max(layers) > self.ARCH_MAX_NEURONS_PER_LAYER:
+            return False
+        if sum(layers) > self.ARCH_MAX_TOTAL_NEURONS:
+            return False
+        return True
+
+    def _calculate_arch_node_width(self, layers: List[int]) -> float:
+        """Calculate node width based on architecture complexity."""
+        from .nn_architecture_viewer import NNArchitectureView
+
+        layers_count = max(1, len(layers))
+        # Calculate required width for clear layer separation
+        diagram_width = (
+            2 * NNArchitectureView.PADDING_X
+            + max(0, layers_count - 1) * NNArchitectureView.LAYER_GAP_MIN
+            + 2 * NNArchitectureView.NEURON_RADIUS  # Account for neuron size at edges
+        )
+        # Minimum width for visibility (at least 200px for small networks)
+        diagram_width = max(200, diagram_width)
+        node_width = diagram_width + 2 * self.ARCH_VIEW_SIDE_PADDING
+
+        # Don't shrink below the collapsed width
+        base_width = self._arch_view_collapsed_width or self.width
+        return max(base_width, node_width)
+
+    def _ensure_arch_view_widget(self, layers: List[int], show_input_output: bool = False, has_output: bool = True) -> None:
+        """Ensure the architecture view widget exists and is configured."""
+        if self._arch_view_widget is None:
+            from .nn_architecture_viewer import NNArchitectureView
+            self._arch_view_widget = NNArchitectureView(layers, show_input_output=show_input_output, has_output=has_output)
+            self._arch_view_proxy = QGraphicsProxyWidget(self)
+            self._arch_view_proxy.setWidget(self._arch_view_widget)
+            self._arch_view_proxy.setZValue(4)
+        else:
+            self._arch_view_widget.set_layers(layers, show_input_output=show_input_output, has_output=has_output)
+
+    def _update_arch_view_position(self) -> None:
+        if not self._arch_view_proxy or not self._arch_view_widget:
+            return
+        available_width = int(self.width - self.ARCH_VIEW_SIDE_PADDING * 2)
+        if available_width < 100:
+            available_width = 100
+        self._arch_view_widget.setFixedWidth(available_width)
+        view_height = self._arch_view_widget.preferred_height(available_width)
+        self._arch_view_widget.setFixedHeight(view_height)
+        self._arch_view_height = (
+            self.ARCH_VIEW_PADDING_TOP + view_height + self.ARCH_VIEW_PADDING_BOTTOM
+        )
+        view_x = -self.width / 2 + self.ARCH_VIEW_SIDE_PADDING
+        # Position diagram right below the node body (at the bottom edge)
+        view_y = self.height / 2 + 4  # Small gap below node body
+        self._arch_view_proxy.setPos(view_x, view_y)
+
+    def _toggle_architecture_view(self) -> None:
+        hidden_layers = self._get_architecture_layers()
+        if not self._arch_view_expanded:
+            if not self._can_expand_architecture(hidden_layers):
+                # Architecture too large - silently return without showing a popup
+                return
+            self.prepareGeometryChange()
+            
+            # Check if connected to Activation Config to get input/output dims
+            connected, input_dim, output_dim = self._get_connected_activation_dims()
+            
+            # Build full layers list based on what's available:
+            # - Input layer appears when connected (from dataset dimensions)
+            # - Output layer appears only when target feature is selected
+            has_output = False
+            if connected and input_dim > 0:
+                if output_dim > 0:
+                    # Both input and output available
+                    full_layers = [input_dim] + hidden_layers + [output_dim]
+                    has_output = True
+                else:
+                    # Only input available (no target selected yet)
+                    full_layers = [input_dim] + hidden_layers
+                    has_output = False
+                show_input_output = True
+            else:
+                # Not connected or no data - show only hidden layers
+                full_layers = hidden_layers
+                show_input_output = False
+                has_output = False
+            
+            self._ensure_arch_view_widget(full_layers, show_input_output=show_input_output, has_output=has_output)
+            # Save collapsed dimensions
+            if self._arch_view_collapsed_width is None:
+                self._arch_view_collapsed_width = self.width
+            if self._arch_view_collapsed_height is None:
+                self._arch_view_collapsed_height = self.height
+            
+            # Expand node width based on layer count (bounded by complexity limits)
+            self.width = self._calculate_arch_node_width(full_layers)
+            
+            # Shrink node height to just title + output port (remove editor space)
+            # This puts the diagram right below the title bar
+            minimal_height = self.PADDING_TOP + self.TITLE_HEIGHT + self.PORT_SPACING + self.PADDING_BOTTOM
+            self.height = minimal_height
+            
+            self._arch_view_expanded = True
+            
+            # Refresh inline editors to hide them when expanded
+            self.refresh_inline_editors()
+            self._update_arch_view_position()
+            self.update()
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                scene.refresh_connections()
+        else:
+            self.prepareGeometryChange()
+            if self._arch_view_proxy:
+                self._arch_view_proxy.setParentItem(None)
+                if self._arch_view_proxy.scene():
+                    self.scene().removeItem(self._arch_view_proxy)  # type: ignore[union-attr]
+            self._arch_view_proxy = None
+            self._arch_view_widget = None
+            self._arch_view_height = 0
+            self._arch_view_expanded = False
+            
+            # Restore collapsed dimensions
+            if self._arch_view_collapsed_width is not None:
+                self.width = self._arch_view_collapsed_width
+                self._arch_view_collapsed_width = None
+            if self._arch_view_collapsed_height is not None:
+                self.height = self._arch_view_collapsed_height
+                self._arch_view_collapsed_height = None
+            
+            # Refresh inline editors to show them when collapsed
+            self.refresh_inline_editors()
+            self.update()
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                scene.refresh_connections()
+
+    def _get_connected_activation_dims(self) -> tuple[bool, int, int]:
+        """Check if Architecture node is connected to Activation Config and get inferred dims."""
+        scene = self.scene()
+        if not isinstance(scene, NodeGraphScene):
+            return False, 0, 0
+        
+        # Find outgoing connections from this node's architecture port
+        for conn in scene.graph_model.connections:
+            if conn.source_node == self.instance.node_id:
+                target_node = scene.graph_model.nodes.get(conn.target_node)
+                if target_node and target_node.definition.type_name == "dl_activation_config":
+                    # Check if there's cached execution data with dims
+                    # For now, we can't get runtime dims without execution
+                    # But we can infer from target node's train connection
+                    for conn2 in scene.graph_model.connections:
+                        if conn2.target_node == target_node.node_id and conn2.target_port == "train":
+                            # Found train data connection - try to get dims from dataset
+                            source_train = scene.graph_model.nodes.get(conn2.source_node)
+                            if source_train:
+                                return self._infer_dims_from_data_chain(source_train, target_node, scene)
+                    return True, 0, 0  # Connected but no train data yet
+        return False, 0, 0
+
+    def _infer_dims_from_data_chain(self, data_node, activation_node, scene) -> tuple[bool, int, int]:
+        """Try to infer input/output dims from data chain and activation config settings."""
+        input_dim = 0
+        output_dim = 0
+        
+        # Trace back to find dataset node
+        visited = set()
+        to_check = [data_node.node_id]
+        dataset_ref = None
+        
+        while to_check and not dataset_ref:
+            current_id = to_check.pop(0)
+            if current_id in visited:
+                continue
+            visited.add(current_id)
+            
+            node = scene.graph_model.nodes.get(current_id)
+            if not node:
+                continue
+            
+            if node.definition.type_name in ("dataset", "test_dataset"):
+                dataset_id = node.properties.get("dataset_id")
+                if dataset_id and hasattr(scene, "dataset_manager") and scene.dataset_manager:
+                    dataset_ref = scene.dataset_manager.get_dataset(dataset_id)
+                    break
+            
+            # Check incoming connections
+            for conn in scene.graph_model.connections:
+                if conn.target_node == current_id and conn.source_node not in visited:
+                    to_check.append(conn.source_node)
+        
+        if dataset_ref and hasattr(dataset_ref, "dataframe"):
+            df = dataset_ref.dataframe
+            
+            # Get target columns from activation config (unified JSON array)
+            target_cols_raw = activation_node.properties.get("target_columns", "[]")
+            try:
+                import json
+                target_cols = json.loads(target_cols_raw) if isinstance(target_cols_raw, str) else target_cols_raw
+                if not isinstance(target_cols, list):
+                    target_cols = []
+            except Exception:
+                target_cols = []
+            
+            target_type = activation_node.properties.get("target_type", "binary_classification")
+            
+            # Input dim: always show when dataset is connected
+            # = total columns minus target columns (if targets selected)
+            if target_cols:
+                valid_targets = [col for col in target_cols if col in df.columns]
+                input_dim = len(df.columns) - len(valid_targets)
+                
+                # Output dim: only calculate when targets are selected
+                if target_type == "regression":
+                    output_dim = len(valid_targets)  # Multi-output regression
+                elif target_type == "binary_classification":
+                    output_dim = 1
+                elif target_type == "multiclass_classification":
+                    if len(valid_targets) == 1:
+                        try:
+                            output_dim = int(df[valid_targets[0]].nunique())
+                        except Exception:
+                            output_dim = 2
+                    else:
+                        output_dim = 2
+                elif target_type == "multilabel_classification":
+                    output_dim = len(valid_targets)
+                else:
+                    output_dim = 1
+            else:
+                # No target selected yet - show all columns as input, no output layer
+                input_dim = len(df.columns)
+                output_dim = 0  # No output layer until target is selected
+        
+        return True, input_dim, output_dim
     
     def _try_trigger_insights_analysis(self) -> None:
         """Try to trigger insights analysis if dataset is assigned."""
@@ -3576,7 +5012,10 @@ class NodeItem(QGraphicsItem):
         if not dataset_id:
             return
         
-        scene = self.scene()
+        try:
+            scene = self.scene()
+        except RuntimeError:
+            return  # C++ object deleted during tab deactivation
         if not scene or not hasattr(scene, 'dataset_manager') or not scene.dataset_manager:
             return
         
@@ -3624,34 +5063,36 @@ class NodeItem(QGraphicsItem):
         return self.instance.definition.display_name
 
     def boundingRect(self) -> QRectF:
-        """Return bounding rect including insights panel if present."""
-        base_rect = QRectF(-self.width / 2, -self.height / 2, self.width, self.height)
-        
-        # Add insights panel height if present and expanded
-        if self._insights_panel and self._insights_panel._is_expanded:
-            panel_height = self._insights_panel.EXPANDED_HEIGHT
-        elif self._insights_panel:
-            panel_height = self._insights_panel.COLLAPSED_HEIGHT
-        else:
-            panel_height = 0
-        
-        if panel_height > 0:
-            # Extend bounding rect downward to include panel
-            base_rect.setBottom(base_rect.bottom() + panel_height)
-        
+        """Return bounding rect including optional panels and paint margin (selection glow / custom highlight)."""
+        m = self.PAINT_MARGIN
+        base_rect = QRectF(-self.width / 2 - m, -self.height / 2 - m, self.width + 2 * m, self.height + 2 * m)
+
+        extra_height = 0
+        if self._arch_view_expanded and self._arch_view_height > 0:
+            extra_height += self._arch_view_height
+
+        # Add insights panel height if present, visible, and expanded
+        if self._insights_panel_proxy and self._insights_panel_proxy.isVisible():
+            if self._insights_panel and self._insights_panel._is_expanded:
+                extra_height += self._insights_panel.EXPANDED_HEIGHT
+            elif self._insights_panel:
+                extra_height += self._insights_panel.COLLAPSED_HEIGHT
+
+        if extra_height > 0:
+            base_rect.setBottom(base_rect.bottom() + extra_height)
+
         return base_rect
     
     def shape(self) -> QPainterPath:
-        """Return the shape of the node for hit testing."""
+        """Return the shape of the node for hit testing (content rect only, not paint margin)."""
         path = QPainterPath()
-        rect = self.boundingRect()
-        # Only round the top corners, bottom is extended for insights panel
-        if self._insights_panel:
-            # Node body (rounded top corners)
+        rect = self.boundingRect().adjusted(self.PAINT_MARGIN, self.PAINT_MARGIN, -self.PAINT_MARGIN, -self.PAINT_MARGIN)
+        # Only round the top corners, bottom can be extended for panels
+        has_extra = rect.height() > self.height
+        if has_extra or self._insights_panel or self._arch_view_expanded:
             node_rect = QRectF(rect.left(), rect.top(), rect.width(), self.height)
             path.addRoundedRect(node_rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-            # Insights panel (rectangular, attached below)
-            if rect.height() > self.height:
+            if has_extra:
                 panel_rect = QRectF(rect.left(), rect.top() + self.height, rect.width(), rect.height() - self.height)
                 path.addRect(panel_rect)
         else:
@@ -3662,222 +5103,318 @@ class NodeItem(QGraphicsItem):
         """Paint the node with Blender-inspired design."""
         style_mode = getattr(NodeItem, "CURRENT_STYLE", "blender")
         
-        rect = self.boundingRect()
+        # Use inner rect for drawing (boundingRect includes PAINT_MARGIN for invalidation to prevent ghost trails)
+        full_rect = self.boundingRect()
+        rect = full_rect.adjusted(self.PAINT_MARGIN, self.PAINT_MARGIN, -self.PAINT_MARGIN, -self.PAINT_MARGIN)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         
         # Check if node is paused
         is_paused = self.instance.is_paused
         
-        # === BLENDER-STYLE DESIGN ===
-        if style_mode == "blender":
-            # Drop shadow for depth (draw first, behind everything)
-            shadow_offset = 3
-            shadow_rect = rect.adjusted(shadow_offset, shadow_offset, shadow_offset, shadow_offset)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(QColor(0, 0, 0, 50)))
-            painter.drawRoundedRect(shadow_rect, self.CORNER_RADIUS + 1, self.CORNER_RADIUS + 1)
-            
-            # Selection glow (draw before body)
-            if self.isSelected():
-                glow_rect = rect.adjusted(-3, -3, 3, 3)
-                painter.setPen(QPen(QColor(self.SELECTION_GLOW), 2.5))
-                painter.setBrush(Qt.NoBrush)
-                painter.drawRoundedRect(glow_rect, self.CORNER_RADIUS + 2, self.CORNER_RADIUS + 2)
-            
-            # Status indicator glow
-            border_color = QColor(self.SOCKET_BORDER_COLOR)
-            border_width = 1
-            if is_paused:
-                border_color = QColor("#666666")
-                border_width = 2
-            elif self.instance.status == NodeStatus.RUNNING:
-                border_color = QColor(Colors.STATUS_RUNNING)
-                border_width = 2
-            elif self.instance.status == NodeStatus.SUCCESS:
-                border_color = QColor(Colors.STATUS_SUCCESS)
-                border_width = 2
-            elif self.instance.status == NodeStatus.ERROR:
-                border_color = QColor(Colors.STATUS_ERROR)
-                border_width = 2
-            elif self.instance.status == NodeStatus.SKIPPED:
-                border_color = QColor("#555555")
-            
-            # Body background with bevel gradient
-            body_gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-            if is_paused:
-                body_gradient.setColorAt(0, QColor("#333333"))
-                body_gradient.setColorAt(0.05, QColor("#2a2a2a"))
-                body_gradient.setColorAt(0.95, QColor("#2a2a2a"))
-                body_gradient.setColorAt(1, QColor("#1a1a1a"))
-            else:
-                body_gradient.setColorAt(0, QColor(self.BODY_HIGHLIGHT))
-                body_gradient.setColorAt(0.05, QColor(self.BODY_MAIN))
-                body_gradient.setColorAt(0.95, QColor(self.BODY_MAIN))
-                body_gradient.setColorAt(1, QColor(self.BODY_SHADOW))
-            
-            painter.setPen(QPen(border_color, border_width))
-            painter.setBrush(QBrush(body_gradient))
-            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-            
-            # Header bar with gradient for bevel effect
-            header_height = self.TITLE_HEIGHT + self.PADDING_TOP
-            header_rect = QRectF(rect.left(), rect.top(), rect.width(), header_height)
-            
-            # Clip to node shape for header
-            clip_path = QPainterPath()
-            clip_path.addRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-            painter.setClipPath(clip_path)
-            
-            # Header gradient for bevel
-            header_gradient = QLinearGradient(header_rect.topLeft(), header_rect.bottomLeft())
-            if is_paused:
-                header_gradient.setColorAt(0, QColor("#4a4a4a"))
-                header_gradient.setColorAt(0.5, QColor("#3a3a3a"))
-                header_gradient.setColorAt(1, QColor("#2a2a2a"))
-                # Custom Nodes / Python Code - Special Yellow/Gold Style
-                if self.instance.definition.category == "Custom Nodes" or self.instance.definition.type_name == "python_code":
-                   header_gradient.setColorAt(0, QColor("#D4AF37"))      # Gold/Yellow Top
-                   header_gradient.setColorAt(0.5, QColor("#C5A028"))    # Gold Middle
-                   header_gradient.setColorAt(1, QColor("#A6861E"))      # Darker Gold Bottom
-                else:
-                    header_gradient.setColorAt(0, QColor(self.HEADER_GRADIENT_TOP))
-                    header_gradient.setColorAt(0.5, QColor(self.HEADER_GRADIENT_MID))
-                    header_gradient.setColorAt(1, QColor(self.HEADER_GRADIENT_BOTTOM))
-            
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(header_gradient))
-            painter.drawRect(header_rect)
-            
-            # Subtle highlight line at top for bevel effect
-            painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
-            painter.drawLine(
-                int(rect.left() + self.CORNER_RADIUS), int(rect.top() + 1),
-                int(rect.right() - self.CORNER_RADIUS), int(rect.top() + 1)
-            )
-            
-            # Separator line under header
-            painter.setPen(QPen(QColor(0, 0, 0, 80), 1))
-            painter.drawLine(
-                int(rect.left()), int(rect.top() + header_height),
-                int(rect.right()), int(rect.top() + header_height)
-            )
-            
-            painter.setClipping(False)
-        
-        # === MODERN FLAT STYLE ===
-        elif style_mode == "modern":
-            # Draw shadow
+        # Helper: resolve category accent colour for special and category nodes
+        def _node_accent(default="#2196f3") -> str:
+            tn = self.instance.definition.type_name
+            cat = self.instance.definition.category
+            if tn == "data_profiler":       return "#00e5ff"
+            if tn == "feature_router":      return "#ce93d8"
+            if tn == "python_code" or cat == "Custom Nodes":
+                cc = self.instance.properties.get("_node_color", "")
+                return cc if cc else "#ffd54f"
+            return {
+                "Data":                    "#29b6f6",  # bright sky blue
+                "Processing":              "#9ccc65",  # vivid lime green
+                "Models":                  "#ffca28",  # vivid amber
+                "Architecture":            "#ff7043",  # vivid deep orange
+                "Activation":              "#f06292",  # vivid pink
+                "Init & Regularization":   "#ba68c8",  # vivid purple
+                "Training":                "#ef5350",  # vivid red
+                "Evaluation":              "#26c6da",  # vivid cyan
+                "Visualization":           "#42a5f5",  # vivid blue
+                "Outputs":                 "#ab47bc",  # vivid purple
+                "Logic":                   "#7986cb",  # vivid indigo
+                "Variables":               "#4db6ac",  # vivid teal
+                "Debugging":               "#ff5252",  # vivid red-orange
+                "Error Handling":          "#ff6e40",  # vivid orange-red
+                "Custom":                  "#ffd54f",  # vivid gold
+            }.get(cat, default)
+
+        header_height = self.TITLE_HEIGHT + self.PADDING_TOP
+
+        # === MODERN FLAT STYLE (default / fallback) ===
+        if style_mode not in ("elevated", "neon", "frosted"):
             shadow_rect = rect.translated(0, 2)
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(QColor(0, 0, 0, 60)))
             painter.drawRoundedRect(shadow_rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-            
+
             bg_color = QColor(Colors.NODE_BACKGROUND)
             if self.isSelected():
                 bg_color = QColor(Colors.NODE_BACKGROUND_SELECTED)
-            
+
             border_color = QColor(Colors.NODE_BORDER)
             border_width = 1
-            
             if self.isSelected():
                 border_color = QColor(Colors.NODE_BORDER_SELECTED)
                 border_width = 2
-            
             if is_paused:
                 border_color = QColor(Colors.TEXT_DISABLED)
                 bg_color = bg_color.darker(120)
             elif self.instance.status == NodeStatus.RUNNING:
-                border_color = QColor(Colors.STATUS_RUNNING)
-                border_width = 2
+                border_color = QColor(Colors.STATUS_RUNNING); border_width = 2
             elif self.instance.status == NodeStatus.SUCCESS:
-                border_color = QColor(Colors.STATUS_SUCCESS)
-                border_width = 2
+                border_color = QColor(Colors.STATUS_SUCCESS); border_width = 2
             elif self.instance.status == NodeStatus.ERROR:
-                border_color = QColor(Colors.STATUS_ERROR)
-                border_width = 2
+                border_color = QColor(Colors.STATUS_ERROR); border_width = 2
             elif self.instance.status == NodeStatus.SKIPPED:
                 border_color = QColor(Colors.TEXT_DISABLED)
-            
+
             painter.setBrush(QBrush(bg_color))
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-            
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(border_color, border_width))
             painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-            
-            # Header
-            header_height = self.TITLE_HEIGHT + self.PADDING_TOP
+
             title_rect = QRectF(rect.left(), rect.top(), rect.width(), header_height)
             clip_path = QPainterPath()
             clip_path.addRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
             painter.setClipPath(clip_path)
-            
-            header_color = QColor("#3e3e42")
-            painter.fillRect(title_rect, header_color)
-            
-            painter.setPen(QPen(QColor("#007acc"), 1))
-            painter.drawLine(rect.left(), rect.top(), rect.right(), rect.top())
-            
+
+            accent_hex = _node_accent()
+            accent_c = QColor(accent_hex)
+            if self.instance.definition.type_name == "data_profiler":
+                header_color = QColor("#00838F")
+            elif self.instance.definition.type_name == "feature_router":
+                header_color = QColor("#6A1B9A")
+            elif self.instance.definition.category == "Custom Nodes" or self.instance.definition.type_name == "python_code":
+                _c = QColor(accent_hex); header_color = _c.darker(150)
+            else:
+                # Tint the header with the category accent so it's visible
+                header_color = QColor(Colors.BACKGROUND_TERTIARY)
+                tint = QColor(accent_c); tint.setAlpha(55)
+                painter.fillRect(title_rect, header_color)
+                painter.fillRect(title_rect, tint)
+                header_color = None  # already painted
+
+            if header_color is not None:
+                painter.fillRect(title_rect, header_color)
+
             painter.setPen(QPen(QColor(Colors.BORDER_LIGHT), 1))
             painter.drawLine(rect.left(), rect.top() + header_height,
-                           rect.right(), rect.top() + header_height)
-            
+                             rect.right(), rect.top() + header_height)
             painter.setClipping(False)
-        
-        # === CLASSIC GRADIENT STYLE ===
-        else:
-            shadow_rect = rect.translated(0, 2)
+
+        # === ELEVATED — Professional card with depth shadow + category stripe ===
+        elif style_mode == "elevated":
+            # Layered soft shadow
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(QColor(0, 0, 0, 60)))
-            painter.drawRoundedRect(shadow_rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
-            
-            gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            for off, alpha in ((6, 12), (4, 22), (2, 32)):
+                painter.setBrush(QBrush(QColor(0, 0, 0, alpha)))
+                painter.drawRoundedRect(rect.adjusted(0, off, 0, off),
+                                        self.CORNER_RADIUS, self.CORNER_RADIUS)
+
+            accent_hex = _node_accent()
+            accent_c = QColor(accent_hex)
+
+            # Status / state border — use a dim version of the accent as the idle border
+            _accent_dim = QColor(accent_c); _accent_dim.setAlpha(120)
+            border_c = _accent_dim
+            border_w = 1
             if self.isSelected():
-                gradient.setColorAt(0, QColor(42, 45, 62))
-                gradient.setColorAt(1, QColor(35, 38, 52))
-                border_color = QColor(Colors.NODE_BORDER_SELECTED)
-                border_width = 3
-            else:
-                gradient.setColorAt(0, QColor(42, 45, 62))
-                gradient.setColorAt(1, QColor(30, 33, 45))
-                border_color = QColor(Colors.NODE_BORDER)
-                border_width = 2
-            
+                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = 2
             if is_paused:
-                border_color = QColor("#666666")
-                gradient.setColorAt(0, QColor(35, 35, 45))
-                gradient.setColorAt(1, QColor(25, 25, 35))
+                border_c = QColor(Colors.TEXT_DISABLED)
             elif self.instance.status == NodeStatus.RUNNING:
-                border_color = QColor("#FFD700")
-                border_width = 3
+                border_c = QColor(Colors.STATUS_RUNNING); border_w = 2
             elif self.instance.status == NodeStatus.SUCCESS:
-                border_color = QColor("#32CD32")
-                border_width = 3
+                border_c = QColor(Colors.STATUS_SUCCESS); border_w = 2
             elif self.instance.status == NodeStatus.ERROR:
-                border_color = QColor("#FF4500")
-                border_width = 3
+                border_c = QColor(Colors.STATUS_ERROR); border_w = 2
             elif self.instance.status == NodeStatus.SKIPPED:
-                border_color = QColor("#555555")
-                border_width = 2
-            
-            painter.setBrush(QBrush(gradient))
-            painter.setPen(QPen(border_color, border_width))
+                border_c = QColor(Colors.BORDER_LIGHT)
+
+            # Body — use theme node background
+            body_c = QColor(Colors.NODE_BACKGROUND)
+            if is_paused:
+                body_c = body_c.darker(115)
+            painter.setBrush(QBrush(body_c))
+            painter.setPen(QPen(border_c, border_w))
             painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+
+            # Header tint
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            painter.setClipPath(clip_path)
+
+            header_rect = QRectF(rect.left(), rect.top(), rect.width(), header_height)
+            tint = QColor(accent_c); tint.setAlpha(55)
+            painter.fillRect(header_rect, tint)
+
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor(accent_c.red(), accent_c.green(), accent_c.blue(), 60), 1))
+            painter.drawLine(int(rect.left()), int(rect.top() + header_height),
+                             int(rect.right()), int(rect.top() + header_height))
+
+            # Selection outer ring
+            if self.isSelected():
+                glow_c = QColor(Colors.NODE_BORDER_SELECTED); glow_c.setAlpha(80)
+                painter.setPen(QPen(glow_c, 1))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRoundedRect(rect.adjusted(-2, -2, 2, 2),
+                                        self.CORNER_RADIUS + 2, self.CORNER_RADIUS + 2)
+
+        # === NEON EDGE — Ultra-dark body with vibrant category-coloured glow border ===
+        elif style_mode == "neon":
+            accent_hex = _node_accent()
+            accent_c = QColor(accent_hex)
+
+            # Glow shadow in category colour
+            glow_c = QColor(accent_c); glow_c.setAlpha(55 if not self.isSelected() else 110)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(glow_c))
+            painter.drawRoundedRect(rect.adjusted(-5, -3, 5, 6),
+                                    self.CORNER_RADIUS + 5, self.CORNER_RADIUS + 5)
+
+            # Status border colour
+            border_c = QColor(accent_hex)
+            border_w = 1.5
+            if is_paused:
+                border_c = QColor("#555555"); border_w = 1
+            elif self.instance.status == NodeStatus.RUNNING:
+                border_c = QColor(Colors.STATUS_RUNNING); border_w = 2
+            elif self.instance.status == NodeStatus.SUCCESS:
+                border_c = QColor(Colors.STATUS_SUCCESS); border_w = 2
+            elif self.instance.status == NodeStatus.ERROR:
+                border_c = QColor(Colors.STATUS_ERROR); border_w = 2
+            elif self.instance.status == NodeStatus.SKIPPED:
+                border_c = QColor("#484848"); border_w = 1
+
+            if self.isSelected():
+                border_c = border_c.lighter(140); border_w = 2
+
+            # Body — neon uses a darker variant of the theme node background
+            body_c = QColor(Colors.NODE_BACKGROUND).darker(130)
+            if is_paused:
+                body_c = body_c.darker(110)
+            painter.setBrush(QBrush(body_c))
+            painter.setPen(QPen(border_c, border_w))
+            painter.drawRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+
+            # Header overlay + top accent bar
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(rect, self.CORNER_RADIUS, self.CORNER_RADIUS)
+            painter.setClipPath(clip_path)
+
+            header_rect = QRectF(rect.left(), rect.top(), rect.width(), header_height)
+            overlay = QColor(accent_c); overlay.setAlpha(50)
+            painter.fillRect(header_rect, overlay)
+
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor(accent_c.red(), accent_c.green(), accent_c.blue(), 70), 1))
+            painter.drawLine(int(rect.left()), int(rect.top() + header_height),
+                             int(rect.right()), int(rect.top() + header_height))
+
+        # === FROSTED — Glass-inspired with translucent layered fills ===
+        elif style_mode == "frosted":
+            cr = 10  # slightly larger corner radius for glassy feel
+            accent_hex = _node_accent()
+            accent_c = QColor(accent_hex)
+
+            # Drop shadow
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(QColor(0, 0, 0, 80)))
+            painter.drawRoundedRect(rect.adjusted(0, 4, 0, 4), cr, cr)
+
+            # Body: subtle top-to-bottom gradient using theme node background
+            _base = QColor(Colors.NODE_BACKGROUND)
+            body_grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            if is_paused:
+                body_grad.setColorAt(0, _base.darker(110))
+                body_grad.setColorAt(1, _base.darker(125))
+            else:
+                _top = _base.lighter(115)
+                _top.setAlpha(240)
+                body_grad.setColorAt(0, _top)
+                body_grad.setColorAt(0.35, _base)
+                body_grad.setColorAt(1, _base.darker(110))
+
+            _accent_border = QColor(accent_c); _accent_border.setAlpha(110)
+            border_c = _accent_border
+            border_w = 1
+            if self.isSelected():
+                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = 1.5
+            if is_paused:
+                border_c = QColor(255, 255, 255, 10)
+            elif self.instance.status == NodeStatus.RUNNING:
+                border_c = QColor(Colors.STATUS_RUNNING); border_w = 2
+            elif self.instance.status == NodeStatus.SUCCESS:
+                border_c = QColor(Colors.STATUS_SUCCESS); border_w = 2
+            elif self.instance.status == NodeStatus.ERROR:
+                border_c = QColor(Colors.STATUS_ERROR); border_w = 2
+            elif self.instance.status == NodeStatus.SKIPPED:
+                border_c = QColor(255, 255, 255, 8)
+
+            painter.setBrush(QBrush(body_grad))
+            painter.setPen(QPen(border_c, border_w))
+            painter.drawRoundedRect(rect, cr, cr)
+
+            # Glass rim — bright top highlight
+            painter.setPen(QPen(QColor(255, 255, 255, 55), 1))
+            painter.drawLine(int(rect.left() + cr), int(rect.top() + 1),
+                             int(rect.right() - cr), int(rect.top() + 1))
+
+            # Header tint
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(rect, cr, cr)
+            painter.setClipPath(clip_path)
+
+            header_rect = QRectF(rect.left(), rect.top(), rect.width(), header_height)
+            hdr_tint = QColor(accent_c); hdr_tint.setAlpha(70 if not is_paused else 15)
+            painter.fillRect(header_rect, hdr_tint)
+
+            # Inner white sheen on header top half
+            sheen = QLinearGradient(header_rect.topLeft(), header_rect.bottomLeft())
+            sheen.setColorAt(0, QColor(255, 255, 255, 22))
+            sheen.setColorAt(1, QColor(255, 255, 255, 0))
+            painter.fillRect(header_rect, sheen)
+
+            painter.setClipping(False)
+
+            # Header separator
+            painter.setPen(QPen(QColor(accent_c.red(), accent_c.green(), accent_c.blue(), 60), 1))
+            painter.drawLine(int(rect.left()), int(rect.top() + header_height),
+                             int(rect.right()), int(rect.top() + header_height))
+
+            # Bottom-edge rim for depth
+            painter.setPen(QPen(QColor(0, 0, 0, 60), 1))
+            painter.drawLine(int(rect.left() + cr), int(rect.bottom() - 1),
+                             int(rect.right() - cr), int(rect.bottom() - 1))
+
+        # === Painted Editors (zero-widget, drawn directly) ===
+        collapsed = self.instance.properties.get("_collapsed", "").lower() == "true"
+        if not collapsed and self._painted_editors:
+            editor_x = rect.left() + self.PADDING_HORIZONTAL
+            editor_w = rect.width() - 2 * self.PADDING_HORIZONTAL
+            # Start below title bar + editor section gap
+            editor_y = rect.top() + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
+            for ped in self._painted_editors:
+                editor_y += ped.paint(painter, editor_x, editor_y, editor_w) + 4
 
         # === Common Elements (all styles) ===
         
-        # Custom highlight if configured
+        # Custom highlight if configured (drawn outward so it doesn't overlap selection glow)
         highlight_color = self.instance.properties.get("_highlight_color", "")
         if highlight_color:
             try:
                 c = QColor(highlight_color)
                 if c.isValid():
-                    painter.setPen(QPen(c, 2, Qt.DashLine))
+                    outline_margin = 6  # outside selection glow (selection uses 3)
+                    highlight_rect = rect.adjusted(-outline_margin, -outline_margin, outline_margin, outline_margin)
+                    painter.setPen(QPen(c, 3, Qt.SolidLine))
                     painter.setBrush(Qt.NoBrush)
-                    painter.drawRoundedRect(rect.adjusted(-3, -3, 3, 3), self.CORNER_RADIUS+2, self.CORNER_RADIUS+2)
-            except:
+                    painter.drawRoundedRect(highlight_rect, self.CORNER_RADIUS + outline_margin - 1, self.CORNER_RADIUS + outline_margin - 1)
+            except Exception:
                 pass
         
         # Pause icon
@@ -3904,6 +5441,44 @@ class NodeItem(QGraphicsItem):
             right_bar = QRectF(center_x + bar_spacing/2, center_y - bar_height/2, bar_width, bar_height)
             painter.drawRect(right_bar)
         
+        # Breakpoint icon for breakpoint nodes (draw before title)
+        if self.instance.definition.type_name == "breakpoint":
+            is_breakpoint_active = self.instance.properties.get("active", "true").lower() == "true"
+            
+            # Load breakpoint icon from cache
+            import pathlib
+            from PySide6.QtSvg import QSvgRenderer
+            
+            icon_name = "breakpoint_active.svg" if is_breakpoint_active else "breakpoint_inactive.svg"
+            
+            # Use module-level cache
+            renderer = _icon_renderer_cache.get(icon_name)
+            
+            if renderer is None:
+                # Load and cache if not present
+                icons_dir = pathlib.Path(__file__).parent / "icons"
+                icon_path = icons_dir / icon_name
+                if icon_path.exists():
+                    renderer = QSvgRenderer(str(icon_path))
+                    if renderer.isValid():
+                        _icon_renderer_cache[icon_name] = renderer
+            
+            if renderer:
+                icon_size = 16
+                icon_x = rect.right() - icon_size - 8
+                icon_y = rect.top() + (header_height - icon_size) / 2
+                icon_rect = QRectF(icon_x, icon_y, icon_size, icon_size)
+                
+                # Render SVG icon
+                renderer.render(painter, icon_rect)
+                
+                # If active, add a subtle glow effect
+                if is_breakpoint_active:
+                    glow_rect = icon_rect.adjusted(-2, -2, 2, 2)
+                    painter.setPen(QPen(QColor(255, 50, 50, 100), 1))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawEllipse(glow_rect)
+        
         # Title text
         title_color = QColor("#f0f0f0") if style_mode == "blender" else QColor(Colors.TEXT_PRIMARY)
         if is_paused:
@@ -3911,17 +5486,47 @@ class NodeItem(QGraphicsItem):
         painter.setPen(title_color)
         font = QFont("Segoe UI", 10, QFont.Bold)
         painter.setFont(font)
+        
+        # Adjust title rect to make room for breakpoint icon
+        title_left_padding = self.PADDING_HORIZONTAL
+        title_right_padding = self.PADDING_HORIZONTAL
+        if self.instance.definition.type_name == "breakpoint":
+            title_right_padding = 26  # Make room for icon (16px icon + 8px margin + 2px spacing)
+        
         title_rect = QRectF(
-            rect.left() + self.PADDING_HORIZONTAL,
+            rect.left() + title_left_padding,
             rect.top() + self.PADDING_TOP,
-            rect.width() - 2 * self.PADDING_HORIZONTAL,
+            rect.width() - title_left_padding - title_right_padding,
             self.TITLE_HEIGHT
         )
         display_name = self.instance.get_display_name()
         # Left-align title for Blender style, center for others
         align = Qt.AlignLeft | Qt.AlignVCenter if style_mode == "blender" else Qt.AlignCenter | Qt.AlignVCenter
         painter.drawText(title_rect, align | Qt.TextSingleLine, display_name)
-        
+
+        # "Parsing Script..." / parse-error overlay for python_code nodes
+        if self.instance.definition.type_name == "python_code":
+            parse_status = self.instance.properties.get("_parse_status", "")
+            _hdr_h = self.TITLE_HEIGHT + self.PADDING_TOP  # safe fallback, always defined
+            if parse_status == "parsing":
+                overlay_rect = QRectF(rect.left() + 4, rect.top() + _hdr_h + 2,
+                                      rect.width() - 8, 18)
+                painter.setBrush(QBrush(QColor(30, 20, 0, 200)))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(overlay_rect, 3, 3)
+                painter.setPen(QColor("#D4AF37"))
+                painter.setFont(QFont("Segoe UI", 8))
+                painter.drawText(overlay_rect, Qt.AlignCenter, "Parsing Script...")
+            elif parse_status.startswith("error:"):
+                overlay_rect = QRectF(rect.left() + 4, rect.top() + _hdr_h + 2,
+                                      rect.width() - 8, 18)
+                painter.setBrush(QBrush(QColor(60, 10, 10, 200)))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(overlay_rect, 3, 3)
+                painter.setPen(QColor("#FF6B6B"))
+                painter.setFont(QFont("Segoe UI", 8))
+                painter.drawText(overlay_rect, Qt.AlignCenter, "Parse Error — check console")
+
         # Port labels
         label_color = QColor("#a0a0a0") if style_mode == "blender" else QColor(Colors.TEXT_SECONDARY)
         if is_paused:
@@ -3935,11 +5540,32 @@ class NodeItem(QGraphicsItem):
         label_x_offset = self.PORT_INSET + port_radius + self.PORT_LABEL_GAP
         label_width = self.width / 2 - label_x_offset - self.PADDING_HORIZONTAL
         
-        num_editors = len(self._inline_editors)
+        # Calculate actual editor height for port label positioning (same logic as _update_ports)
+        collapsed = self.instance.properties.get("_collapsed", "").lower() == "true"
+        total_editor_height = 0
+        if not collapsed:
+            # Painted editors (zero-widget)
+            total_editor_height += self._total_painted_editor_height()
+            # Proxy editors (legacy)
+            for proxy in self._inline_editors.values():
+                widget = proxy.widget()
+                if widget:
+                    widget_height = widget.height() if widget.height() > 0 else widget.sizeHint().height()
+                    if widget_height > 0:
+                        total_editor_height += max(widget_height, self.EDITOR_SPACING)
+                    else:
+                        total_editor_height += self.EDITOR_SPACING
+        
+        # Calculate port Y offset using actual editor height (mirrors _update_ports exactly)
+        base_offset = self.PADDING_TOP + self.TITLE_HEIGHT + (0 if collapsed else self.EDITOR_SECTION_HEIGHT)
+        if total_editor_height > 0:
+            port_y_offset = base_offset + total_editor_height + 8 + self.TITLE_PORT_GAP
+        else:
+            port_y_offset = base_offset + self.TITLE_PORT_GAP
         
         # Input port labels (left side)
         for idx, (name, port) in enumerate(self.input_ports.items()):
-            port_y = -self.height / 2 + self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
+            port_y = -self.height / 2 + port_y_offset + idx * self.PORT_SPACING
             label_rect = QRectF(
                 -self.width / 2 + label_x_offset,
                 port_y - label_height / 2,
@@ -3950,7 +5576,7 @@ class NodeItem(QGraphicsItem):
         
         # Output port labels (right side)
         for idx, (name, port) in enumerate(self.output_ports.items()):
-            port_y = -self.height / 2 + self._first_port_y_offset(num_editors) + idx * self.PORT_SPACING
+            port_y = -self.height / 2 + port_y_offset + idx * self.PORT_SPACING
             label_rect = QRectF(
                 self.PADDING_HORIZONTAL,
                 port_y - label_height / 2,
@@ -3960,34 +5586,152 @@ class NodeItem(QGraphicsItem):
             painter.drawText(label_rect, Qt.AlignRight | Qt.AlignVCenter | Qt.TextSingleLine, name)
 
     def itemChange(self, change, value):
-        if change == QGraphicsItem.ItemSceneHasChanged:
+        if change == QGraphicsItem.ItemPositionChange:
+            # Snap to grid if the setting is enabled
+            cm = get_global_config_manager()
+            if cm is not None and cm.get_canvas_snap_to_grid():
+                grid_size = 20
+                x = round(value.x() / grid_size) * grid_size
+                y = round(value.y() / grid_size) * grid_size
+                return QPointF(x, y)
+        elif change == QGraphicsItem.ItemSceneHasChanged:
             # Item was added to or removed from scene
             if value:  # Added to scene
-                # Try to trigger analysis now that we're in the scene
                 from PySide6.QtCore import QTimer
+                # Row limit slider needs scene.dataset_manager to cap max; recreate editors now that we have a scene
+                if self.instance.definition.type_name == "dataset":
+                    QTimer.singleShot(0, self.refresh_inline_editors)
+                # Try to trigger analysis now that we're in the scene
                 QTimer.singleShot(50, self._try_trigger_insights_analysis)
         elif change == QGraphicsItem.ItemPositionHasChanged:
             self.instance.position = (self.pos().x(), self.pos().y())
             scene = self.scene()
             if isinstance(scene, NodeGraphScene):
-                # Refresh connections when node moves
-                scene.refresh_connections()
-                # Update comment box bounds to fit the node (no constraining)
+                # Update comment box bounds (this does NOT call refresh_connections anymore)
                 scene._update_comment_boxes_for_node(self.instance.node_id)
+                # Single deferred refresh of connections for THIS node only
+                scene._schedule_connection_refresh(self.instance.node_id)
             # Update insights panel position
             self._update_insights_panel_position()
+        elif change == QGraphicsItem.GraphicsItemChange.ItemTransformHasChanged:
+            # Node size/shape or transform changed (ItemGeometryHasChanged was removed in Qt6)
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                scene._schedule_connection_refresh()
         return super().itemChange(change, value)
 
     def update_status(self, status: NodeStatus) -> None:
         """Update the visual status of the node."""
         self.instance.status = status
+        if status == NodeStatus.ERROR and self.instance.error_message:
+            self.setToolTip(self.instance.error_message)
+        else:
+            self.setToolTip("")
         self.update()
     
+    def _get_breakpoint_icon_rect(self) -> Optional[QRectF]:
+        """Get the breakpoint icon rectangle in local coordinates.
+        
+        Returns None if this is not a breakpoint node.
+        The icon is positioned at the top-right of the node header.
+        """
+        if self.instance.definition.type_name != "breakpoint":
+            return None
+        
+        # Icon positioning matches paint() method
+        icon_size = 16
+        rect = self.boundingRect()
+        # Icon is at top-right of header with 8px margin
+        icon_x = rect.right() - icon_size - 8
+        icon_y = rect.top() + (self.TITLE_HEIGHT + self.PADDING_TOP - icon_size) / 2
+        
+        # Make hit area slightly larger for easier clicking
+        padding = 4
+        return QRectF(
+            icon_x - padding,
+            icon_y - padding,
+            icon_size + padding * 2,
+            icon_size + padding * 2
+        )
+    
+    def _toggle_breakpoint(self) -> None:
+        """Toggle the breakpoint active state and update visuals.
+        
+        This only toggles the active property - it does NOT refresh ports
+        or disconnect any connections. The breakpoint node remains connected
+        to the pipeline and can be toggled freely between active/inactive.
+        """
+        if self.instance.definition.type_name != "breakpoint":
+            return
+        
+        # Toggle the active property
+        current_active = self.instance.properties.get("active", "true").lower() == "true"
+        new_active = not current_active
+        self.instance.properties["active"] = "true" if new_active else "false"
+        
+        # Emit property changed to update properties panel and save state
+        # Only emit the "active" property change, not a full property dict
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.properties_changed.emit(self.instance.node_id, {"active": self.instance.properties["active"]})
+            scene.state_changed.emit()
+        
+        # Force visual update of this node only (repaints the icon)
+        # Do NOT call refresh_inline_editors() as that can trigger unnecessary updates
+        self.update()
+    
+    def hoverMoveEvent(self, event) -> None:
+        """Forward hover to painted editors for highlight feedback."""
+        pos = event.pos()
+        needs_update = False
+        for ped in self._painted_editors:
+            if ped.set_hover(ped.hit_test(pos)):
+                needs_update = True
+        if needs_update:
+            self.update()
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:
+        """Clear hover state on all painted editors."""
+        needs_update = False
+        for ped in self._painted_editors:
+            if ped.set_hover(False):
+                needs_update = True
+        if needs_update:
+            self.update()
+        super().hoverLeaveEvent(event)
+
     def mousePressEvent(self, event) -> None:
-        """Handle mouse press - check if click is on a proxy widget first."""
+        """Handle mouse press - check for breakpoint toggle, painted editors, and proxy widgets."""
+        local_pos = event.pos()
+        
+        # Check if click is on breakpoint icon (left-click only)
+        if event.button() == Qt.LeftButton:
+            bp_rect = self._get_breakpoint_icon_rect()
+            if bp_rect and bp_rect.contains(local_pos):
+                self._toggle_breakpoint()
+                event.accept()
+                return
+
+        # Check painted editors (zero-widget) before proxy widgets.
+        # Skip when collapsed — editors are not painted and should not respond to clicks.
+        _is_collapsed = self.instance.properties.get("_collapsed", "").lower() == "true"
+        if event.button() == Qt.LeftButton and not _is_collapsed:
+            for ped in self._painted_editors:
+                if ped.handle_press(local_pos, self):
+                    self._active_painted_editor = ped
+                    # Disable caching during slider drag for smooth updates
+                    self.setCacheMode(QGraphicsItem.NoCache)
+                    self.update()
+                    event.accept()
+                    return
+
         # Check if click is on a proxy widget (inline editor)
         scene_pos = event.scenePos()
         for proxy in self._inline_editors.values():
+            # Skip hidden editors (e.g. when node is collapsed)
+            if not proxy.isVisible():
+                continue
             # Get proxy's bounding rect in scene coordinates
             proxy_rect = proxy.boundingRect()
             proxy_scene_pos = proxy.scenePos()
@@ -4022,7 +5766,23 @@ class NodeItem(QGraphicsItem):
                 return
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event) -> None:
+        """Forward drag to active painted editor (slider scrub) or default node drag."""
+        if self._active_painted_editor:
+            if self._active_painted_editor.handle_move(event.pos(), self):
+                self.update()
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:
+        # Finish any active painted editor interaction (slider release)
+        if self._active_painted_editor:
+            self._active_painted_editor.handle_release(event.pos(), self)
+            self._active_painted_editor = None
+            self.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
+            self.update()
+
         super().mouseReleaseEvent(event)
         # Final update of comment box bounds after node movement completes
         # This time we can update position since movement is complete
@@ -4037,11 +5797,32 @@ class NodeItem(QGraphicsItem):
                     comment_box.update_bounds(skip_position_update=False)
     
     def mouseDoubleClickEvent(self, event) -> None:
-        """Handle double-click to open external editor for python_code nodes."""
+        """Handle double-click: ML collapse check first, then painted editors, then node-type actions."""
+        local_pos = QPointF(event.pos())
+
+        # ML nodes: header double-click always takes priority for collapse/expand.
+        # Checked first so the header area can never accidentally open a text editor.
+        if self._is_ml_node_collapse_allowed() and self._is_point_in_header(local_pos):
+            collapsed = self.instance.properties.get("_collapsed", "").lower() == "true"
+            self._set_collapsed(not collapsed)
+            event.accept()
+            return
+
+        # Forward to painted editors only when the node is expanded.
+        collapsed = self.instance.properties.get("_collapsed", "").lower() == "true"
+        if not collapsed and hasattr(self, '_painted_editors') and self._painted_editors:
+            for ped in self._painted_editors:
+                if ped.handle_double_click(local_pos, self):
+                    event.accept()
+                    return
+
+        if self.instance.definition.type_name == "dl_architecture":
+            self._toggle_architecture_view()
+            event.accept()
+            return
+
         if self.instance.definition.type_name == "python_code":
-            # Open external code editor
-            print(f"[DEBUG] Double-click detected on python_code node: {self.instance.node_id}")
-            self._open_external_code_editor(event.screenPos())
+            self._open_scripting_tab_for_node()
             event.accept()
             return
         
@@ -4050,36 +5831,24 @@ class NodeItem(QGraphicsItem):
     
     def _convert_code_to_node(self) -> None:
         """Convert the python_code node's code into a registered SDK node."""
-        from ..core.node_sdk.dynamic_registry import get_dynamic_registry
         from PySide6.QtWidgets import QMessageBox, QDialog, QVBoxLayout, QLabel, QLineEdit, QCheckBox, QDialogButtonBox
         
         # Get the code
         code = self.instance.properties.get("code", "")
         if not code or not code.strip():
-            QMessageBox.warning(
-                None,
-                "No Code",
-                "Please write some code first before converting to a node."
-            )
+            # No code written yet — silently return
             return
         
         # Get dynamic registry
         scene = self.scene()
         if not scene or not hasattr(scene, 'registry'):
-            QMessageBox.warning(
-                None,
-                "Error",
-                "Could not access node registry."
-            )
+            # Registry not accessible — silently return
             return
         
         registry = scene.registry
-        dynamic_registry = get_dynamic_registry()
         
         if not dynamic_registry:
             # Create dynamic registry if it doesn't exist
-            from ..core.node_sdk.dynamic_registry import DynamicNodeRegistry, set_dynamic_registry
-            dynamic_registry = DynamicNodeRegistry(registry)
             set_dynamic_registry(dynamic_registry)
         
         # Create Custom Dialog
@@ -4192,6 +5961,20 @@ class NodeItem(QGraphicsItem):
             if isinstance(child, NodePalette):
                 child.refresh()
     
+    def _open_scripting_tab_for_node(self) -> None:
+        """Open the in-app scripting tab for this python_code node."""
+        try:
+            view = self.scene().views()[0] if self.scene() and self.scene().views() else None
+            main_window = view.window() if view else None
+            if main_window is not None and hasattr(main_window, "_open_scripting_tab"):
+                main_window._open_scripting_tab(node_instance=self.instance)
+            else:
+                # Fallback — no main window found
+                self._open_external_code_editor()
+        except Exception as exc:
+            print(f"[ScriptingTab] Could not open scripting tab: {exc}")
+            self._open_external_code_editor()
+
     def _open_external_code_editor(self, pos: Optional[QPoint] = None) -> None:
         """Open the node's code in an external editor with selection menu."""
         try:
@@ -4260,7 +6043,7 @@ class NodeItem(QGraphicsItem):
             # Define callback to update node properties when code changes
             def on_code_changed(new_code: str) -> None:
                 self.instance.properties["code"] = new_code
-                self._emit_property_changed()
+                self._emit_property_changed("code")
             
             # Open editor
             success, message = open_external_editor(
@@ -4289,7 +6072,7 @@ class NodeItem(QGraphicsItem):
                     
                     # Provide a default template if code is empty
                     if not code.strip():
-                        code = """# Aurora ML Builder - Custom Python Code
+                        code = """# Mielin - Custom Python Code
 # Available variables:
 #   df - The input DataFrame from previous node
 #   inputs - Dictionary of all connected inputs
@@ -4318,7 +6101,7 @@ class NodeItem(QGraphicsItem):
                     if dialog.exec() == QDialog.Accepted:
                         new_code = dialog.get_code()
                         self.instance.properties["code"] = new_code
-                        self._emit_property_changed()
+                        self._emit_property_changed("code")
         except Exception as e:
             # Show error and fallback to built-in editor
             from PySide6.QtWidgets import QMessageBox
@@ -4435,7 +6218,7 @@ class NodeGraphScene(QGraphicsScene):
         self._drag_connection: Optional[ConnectionItem] = None
         self._drag_source_port: Optional[PortItem] = None
         self._undo_manager: Optional[UndoManager] = None
-        self._sound_manager = SoundManager.instance()  # Initialize sound manager
+
         # Large scene rect like Unreal Engine Blueprints - effectively infinite workspace
         # Using a very large rect that expands as needed
         self.setSceneRect(-50000, -50000, 100000, 100000)
@@ -4464,62 +6247,108 @@ class NodeGraphScene(QGraphicsScene):
                 node_item.update_status(NodeStatus.IDLE)
     
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
-        """Draw modern grid background - supports infinite scrolling like Unreal Blueprints."""
-        super().drawBackground(painter, rect)
+        """Draw modern grid background - supports infinite scrolling like Unreal Blueprints.
+
+        Optimized with batch line drawing for better performance during panning.
+        Respects performance mode to reduce CPU/GPU usage during training.
+        """
+        # Fill with the current theme background instead of using the cached brush,
+        # so theme changes are reflected immediately without restarting.
+        painter.fillRect(rect, QBrush(QColor(Colors.BACKGROUND_PRIMARY)))
+        
+        # Check user setting first - honour the "Show grid lines" toggle
+        cm = get_global_config_manager()
+        if cm is not None and not cm.get_canvas_show_grid():
+            return
+
+        # Check performance mode - skip grid in minimal mode
+        pm = get_performance_manager()
+        if not pm.limits.enable_grid_lines:
+            return
         
         # Draw subtle grid pattern that extends infinitely
         grid_size = 20
         left = int(rect.left()) - (int(rect.left()) % grid_size)
         top = int(rect.top()) - (int(rect.top()) % grid_size)
         
-        lines = []
+        right_bound = rect.right()
+        top_bound = rect.top()
+        bottom_bound = rect.bottom()
+        left_bound = rect.left()
+        
+        # In training mode, use larger grid size to reduce line count
+        if pm.is_training:
+            grid_size = 40  # Double the grid size during training
+        
+        # Use QLineF list for batch drawing (much faster than individual drawLine calls)
+        lines: List[QLineF] = []
+        
         # Vertical lines - draw only what's visible
         x = left
-        while x < rect.right():
-            lines.append((QPointF(x, rect.top()), QPointF(x, rect.bottom())))
+        while x < right_bound:
+            lines.append(QLineF(x, top_bound, x, bottom_bound))
             x += grid_size
         
         # Horizontal lines - draw only what's visible
         y = top
-        while y < rect.bottom():
-            lines.append((QPointF(rect.left(), y), QPointF(rect.right(), y)))
+        while y < bottom_bound:
+            lines.append(QLineF(left_bound, y, right_bound, y))
             y += grid_size
         
         # Draw major grid lines (every 10th line) slightly more visible
-        major_grid_size = grid_size * 10
+        major_grid_size = grid_size * 5  # Reduced from 10x to 5x for cleaner look
         major_left = int(rect.left()) - (int(rect.left()) % major_grid_size)
         major_top = int(rect.top()) - (int(rect.top()) % major_grid_size)
         
-        major_lines = []
+        major_lines: List[QLineF] = []
         # Major vertical lines
         x = major_left
-        while x < rect.right():
-            major_lines.append((QPointF(x, rect.top()), QPointF(x, rect.bottom())))
+        while x < right_bound:
+            major_lines.append(QLineF(x, top_bound, x, bottom_bound))
             x += major_grid_size
         
         # Major horizontal lines
         y = major_top
-        while y < rect.bottom():
-            major_lines.append((QPointF(rect.left(), y), QPointF(rect.right(), y)))
+        while y < bottom_bound:
+            major_lines.append(QLineF(left_bound, y, right_bound, y))
             y += major_grid_size
         
-        # Draw minor grid lines
+        # Batch draw minor grid lines (single call for all lines)
         painter.setPen(QPen(QColor(Colors.BORDER_LIGHT), 1))
-        for line in lines:
-            painter.drawLine(line[0], line[1])
+        if lines:
+            painter.drawLines(lines)
         
-        # Draw major grid lines (slightly more visible)
+        # Batch draw major grid lines (single call for all lines)
         painter.setPen(QPen(QColor(Colors.BORDER_LIGHT).lighter(120), 1.5))
-        for line in major_lines:
-            painter.drawLine(line[0], line[1])
+        if major_lines:
+            painter.drawLines(major_lines)
+
+    def _get_next_spawn_use_order(self, target_val: int) -> str:
+        """Find the next available execution order for spawn_use to prevent collisions."""
+        used_orders = set()
+        for nid, inst in self.graph_model.nodes.items():
+            if inst.definition.type_name == "spawn_use":
+                try:
+                    used_orders.add(int(inst.properties.get("exec_order", "2")))
+                except ValueError:
+                    pass
+        while target_val in used_orders:
+            target_val += 1
+        return str(target_val)
 
     def create_node(self, definition: NodeDefinition, position: QPointF, properties: Optional[Dict[str, str]] = None) -> NodeInstance:
         self._save_state()
         node_id = uuid.uuid4().hex
+        
+        props = dict(properties or {})
+        if definition.type_name == "spawn_use":
+            # Auto-assign an execution order to avoid collisions
+            props["exec_order"] = self._get_next_spawn_use_order(int(props.get("exec_order", "2")))
+            
         instance = NodeInstance(
             node_id=node_id,
             definition=definition,
-            properties=dict(properties or {}),
+            properties=props,
             position=(position.x(), position.y()),
         )
         self.graph_model.add_node(instance)
@@ -4527,6 +6356,10 @@ class NodeGraphScene(QGraphicsScene):
         item.setPos(position)
         self.addItem(item)
         self._node_items[node_id] = item
+        
+        # Spawn Use needs editor rebuild after being added to scene (scene is None during __init__)
+        if definition.type_name == "spawn_use":
+            item.refresh_inline_editors()
         
         # Expand scene rect if node is placed outside current bounds (like Unreal Blueprints)
         node_rect = item.boundingRect()
@@ -4612,43 +6445,9 @@ class NodeGraphScene(QGraphicsScene):
             target_port=target_port.port_spec.name,
         )
         
-        # Enforce one-to-one connections: one output can only connect to one input
-        # Check if this source output is already connected to another input
-        to_remove_source = []
-        for key, conn_item in self._connection_items.items():
-            # key format: (source_node, source_port, target_node, target_port)
-            if key[0] == connection.source_node and key[1] == connection.source_port:
-                # This output port is already connected, remove the old connection
-                to_remove_source.append(key)
-                self.removeItem(conn_item)
-        
-        # Remove old connections from data structures
-        for key in to_remove_source:
-            self._connection_items.pop(key, None)
-        self.graph_model.connections = [
-            c
-            for c in self.graph_model.connections
-            if not (c.source_node == connection.source_node and c.source_port == connection.source_port)
-        ]
-        
-        # Ensure single incoming connection per target port (one input can only have one connection)
-        to_remove_target = []
-        for key, conn_item in self._connection_items.items():
-            if key[2] == connection.target_node and key[3] == connection.target_port:
-                to_remove_target.append(key)
-                self.removeItem(conn_item)
-        
-        # Play disconnect sound if replacing existing connections
-        if to_remove_source or to_remove_target:
-            self._sound_manager.play_disconnect()
-        
-        for key in to_remove_target:
-            self._connection_items.pop(key, None)
-        self.graph_model.connections = [
-            c
-            for c in self.graph_model.connections
-            if not (c.target_node == connection.target_node and c.target_port == connection.target_port)
-        ]
+        # Blender-style connections:
+        # - One output can connect to multiple inputs
+        # - One input can receive from multiple outputs (data will be merged/combined)
         
         # Prevent duplicate (same source and target)
         existing_key = (connection.source_node, connection.source_port, connection.target_node, connection.target_port)
@@ -4661,20 +6460,225 @@ class NodeGraphScene(QGraphicsScene):
         self.addItem(item)
         self._connection_items[existing_key] = item
         self.connection_created.emit(connection)
-        
-        # Play connection sound effect
-        self._sound_manager.play_connect()
+
         
         # Refresh column dropdowns for target node (columns may now be available)
+        # Refresh column dropdowns and inline editors (sliders range) for target node
         target_item = self._node_items.get(connection.target_node)
         if target_item:
             target_item._refresh_all_column_dropdowns()
+            target_item.refresh_inline_editors()
+            # Specifically update n_components slider max for feature_selection nodes
+            if target_item.instance.definition.type_name == "feature_selection":
+                target_item._update_n_components_slider_max()
+        
+        # Auto-propagate target_column from upstream to newly connected downstream nodes
+        self._auto_propagate_target_on_connect(connection)
+        
+        # Refresh Architecture node's visualization when connected to Activation Config
+        source_item = self._node_items.get(connection.source_node)
+        if source_item and source_item.instance.definition.type_name == "dl_architecture":
+            target_node = self.graph_model.nodes.get(connection.target_node)
+            if target_node and target_node.definition.type_name == "dl_activation_config":
+                # If Architecture is expanded, refresh to show input/output layers
+                if source_item._arch_view_expanded:
+                    source_item._toggle_architecture_view()  # Close
+                    source_item._toggle_architecture_view()  # Reopen with dims from connection
 
-    def refresh_connections(self) -> None:
-        for item in self._connection_items.values():
-            # Reload joints from connection (important after undo/redo)
-            item.reload_joints_from_connection()
+    # ── Target Column Auto-Propagation ──────────────────────────────────
+
+    def _find_upstream_target_column(self, node_id: str, visited: set = None) -> str:
+        """Trace upstream from *node_id* to find the first set target_column.
+
+        Walks backward through connections. Returns the first non-empty
+        target_column value found on any upstream node, or empty string.
+        """
+        if visited is None:
+            visited = set()
+        if node_id in visited:
+            return ""
+        visited.add(node_id)
+
+        node = self.graph_model.nodes.get(node_id)
+        if not node:
+            return ""
+
+        # Check if this node itself has a set target_column
+        schema = PROPERTY_SCHEMAS.get(node.definition.type_name, {})
+        if "target_column" in schema:
+            target = node.properties.get("target_column", "")
+            if target and target.strip():
+                return target
+
+        # Trace upstream through all incoming connections
+        for conn in self.graph_model.connections:
+            if conn.target_node == node_id:
+                result = self._find_upstream_target_column(conn.source_node, visited)
+                if result:
+                    return result
+        return ""
+
+    def _propagate_target_column_downstream(
+        self, from_node_id: str, target_value: str, visited: set = None
+    ) -> None:
+        """Propagate *target_value* to all downstream nodes that accept target_column.
+
+        Only fills nodes whose target_column is empty or was previously
+        auto-propagated (i.e. never overrides a user-set value).
+        Recursively follows connections through the entire downstream graph.
+        """
+        if visited is None:
+            visited = set()
+        if from_node_id in visited:
+            return
+        visited.add(from_node_id)
+
+        for conn in self.graph_model.connections:
+            if conn.source_node != from_node_id:
+                continue
+            downstream_id = conn.target_node
+            if downstream_id in visited:
+                continue
+
+            downstream_node = self.graph_model.nodes.get(downstream_id)
+            if not downstream_node:
+                continue
+
+            schema = PROPERTY_SCHEMAS.get(downstream_node.definition.type_name, {})
+            if "target_column" in schema:
+                current = downstream_node.properties.get("target_column", "")
+                was_auto = (
+                    downstream_node.properties.get("_target_auto_propagated", "false")
+                    == "true"
+                )
+                if not current or not current.strip() or was_auto:
+                    downstream_node.properties["target_column"] = target_value
+                    downstream_node.properties["_target_auto_propagated"] = "true"
+
+                    node_item = self._node_items.get(downstream_id)
+                    if node_item:
+                        node_item.refresh_inline_editors()
+
+            # Continue propagating regardless (pass through intermediate nodes)
+            self._propagate_target_column_downstream(
+                downstream_id, target_value, visited
+            )
+
+    def _auto_propagate_target_on_connect(self, connection) -> None:
+        """Called after a new connection is created.
+
+        Looks upstream from the *source* side to find a target_column value,
+        then pushes it to the target node and all its downstream dependents.
+        """
+        upstream_target = self._find_upstream_target_column(connection.source_node)
+        if not upstream_target:
+            return
+
+        target_node = self.graph_model.nodes.get(connection.target_node)
+        if not target_node:
+            return
+
+        schema = PROPERTY_SCHEMAS.get(target_node.definition.type_name, {})
+        if "target_column" in schema:
+            current = target_node.properties.get("target_column", "")
+            was_auto = (
+                target_node.properties.get("_target_auto_propagated", "false")
+                == "true"
+            )
+            if not current or not current.strip() or was_auto:
+                target_node.properties["target_column"] = upstream_target
+                target_node.properties["_target_auto_propagated"] = "true"
+
+                node_item = self._node_items.get(connection.target_node)
+                if node_item:
+                    node_item.refresh_inline_editors()
+
+        # Also propagate further downstream from the target node
+        self._propagate_target_column_downstream(
+            connection.target_node, upstream_target
+        )
+
+    def _schedule_connection_refresh(self, node_id: str = None) -> None:
+        """Schedule a deferred connection refresh to coalesce rapid calls.
+        
+        Multiple node movements within the same frame only trigger one refresh.
+        
+        Args:
+            node_id: If given, only refresh connections attached to this node.
+                     If None, refresh all connections (full refresh).
+        """
+        if not hasattr(self, '_conn_refresh_timer'):
+            self._conn_refresh_timer = QTimer()
+            self._conn_refresh_timer.setSingleShot(True)
+            self._conn_refresh_timer.setInterval(0)  # Process on next event loop tick
+            self._conn_refresh_timer.timeout.connect(self._do_connection_refresh)
+            self._dirty_node_ids: set = set()
+            self._full_refresh_requested = False
+        
+        if node_id is None:
+            self._full_refresh_requested = True
+        else:
+            self._dirty_node_ids.add(node_id)
+        
+        if not self._conn_refresh_timer.isActive():
+            self._conn_refresh_timer.start()
+
+    def _do_connection_refresh(self) -> None:
+        """Execute the actual connection refresh (called by deferred timer)."""
+        if self._full_refresh_requested:
+            self._full_refresh_requested = False
+            self._dirty_node_ids.clear()
+            self.refresh_connections()
+        else:
+            dirty = self._dirty_node_ids.copy()
+            self._dirty_node_ids.clear()
+            self.refresh_connections(dirty_node_ids=dirty)
+
+    def refresh_connections(self, dirty_node_ids: set = None) -> None:
+        """Refresh connection items, preserving joints and avoiding interference with active drags.
+        
+        This method ensures connections update their paths when ports move (e.g., when node UI adjusts).
+        It also updates port references if ports were recreated.
+        
+        Args:
+            dirty_node_ids: If given, only refresh connections attached to these nodes.
+                           If None, refresh all connections.
+        """
+        for key, item in list(self._connection_items.items()):
+            source_node_id, source_port_name, target_node_id, target_port_name = key
+            
+            # If we have a dirty set, skip connections not involving dirty nodes
+            if dirty_node_ids is not None:
+                if source_node_id not in dirty_node_ids and target_node_id not in dirty_node_ids:
+                    continue
+            
+            # Skip if this connection item is currently being dragged (preserve drag state)
+            if item._dragging_joint_index is not None:
+                continue
+            
+            # Update port references if ports were recreated (e.g., after _update_ports)
+            source_node_item = self._node_items.get(source_node_id)
+            target_node_item = self._node_items.get(target_node_id)
+            
+            if source_node_item and target_node_item:
+                # Get current port references (ports may have been recreated)
+                new_source_port = source_node_item.output_ports.get(source_port_name)
+                new_target_port = target_node_item.input_ports.get(target_port_name)
+                
+                # Update port references if they changed (ports were recreated)
+                if new_source_port and new_source_port != item.source_port:
+                    item.source_port = new_source_port
+                if new_target_port and new_target_port != item.target_port:
+                    item.target_port = new_target_port
+            
+            # Only update the path geometry — don't reload joints from model during
+            # interactive movement (joints haven't changed, only positions have).
             item.update_path()
+
+    def select_all_nodes(self) -> None:
+        """Select all nodes on the canvas."""
+        for item in self._node_items.values():
+            item.setSelected(True)
 
     def delete_selected(self) -> None:
         """Delete selected nodes (with undo support)."""
@@ -4702,10 +6706,7 @@ class NodeGraphScene(QGraphicsScene):
             if source_node == node_id or target_node == node_id:
                 to_remove.append(key)
                 self.removeItem(conn_item)
-        
-        # Play disconnect sound if any connections were removed
-        if to_remove:
-            self._sound_manager.play_disconnect()
+
         
         for key in to_remove:
             self._connection_items.pop(key, None)
@@ -4714,6 +6715,19 @@ class NodeGraphScene(QGraphicsScene):
             c for c in self.graph_model.connections 
             if c.source_node != node_id and c.target_node != node_id
         ]
+        
+        # Refresh affected nodes
+        nodes_to_refresh = {node_id}
+        for key in to_remove:
+            # key format: (source_node, source_port, target_node, target_port)
+            nodes_to_refresh.add(key[2]) # Add target node
+            
+        for nid in nodes_to_refresh:
+            item = self._node_items.get(nid)
+            if item:
+                item._refresh_all_column_dropdowns()
+                item.refresh_inline_editors()
+                
         self.refresh_connections()
     
     def _duplicate_node(self, node_id: str) -> None:
@@ -4726,10 +6740,15 @@ class NodeGraphScene(QGraphicsScene):
         
         # Create new node instance with same properties
         new_node_id = uuid.uuid4().hex  # Use same format as create_node
+        
+        props = dict(node.properties)
+        if node.definition.type_name == "spawn_use":
+            props["exec_order"] = self._get_next_spawn_use_order(int(props.get("exec_order", "2")))
+            
         new_node = NodeInstance(
             node_id=new_node_id,
             definition=node.definition,
-            properties=dict(node.properties),  # Copy properties
+            properties=props,  # Copy properties
             position=(node.position[0] + 50, node.position[1] + 50),  # Offset position
             status=NodeStatus.IDLE,
         )
@@ -4739,6 +6758,9 @@ class NodeGraphScene(QGraphicsScene):
         item.setPos(QPointF(new_node.position[0], new_node.position[1]))
         self.addItem(item)
         self._node_items[new_node_id] = item
+        
+        if new_node.definition.type_name == "spawn_use":
+            item.refresh_inline_editors()
         
         # Select the new node
         self.clearSelection()
@@ -4830,7 +6852,8 @@ class NodeGraphScene(QGraphicsScene):
         except Exception:
             initial_color = QColor("#007ACC")
         
-        color = QColorDialog.getColor(initial_color, None, "Select Highlight Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(initial_color, None, "Select Highlight Color")
         if color.isValid():
             self._set_node_highlight(node_id, color.name())
     
@@ -4988,10 +7011,15 @@ class NodeGraphScene(QGraphicsScene):
             
             # Create new node instance with same properties
             new_node_id = uuid.uuid4().hex
+            
+            props = dict(node.properties)
+            if node.definition.type_name == "spawn_use":
+                props["exec_order"] = self._get_next_spawn_use_order(int(props.get("exec_order", "2")))
+                
             new_node = NodeInstance(
                 node_id=new_node_id,
                 definition=node.definition,
-                properties=dict(node.properties),  # Copy properties
+                properties=props,  # Copy properties
                 position=(node.position[0] + 50, node.position[1] + 50),  # Offset position
                 status=NodeStatus.IDLE,
             )
@@ -5001,6 +7029,10 @@ class NodeGraphScene(QGraphicsScene):
             item.setPos(QPointF(new_node.position[0], new_node.position[1]))
             self.addItem(item)
             self._node_items[new_node_id] = item
+            
+            if new_node.definition.type_name == "spawn_use":
+                item.refresh_inline_editors()
+                
             new_node_ids.append(new_node_id)
         
         # Select the new nodes
@@ -5044,61 +7076,103 @@ class NodeGraphScene(QGraphicsScene):
                 node_ids.remove(node_id)
                 self.graph_model.update_comment_box(comment_id, node_ids=node_ids)
 
+    # Number of nodes added per event-loop tick during incremental loading.
+    # Lower = more responsive UI; higher = faster total load time.
+    _RENDER_BATCH_SIZE = 40
+
     def set_graph_model(self, graph: GraphModel) -> None:
-        """Set the graph model and rebuild the scene."""
+        """Set the graph model and rebuild the scene.
+
+        Small graphs (≤ _RENDER_BATCH_SIZE nodes) are loaded synchronously.
+        Larger graphs are loaded incrementally — one batch per event-loop tick —
+        so the UI stays responsive and does not freeze during startup or tab
+        activation with large workflows.
+        """
         self.clear()
         self._node_items.clear()
         self._connection_items.clear()
         self._comment_boxes.clear()
         self.graph_model = graph
-        
-        # Recreate node items
-        for node in graph.nodes.values():
+
+        nodes = list(graph.nodes.values())
+        if len(nodes) <= self._RENDER_BATCH_SIZE:
+            # Fast synchronous path for typical graphs
+            self._add_node_items(nodes)
+            self._add_comment_box_items()
+            self._add_connection_items()
+        else:
+            # Incremental path: keeps event loop alive between batches
+            self._start_incremental_load(nodes)
+
+    def _add_node_items(self, nodes: list) -> None:
+        """Add a list of NodeItems to the scene and refresh spawn_use editors."""
+        for node in nodes:
             item = NodeItem(node)
             item.setPos(QPointF(node.position[0], node.position[1]))
             self.addItem(item)
             self._node_items[node.node_id] = item
-        
-        # Recreate comment boxes
-        for comment_id, comment_data in graph.comment_boxes.items():
+        for node_id, item in self._node_items.items():
+            if item.instance.definition.type_name == "spawn_use":
+                item.refresh_inline_editors()
+
+    def _add_comment_box_items(self) -> None:
+        """Add CommentBoxItems for the current graph_model to the scene."""
+        for comment_id, comment_data in self.graph_model.comment_boxes.items():
             color_hex = comment_data.get("color", "#6496FF")
             color = QColor(color_hex)
-            color.setAlpha(30)  # Semi-transparent
+            color.setAlpha(30)
             comment_box = CommentBoxItem(
                 comment_id,
                 comment_data.get("name", "Comment"),
-                color
+                color,
             )
             position = comment_data.get("position", (0.0, 0.0))
             pos = QPointF(position[0], position[1])
             comment_box.setPos(pos)
-            comment_box._last_position = pos  # Initialize position tracking
-            
-            # Add nodes to comment box
+            comment_box._last_position = pos
             for node_id in comment_data.get("node_ids", []):
                 comment_box.add_node(node_id)
-            
             self.addItem(comment_box)
             self._comment_boxes[comment_id] = comment_box
-            
-        # Update comment box bounds after all items are added
         for comment_box in self._comment_boxes.values():
             comment_box.update_bounds()
-            
-        # Recreate connection items
-        for conn in graph.connections:
+
+    def _add_connection_items(self) -> None:
+        """Add ConnectionItems for the current graph_model to the scene."""
+        for conn in self.graph_model.connections:
             source_item = self._node_items.get(conn.source_node)
             target_item = self._node_items.get(conn.target_node)
-            
             if source_item and target_item:
                 source_port = source_item.output_ports.get(conn.source_port)
                 target_port = target_item.input_ports.get(conn.target_port)
-                
                 if source_port and target_port:
                     item = ConnectionItem(source_port, target_port, conn)
                     self.addItem(item)
                     key = (conn.source_node, conn.source_port, conn.target_node, conn.target_port)
                     self._connection_items[key] = item
+
+    def _start_incremental_load(self, nodes: list) -> None:
+        """Load a large graph in batches, yielding to the event loop between each."""
+        batch_size = self._RENDER_BATCH_SIZE
+        batches = [nodes[i:i + batch_size] for i in range(0, len(nodes), batch_size)]
+
+        def _load_batch(idx: int) -> None:
+            if idx < len(batches):
+                for node in batches[idx]:
+                    item = NodeItem(node)
+                    item.setPos(QPointF(node.position[0], node.position[1]))
+                    self.addItem(item)
+                    self._node_items[node.node_id] = item
+                QTimer.singleShot(0, lambda i=idx: _load_batch(i + 1))
+            else:
+                # All nodes rendered — wire up spawn_use, comments, and connections
+                for item in self._node_items.values():
+                    if item.instance.definition.type_name == "spawn_use":
+                        item.refresh_inline_editors()
+                self._add_comment_box_items()
+                self._add_connection_items()
+
+        _load_batch(0)
 
     def _on_properties_changed(self, node_id: str, properties: dict) -> None:
         """Handle property changes, including updating python_code nodes in-place."""
@@ -5112,36 +7186,38 @@ class NodeGraphScene(QGraphicsScene):
             if code and code.strip():
                 # Parse code and update node properties
                 self._update_python_code_node(node_id, code)
+        
+        # For dl_activation_config, refresh connected Architecture nodes' visualization
+        if node.definition.type_name == "dl_activation_config":
+            self._refresh_connected_architecture_nodes(node_id)
+        
+        # For dl_architecture, refresh the visualization if expanded
+        if node.definition.type_name == "dl_architecture":
+            node_item = self._node_items.get(node_id)
+            if node_item and node_item._arch_view_expanded:
+                # Re-toggle to refresh the view with updated layers
+                node_item._toggle_architecture_view()  # Close
+                node_item._toggle_architecture_view()  # Reopen with new dims
+
+    def _refresh_connected_architecture_nodes(self, activation_config_id: str) -> None:
+        """Refresh Architecture nodes connected to an Activation Config node."""
+        # Find Architecture nodes connected to this Activation Config
+        for conn in self.graph_model.connections:
+            if conn.target_node == activation_config_id and conn.target_port == "architecture":
+                source_node = self.graph_model.nodes.get(conn.source_node)
+                if source_node and source_node.definition.type_name == "dl_architecture":
+                    arch_item = self._node_items.get(conn.source_node)
+                    if arch_item and arch_item._arch_view_expanded:
+                        # Re-toggle to refresh the view
+                        arch_item._toggle_architecture_view()  # Close
+                        arch_item._toggle_architecture_view()  # Reopen with new dims
     
     def _update_python_code_node(self, node_id: str, code: str) -> None:
         """Update a python_code node based on code analysis (in-place transformation)."""
-        from ..core.node_sdk.code_parser import update_node_from_code
-        
-        node = self.graph_model.nodes.get(node_id)
-        if not node:
-            return
-        
-        # Parse code and update properties
-        changed, new_props = update_node_from_code(node.properties, code)
-        
-        if changed:
-            # Update node properties
-            node.properties.update(new_props)
-            
-            # Refresh the node item to show new ports and controls
-            node_item = self._node_items.get(node_id)
-            if node_item:
-                # Update node name if provided in code
-                custom_name = new_props.get("_node_name")
-                if custom_name:
-                    node_item._update_title(custom_name)
-                
-                # Refresh ports based on new input/output definitions
-                node_item.refresh_ports()
-                
-                # Refresh inline editors to show new controls
-                node_item.refresh_inline_editors()
-    
+        # Custom node updates are handled by the CustomNodeEngine via the scripting tab.
+        # This stub is intentionally a no-op for direct property-change triggers.
+        return
+
     def _notify_selection(self) -> None:
         items = [item for item in self.selectedItems() if isinstance(item, NodeItem)]
         if not items:
@@ -5286,7 +7362,8 @@ class NodeGraphScene(QGraphicsScene):
         dialog_color = QColor(current_color)
         dialog_color.setAlpha(255)
         
-        color = QColorDialog.getColor(dialog_color, None, "Select Comment Box Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(dialog_color, None, "Select Comment Box Color")
         if color.isValid():
             # Set alpha for semi-transparency (30 for semi-opaque)
             color.setAlpha(30)
@@ -5323,25 +7400,74 @@ class NodeGraphScene(QGraphicsScene):
         pass  # No longer constrains nodes
     
     def _update_comment_boxes_for_node(self, node_id: str) -> None:
-        """Update all comment boxes that contain this node (called during and after movement)."""
-        for comment_box in self._comment_boxes.values():
-            if node_id in comment_box.contained_nodes:
-                # Skip if comment box is currently moving or updating (prevents recursion)
-                if comment_box._moving_nodes or comment_box._updating_bounds:
-                    continue
-                
-                # Update bounds to fit all nodes (real-time during movement)
-                # Skip position update to prevent recursion - only update size
-                comment_box.update_bounds(skip_position_update=True)
-                
-                # Constrain the node to ensure it stays within bounds
-                node_item = self._node_items.get(node_id)
-                if node_item:
-                    comment_box.constrain_node(node_item)
+        """Update all comment boxes that contain this node (called during and after movement).
         
-        # Ensure connections are refreshed after updating comment boxes
-        # This handles cases where nodes move and connections need to update
-        self.refresh_connections()
+        NOTE: This no longer calls refresh_connections() — the caller is responsible
+        for scheduling a single connection refresh after all updates are done.
+        
+        During active dragging this is a lightweight check; the expensive
+        update_bounds() is skipped because comment boxes should NOT resize
+        on every pixel of movement — they only need to adjust when the drag
+        finishes (handled by mouseReleaseEvent).
+        """
+        # During interactive movement, skip expensive bound recalculations.
+        # Comment boxes will adjust when the drag ends.
+        pass
+
+
+
+class NavigationSpeedWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        
+        self.layout = QHBoxLayout(self)
+        self.layout.setContentsMargins(10, 5, 10, 5)
+        
+        self.label = QLabel("Navigation Speed: 1.0")
+        self.label.setStyleSheet("""
+            QLabel {
+                color: rgba(255, 255, 255, 0.9);
+                font-family: "Segoe UI", sans-serif;
+                font-size: 14px;
+                font-weight: bold;
+                background-color: rgba(20, 20, 20, 180);
+                border-radius: 6px;
+                padding: 6px 12px;
+                border: 1px solid rgba(255, 255, 255, 0.1);
+            }
+        """)
+        self.layout.addWidget(self.label)
+        
+        # Opacity effect for fading
+        self.opacity_effect = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self.opacity_effect)
+        
+        self.fade_anim = QPropertyAnimation(self.opacity_effect, b"opacity")
+        self.fade_anim.setDuration(800)
+        self.fade_anim.setEasingCurve(QEasingCurve.OutQuad)
+        self.fade_anim.finished.connect(self.hide)
+        
+        self.hide()
+        
+    def show_speed(self, speed):
+        self.label.setText(f"Navigation Speed: {speed:.1f}")
+        self.label.adjustSize()
+        self.adjustSize()
+        
+        self.show()
+        self.opacity_effect.setOpacity(1.0)
+        if self.fade_anim.state() == QPropertyAnimation.Running:
+            self.fade_anim.stop()
+        
+        # Fade out after a delay
+        QTimer.singleShot(1500, self.start_fade_out)
+        
+    def start_fade_out(self):
+        self.fade_anim.setStartValue(1.0)
+        self.fade_anim.setEndValue(0.0)
+        self.fade_anim.start()
 
 
 class NodeGraphView(QGraphicsView):
@@ -5351,8 +7477,14 @@ class NodeGraphView(QGraphicsView):
 
     def __init__(self, scene: NodeGraphScene) -> None:
         super().__init__(scene)
-        # Use SmartViewportUpdate for better performance with dropdowns
-        self.setViewportUpdateMode(QGraphicsView.SmartViewportUpdate)
+        # BoundingRectViewportUpdate: Qt repaints the union of old + new bounding
+        # rects for every dirty item, which correctly erases ghost trails when nodes
+        # or connection wires move. MinimalViewportUpdate only repaints the new rect
+        # and leaves the old painted region stale, causing the artifact lines.
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
+        # Do NOT use CacheBackground — Qt caches the view's background brush (solid colour)
+        # and skips calling NodeGraphScene.drawBackground, so the grid would never render.
+        self.setCacheMode(QGraphicsView.CacheModeFlag.CacheNone)
         self.setDragMode(QGraphicsView.RubberBandDrag)
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         # Modern dark grid background
@@ -5360,14 +7492,25 @@ class NodeGraphView(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing, True)
         self.setRenderHint(QPainter.SmoothPixmapTransform)
         self.setAcceptDrops(True)
-        # Ensure viewport is set up correctly for dropdown popups
+        
+        # Ensure proper focus and event handling for joints and connections
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)  # Enable mouse tracking for better joint interaction
+        
+        # Ensure viewport is set up correctly for dropdown popups and mouse events
         if self.viewport():
             self.viewport().setAttribute(Qt.WA_AcceptTouchEvents, False)
+            # Ensure viewport can receive mouse events properly
+            self.viewport().setMouseTracking(True)
+        
         self._panning = False
         self._last_pan_pos = QPoint()
         self._right_click_drag_start = None
         self._right_click_drag_active = False
         self._right_click_rubber_band = None
+        
+        # Pan throttling for performance
+        self._last_pan_time = 0.0
         
         # Enable smooth scrolling and ensure scrollbars are always available
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -5376,41 +7519,81 @@ class NodeGraphView(QGraphicsView):
         # Center the view on origin (0, 0) initially
         self.centerOn(0, 0)
 
+        # Navigation speed control
+        self._camera_speed = 1.0
+        self._speed_overlay = NavigationSpeedWidget(self)
+        self._speed_overlay.hide()  # Ensure hidden initially
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # Position overlay in top-right corner
+        if hasattr(self, "_speed_overlay"):
+            margin = 20
+            x = self.width() - self._speed_overlay.width() - margin
+            y = margin
+            self._speed_overlay.move(x, y)
+
     def wheelEvent(self, event) -> None:
-        # Discrete zoom levels (like Unreal Blueprints)
-        zoom_levels = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
+        # Check if MMB is pressed (panning active) or if modifying speed
+        if self._panning or (event.buttons() & Qt.MiddleButton):
+            # Adjust navigation speed
+            delta_y = event.angleDelta().y()
+            if delta_y != 0:
+                # 0.1 per click (usually 120 units)
+                change = 0.1 if delta_y > 0 else -0.1
+                
+                self._camera_speed = max(0.1, min(self._camera_speed + change, 5.0))
+                
+                # Show overlay
+                if hasattr(self, "_speed_overlay"):
+                    # Reposition first in case of resize
+                    margin = 20
+                    x = self.width() - self._speed_overlay.width() - margin
+                    y = margin
+                    self._speed_overlay.move(x, y)
+                    self._speed_overlay.show_speed(self._camera_speed)
+            
+            event.accept()
+            return
+
+        # Regular Zooming (Scaled by Speed)
+        # Use smooth scaling based on speed instead of discrete steps
+        zoom_speed = getattr(self, "_camera_speed", 1.0)
+        
+        # Base zoom factor (1.1 means 10% zoom per scroll)
+        # Adjusted by speed: speed=1 -> 1.1, speed=2 -> 1.2
+        target_factor = 1.0 + (0.10 * zoom_speed)
         
         # Get current scale
         current_scale = self.transform().m11()
         
-        # Find current zoom level index
-        current_index = 0
-        for i, level in enumerate(zoom_levels):
-            if abs(current_scale - level) < 0.1:  # Within tolerance
-                current_index = i
-                break
-            elif current_scale < level:
-                current_index = i
-                break
-        else:
-            current_index = len(zoom_levels) - 1
+        # Define limits (0.1 = 10%, 5.0 = 500%)
+        # Matches typical node editor bounds
+        MIN_ZOOM = 0.2
+        MAX_ZOOM = 5.0
         
-        # Determine direction
         if event.angleDelta().y() > 0:
-            # Zoom in
-            new_index = min(current_index + 1, len(zoom_levels) - 1)
+            # Zoom In
+            # Check if multiplying by factor would exceed limit
+            if current_scale * target_factor <= MAX_ZOOM:
+                self.scale(target_factor, target_factor)
+            else:
+                # Clamp to max
+                current_zoom = self.transform().m11()
+                if current_zoom < MAX_ZOOM:
+                    factor = MAX_ZOOM / current_zoom
+                    self.scale(factor, factor)
         else:
-            # Zoom out
-            new_index = max(current_index - 1, 0)
-        
-        # Get target zoom level
-        target_zoom = zoom_levels[new_index]
-        
-        # Calculate scale factor needed
-        scale_factor = target_zoom / current_scale
-        
-        # Apply zoom centered on mouse position
-        self.scale(scale_factor, scale_factor)
+            # Zoom Out
+            # Check if dividing by factor would go below limit
+            if current_scale / target_factor >= MIN_ZOOM:
+                self.scale(1.0 / target_factor, 1.0 / target_factor)
+            else:
+                # Clamp to min
+                current_zoom = self.transform().m11()
+                if current_zoom > MIN_ZOOM:
+                    factor = MIN_ZOOM / current_zoom
+                    self.scale(factor, factor)
 
     # Drag and drop ------------------------------------------------------
     def dragEnterEvent(self, event) -> None:
@@ -5454,21 +7637,46 @@ class NodeGraphView(QGraphicsView):
             event.accept()
             return
         elif event.button() == Qt.LeftButton:
-            # Check if clicking on empty background (for clearing execution outlines)
             item = self.itemAt(event.pos())
+            # Shift+Click: add node to selection (or toggle), like standard desktop multi-select
+            if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) and isinstance(item, NodeItem):
+                item.setSelected(not item.isSelected())
+                event.accept()
+                return
+            # Check if clicking on empty background (for clearing execution outlines)
             # NodeItem is defined earlier in this same file, so we can use isinstance
-            # Check if we clicked on something other than a NodeItem (background, connection, etc.)
             if item is None or not isinstance(item, NodeItem):
                 # Clicked on empty space - emit signal to clear execution outlines
                 self.background_clicked.emit()
         elif event.button() == Qt.RightButton:
             item = self.itemAt(event.pos())
+            scene_pos = self.mapToScene(event.pos())
+            
+            # Check if clicking on a connection (ConnectionItem has thin path, itemAt might miss it)
+            # Use items() with a small area to catch thin connection lines
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                # Check for ConnectionItem at this position with tolerance
+                hit_rect = QRectF(scene_pos.x() - 5, scene_pos.y() - 5, 10, 10)
+                items_at_pos = scene.items(hit_rect)
+                connection_item = None
+                for candidate in items_at_pos:
+                    if isinstance(candidate, ConnectionItem):
+                        # Verify the click is actually on the path
+                        if candidate._is_point_on_path(scene_pos):
+                            connection_item = candidate
+                            break
+                
+                if connection_item is not None:
+                    # Let the ConnectionItem handle the right-click context menu
+                    super().mousePressEvent(event)
+                    return
+            
             if item is None:
                 # Start right-click drag selection
                 self._right_click_drag_start = event.pos()
                 self._right_click_drag_active = True
                 # Create rubber band rectangle
-                scene_pos = self.mapToScene(event.pos())
                 self._right_click_rubber_band = QGraphicsRectItem()
                 self._right_click_rubber_band.setRect(QRectF(scene_pos, scene_pos))
                 self._right_click_rubber_band.setPen(QPen(QColor(100, 150, 255, 200), 2, Qt.DashLine))
@@ -5483,14 +7691,36 @@ class NodeGraphView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
+        # Get performance-aware throttle interval
+        pm = get_performance_manager()
+        throttle_interval = 0.016 if pm.mode.value == 1 else 0.033  # 60 FPS normal, 30 FPS training
+        
         if self._panning:
+            # Throttle pan updates based on performance mode
+            current_time = time.perf_counter()
+            if current_time - self._last_pan_time < throttle_interval:
+                event.accept()
+                return
+            self._last_pan_time = current_time
+            
             delta = event.pos() - self._last_pan_pos
             self._last_pan_pos = event.pos()
-            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
-            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            
+            # Apply navigation speed to panning
+            speed_mult = getattr(self, "_camera_speed", 1.0)
+            
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x() * speed_mult)
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y() * speed_mult)
             event.accept()
             return
         elif self._right_click_drag_active and self._right_click_drag_start:
+            # Throttle rubber band updates during training
+            current_time = time.perf_counter()
+            if pm.is_training and current_time - self._last_pan_time < 0.05:  # 20 FPS for rubber band during training
+                event.accept()
+                return
+            self._last_pan_time = current_time
+            
             # Update rubber band rectangle
             scene_start = self.mapToScene(self._right_click_drag_start)
             scene_current = self.mapToScene(event.pos())
@@ -5520,15 +7750,22 @@ class NodeGraphView(QGraphicsView):
             event.accept()
             return
         elif event.button() == Qt.LeftButton:
-            # Check if we just completed a box selection (multiple nodes selected)
+            # End of node drag — update comment box bounds now that movement is done
             scene: NodeGraphScene = self.scene()  # type: ignore[assignment]
             if isinstance(scene, NodeGraphScene):
                 selected_items = [item for item in scene.selectedItems() if isinstance(item, NodeItem)]
-                # Only show context menu if multiple nodes are selected (box selection)
-                if len(selected_items) > 1:
-                    # Show context menu at global cursor position
-                    global_pos = event.globalPos()
-                    scene.show_box_selection_menu(global_pos, selected_items)
+                # Update comment box bounds for all nodes that were being dragged
+                for node_item in selected_items:
+                    for comment_box in scene._comment_boxes.values():
+                        if node_item.instance.node_id in comment_box.contained_nodes:
+                            comment_box.update_bounds(skip_position_update=True)
+            # For left-click release, do not automatically show any context menu.
+            # Context menus for multi-selection are handled via right-click only.
+            # This part is for single-node selection or background click.
+            item = self.itemAt(event.pos())
+            if item is None or not isinstance(item, NodeItem):
+                # Clicked on empty space - emit signal to clear execution outlines
+                self.background_clicked.emit()
         elif event.button() == Qt.RightButton:
             if self._right_click_drag_active:
                 # End right-click drag selection
@@ -5576,7 +7813,15 @@ class NodeGraphView(QGraphicsView):
                 # Right-click without drag - check if clicking on a node
                 item = self.itemAt(event.pos())
                 if isinstance(item, NodeItem):
-                    # Node will handle its own context menu
+                    scene = self.scene()
+                    if isinstance(scene, NodeGraphScene):
+                        selected_items = [i for i in scene.selectedItems() if isinstance(i, NodeItem)]
+                        # Multiple nodes selected: show multi-selection menu (delete/duplicate all)
+                        if len(selected_items) > 1 and item.isSelected():
+                            scene.show_box_selection_menu(event.globalPos(), selected_items)
+                            event.accept()
+                            return
+                    # Single node or not in selection: node shows its own context menu
                     super().mouseReleaseEvent(event)
                     return
                 elif item is None:

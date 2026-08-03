@@ -52,31 +52,83 @@ class SandboxExecutor:
         port_values: Dict[Tuple[str, str], Any],
         node_id: str,
     ) -> Dict[str, Any]:
-        inputs: Dict[str, Any] = {}
+        # Support multiple connections to same port (Blender-style)
+        # First pass: collect all values for each port
+        port_collections: Dict[str, list] = {}
         for connection in graph.connections:
             if connection.target_node != node_id:
                 continue
             key = (connection.source_node, connection.source_port)
             if key in port_values:
-                inputs[connection.target_port] = port_values[key]
+                target_port = connection.target_port
+                if target_port not in port_collections:
+                    port_collections[target_port] = []
+                port_collections[target_port].append(port_values[key])
+        
+        # Second pass: use single value or merge multiple values
+        inputs: Dict[str, Any] = {}
+        for port_name, values in port_collections.items():
+            if len(values) == 1:
+                inputs[port_name] = values[0]
+            else:
+                # Multiple connections - merge DataFrames or return list
+                if all(isinstance(v, pd.DataFrame) for v in values):
+                    inputs[port_name] = pd.concat(values, ignore_index=True)
+                else:
+                    inputs[port_name] = values
         return inputs
 
     def _topological_sort(self, graph: GraphModel) -> List[str]:
+        virtual_edges = []
+        spawn_nodes = {nid: n for nid, n in graph.nodes.items() if n.definition.type_name == "spawn"}
+        
+        for nid, node in graph.nodes.items():
+            if node.definition.type_name == "spawn_use":
+                ch = node.properties.get("spawn_channel", "").strip()
+                if ch:
+                    spawn_id = next((snid for snid in spawn_nodes if snid.startswith(ch)), None)
+                    if spawn_id:
+                        virtual_edges.append((spawn_id, nid))
+                        
         incoming_count: Dict[str, int] = {node_id: 0 for node_id in graph.nodes}
         for connection in graph.connections:
             incoming_count[connection.target_node] = incoming_count.get(connection.target_node, 0) + 1
+        for src, tgt in virtual_edges:
+            incoming_count[tgt] = incoming_count.get(tgt, 0) + 1
 
         ready = [node_id for node_id, count in incoming_count.items() if count == 0]
         ordered: List[str] = []
 
+        def get_priority(nid: str) -> int:
+            inst = graph.nodes.get(nid)
+            if not inst:
+                return 1
+            t_name = inst.definition.type_name
+            if t_name == "spawn":
+                return 0
+            if t_name == "spawn_use":
+                try:
+                    return int(inst.properties.get("exec_order", "2"))
+                except ValueError:
+                    return 2
+            return 1
+
         while ready:
+            ready.sort(key=get_priority, reverse=True)
             node_id = ready.pop()
             ordered.append(node_id)
+            
             for connection in list(graph.connections):
                 if connection.source_node == node_id:
                     incoming_count[connection.target_node] -= 1
                     if incoming_count[connection.target_node] == 0:
                         ready.append(connection.target_node)
+                        
+            for src, tgt in virtual_edges:
+                if src == node_id:
+                    incoming_count[tgt] -= 1
+                    if incoming_count[tgt] == 0:
+                        ready.append(tgt)
 
         if len(ordered) != len(graph.nodes):
             raise ValueError("Cycle detected in sandbox graph")

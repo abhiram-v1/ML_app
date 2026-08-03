@@ -46,6 +46,17 @@ class PythonHighlighter(QSyntaxHighlighter):
         number_format.setForeground(QColor("#b5cea8"))  # Light Green
         self.highlighting_rules.append(("\\b[0-9]+\\b", number_format))
 
+        # Builtin / expression functions (math + row-wise) - distinct color
+        func_format = QTextCharFormat()
+        func_format.setForeground(QColor("#4ec9b0"))  # Teal
+        expression_functions = [
+            "abs", "round", "min", "max", "sum", "pow", "int", "float", "str", "bool", "len",
+            "floor", "ceil", "step", "sqrt", "log", "log10", "exp", "sin", "cos", "tan",
+            "cumulative_avg", "cumulative_sum", "row_number",
+        ]
+        for fn in expression_functions:
+            self.highlighting_rules.append((f"\\b{fn}\\b", func_format))
+
     def highlightBlock(self, text):
         import re
         for pattern, format in self.highlighting_rules:

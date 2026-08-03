@@ -31,6 +31,33 @@ def select_dataset_file(parent: QWidget) -> Path | None:
     return Path(path)
 
 
+def select_model_file(parent: QWidget) -> Path | None:
+    """
+    Open a file dialog to select a model file for import.
+    
+    Supported formats:
+    - Scikit-learn: .pkl, .joblib
+    - Keras/TensorFlow: .h5, .keras
+    - ONNX: .onnx
+    - PyTorch: .pt, .pth
+    
+    Returns:
+        Path to selected file, or None if cancelled
+    """
+    filters: Iterable[Tuple[str, str]] = [
+        ("All Model Files", "*.pkl *.joblib *.h5 *.keras *.onnx *.pt *.pth"),
+        ("Scikit-learn Models (*.pkl *.joblib)", "*.pkl *.joblib"),
+        ("Keras Models (*.h5 *.keras)", "*.h5 *.keras"),
+        ("ONNX Models (*.onnx)", "*.onnx"),
+        ("PyTorch Models (*.pt *.pth)", "*.pt *.pth"),
+    ]
+    filter_str = ";;".join(label for label, _ in filters)
+    path, _ = QFileDialog.getOpenFileName(parent, "Import Model", "", filter_str)
+    if not path:
+        return None
+    return Path(path)
+
+
 class ArchivedItemsDialog(QDialog):
     """Dialog to manage archived items (restore or delete permanently)."""
 

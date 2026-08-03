@@ -1,0 +1,68 @@
+# Custom Node Engine & Python Scripting Integration
+
+The objective is to replace the current `ml_builder.core.node_sdk` system with a fully customizable, Python-native node engine. This engine will allow users to define their own processing blocks using a simple `@node` decorator, access the exact UI elements they want (like sliders, dropdowns, and feature selectors), and effortlessly call built-in nodes programmatically.
+
+## Key Gaps Identified & Solutions
+1. **Dynamic Parameter UI Configurations**: We will upgrade the params/options from simple strings to explicitly defined controls (e.g., `params={"learning_rate": Slider(min=0.01, max=1.0)}`, effectively marrying Python logic and front-end generation.
+2. **Library Source & Scope**: A specialized internal `ml_app` package will be created within the source code to provide exactly the tools needed (`@node`, UI components, and Built-ins API).
+3. **Unity-Style Parsing & Caching**: When a user finishes writing code and switches back to the main UI, the app will show a loading overlay representing the parsing event. If successful, the UI node will render and auto-save (with manual overrides available if necessary to persist logic into the "Custom Nodes" palette).
+
+## User Review Required
+
+> [!WARNING]
+> This plan entails removing the existing `ml_builder.core.node_sdk` completely. The old comment-based or AST-based parsing SDK will be destroyed, replacing it with the new dynamic Python-engine logic.
+
+---
+
+## Proposed Changes
+
+### 1. Removing Old SDK
+We will remove the entire `ml_builder/core/node_sdk` directory, as it fundamentally conflicts with our dynamically executed module design.
+#### [DELETE] `ml_builder/core/node_sdk` (all files)
+
+---
+
+### 2. The Internal User Library (`ml_app` package)
+Inside the source codebase, we configure the library tools that users will import in their code.
+#### [NEW] `ml_builder/core/ml_app/__init__.py`
+- Exposes `node`, `Slider`, `Toggle`, `FeatureSelect`, `Dropdown`, etc.
+#### [NEW] `ml_builder/core/ml_app/ui_components.py`
+- Data classes that hold definitions for UI elements. Example: `@node(..., params={"target": FeatureSelect(), "learning_rate": Slider(min=0.01)})`.
+#### [NEW] `ml_builder/core/ml_app/builtins.py`
+- Bridges to the core ML Built-ins (e.g. `scatter_plot(dataframe)` proxy functions).
+
+---
+
+### 3. Unity-Style Parsing & App Integration 
+When users create/edit code via a UI Text Editor:
+#### [NEW] `ml_builder/core/custom_node_engine.py`
+- Responsible for dynamically `exec()`ing or importing the provided Python script into a sandboxed/safe namespace whenever a python script finishes editing.
+- Grabs the metadata stored on the function by the `@node` decorator.
+- Dynamically generates the corresponding `NodeDefinition` and injects it into the node palette registry under the "Custom" category.
+#### [MODIFY] `ml_builder/ui/node_editor.py` & `ml_builder/ui/main_window.py`
+- **Unity-style Loading State**: Listen for when the python code editor loses focus (or finishes a save). Trigger a "Parsing Script..." UI overlay or spinner. Ensure any syntax errors during this phase raise friendly messages to the console instead of instantly crashing.
+- **Node Persistence**: Add functionality to explicitly save a compiled node so it persistently exists in the "Custom Nodes" palette alongside auto-saving behavior.
+
+---
+
+### 4. Integration with Pipeline Executor
+#### [MODIFY] `ml_builder/core/pipeline.py`
+- Update `PipelineExecutor._register_builtin_executors()` to handle custom code blocks.
+- When reaching a custom node, the executor will evaluate the dynamically stored function. It will properly unpack standard UI arguments, `params`, and `options` and invoke the python target function: `my_custom_node(train_df=df, params=params_dict, options=options_dict)`.
+
+## Open Questions
+
+> [!IMPORTANT]
+> 1. Everything looks ready! Once you approve I will immediately begin execution: destroying the old `node_sdk`, creating the new `ml_app` api, building the parser, and wiring the Unity-style parsing loading screen to the UI.
+
+## Verification Plan
+
+### Automated/Code Verification
+- The user namespace successfully imports `from ml_app import node, Slider, Toggle, FeatureSelect`.
+- Valid python scripts are evaluated dynamically and successfully converted into `NodeDefinition`.
+- The execution pipeline triggers the function without errors when provided with corresponding dataset inputs.
+
+### Manual Verification
+- A script is updated inside the UI editor. Moving focus away from the editor displays the temporary unified "Parsing..." graphic.
+- The UI properly reads the configured `params={...}` and instantly updates the node graph widget to have Sliders or FeatureDropdowns depending on what was scripted.
+- The node becomes available in the context menu / palette for repetitive placement.

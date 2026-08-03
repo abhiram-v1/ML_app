@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from .config_manager import default_config_dir
+
 
 class Severity(Enum):
     """Severity levels for findings."""
@@ -118,7 +120,7 @@ class TypeDetector(BaseDetector):
                         "Separate numeric and text values",
                         "Use appropriate encoding strategy"
                     ],
-                    suggested_nodes=["Categorical Feature Encoding", "Data Cleaner"]
+                    suggested_nodes=["Category Encoder", "Missing Value Imputer"]
                 ))
         
         return findings
@@ -321,7 +323,7 @@ class ConstantColumnDetector(BaseDetector):
                             "Consider feature scaling",
                             "Evaluate if column is needed"
                         ],
-                        suggested_nodes=["Feature Scaling and Normalization"]
+                        suggested_nodes=["Feature Scaler"]
                     ))
         
         return findings
@@ -384,7 +386,7 @@ class InvalidRangeDetector(BaseDetector):
                                 "Remove or replace infinite values",
                                 "Check data source"
                             ],
-                            suggested_nodes=["Data Cleaner", "Outlier Treatment"]
+                            suggested_nodes=["Missing Values", "Outlier Treatment"]
                         ))
                 continue
             
@@ -456,7 +458,7 @@ class DuplicateRowDetector(BaseDetector):
                     "Remove duplicate rows",
                     "Investigate source of duplicates"
                 ],
-                suggested_nodes=["Data Cleaner"]
+                suggested_nodes=["Missing Values"]
             ))
         
         return findings
@@ -800,9 +802,7 @@ class DataProfiler:
     def _load_rules(self, rules_path: Optional[Path] = None) -> Dict[str, Any]:
         """Load rules from JSON file or use defaults."""
         if rules_path is None:
-            # Try to find in config directory
-            config_dir = Path.home() / ".aurora_ml"
-            rules_path = config_dir / "profiler_rules.json"
+            rules_path = default_config_dir() / "profiler_rules.json"
         
         if rules_path.exists():
             try:

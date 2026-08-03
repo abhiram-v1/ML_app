@@ -1,5 +1,5 @@
 """
-Standalone Qt/C++ Visualization Window
+Standalone Qt Visualization Window
 
 Professional visualization window with:
 - Mouse wheel zoom in/out
@@ -16,15 +16,15 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, 
     QLabel, QListWidget, QListWidgetItem, QSplitter, QMessageBox,
     QScrollArea, QGridLayout, QFrame, QSizePolicy, QMenu, QCheckBox,
-    QGroupBox, QLineEdit, QComboBox, QColorDialog,
+    QGroupBox, QLineEdit, QComboBox,
     QFileDialog, QFormLayout, QSlider, QApplication
 )
 from PySide6.QtCore import Qt, QTimer, QPoint, Signal, QSize, QEvent
 from PySide6.QtGui import QMouseEvent, QKeyEvent, QColor, QIcon
 
 from ..core.graph_manager import GraphManager
-from ..core.cpp_viz_bindings import CPP_VIZ_AVAILABLE
 from .styles import MODERN_STYLESHEET
+from .widgets import ColorPickerWidget
 
 
 class NumberInput(QWidget):
@@ -174,8 +174,7 @@ class DoubleNumberInput(QWidget):
 
 class InteractiveGraphViewer(QWidget):
     """
-    Simple container for displaying C++ graph widgets directly.
-    CppVizWidget already handles scrolling and zoom internally.
+    Simple container for displaying graph widgets directly in the layout.
     """
     
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -224,15 +223,6 @@ class InteractiveGraphViewer(QWidget):
                 # Add directly to layout
                 self._layout.addWidget(widget)
                 
-                # If it's a CppVizWidget, show its internal C++ widget now that it's properly parented
-                if hasattr(widget, '_cpp_widget') and widget._cpp_widget:
-                    try:
-                        if widget._cpp_widget.parent() is not None:
-                            widget._cpp_widget.setVisible(True)
-                            widget._cpp_widget.show()
-                    except RuntimeError:
-                        pass  # C++ widget might be deleted
-                
                 # Ensure viewer is visible and shown
                 self.setVisible(True)
                 self.show()
@@ -254,17 +244,6 @@ class InteractiveGraphViewer(QWidget):
             # Show the wrapper widget
             widget.setVisible(True)
             widget.show()
-            
-            # If it's a CppVizWidget, also show its internal C++ widget
-            # Only show if the widget has a parent (is not a top-level window)
-            if hasattr(widget, '_cpp_widget') and widget._cpp_widget:
-                try:
-                    # Only show if the C++ widget has a parent (not a top-level window)
-                    if widget._cpp_widget.parent() is not None:
-                        widget._cpp_widget.setVisible(True)
-                        widget._cpp_widget.show()
-                except RuntimeError:
-                    pass  # C++ widget might be deleted
             
             self.setVisible(True)
             self.show()
@@ -515,7 +494,9 @@ class AdaptiveGraphLayout(QWidget):
         if widget:
             container.set_graph_widget(widget)
         else:
-            return  # Don't add container if widget creation failed
+            # Phase 2: no chart rendering; don't add empty container
+            self._graph_containers.pop(graph_id, None)
+            return
         
         # Update layout - this will show the container in the right place
         self._update_layout()
@@ -1242,7 +1223,8 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_grid_color(self) -> None:
         """Open color dialog for grid color."""
-        color = QColorDialog.getColor(QColor(self._grid_color), self, "Choose Grid Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(QColor(self._grid_color), None, "Choose Grid Color")
         if color.isValid():
             self._grid_color = color.name()
             self.grid_color_btn.setText(color.name())
@@ -1251,7 +1233,8 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_bg_color(self) -> None:
         """Open color dialog for background color."""
-        color = QColorDialog.getColor(QColor(self._bg_color), self, "Choose Background Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(QColor(self._bg_color), None, "Choose Background Color")
         if color.isValid():
             self._bg_color = color.name()
             self.bg_color_btn.setText(color.name())
@@ -1260,7 +1243,8 @@ class GraphPropertiesPanel(QWidget):
     
     def _choose_plot_color(self) -> None:
         """Open color dialog for plot color."""
-        color = QColorDialog.getColor(QColor(self._plot_color), self, "Choose Plot Color")
+        from .color_picker import ModernColorDialog
+        color = ModernColorDialog.getColor(QColor(self._plot_color), None, "Choose Plot Color")
         if color.isValid():
             self._plot_color = color.name()
             self.plot_color_btn.setText(color.name())
@@ -1402,13 +1386,6 @@ class GraphPropertiesPanel(QWidget):
                     # Hide the old widget immediately
                     old_widget.setVisible(False)
                     old_widget.hide()
-                    # If it's a CppVizWidget, also hide its internal C++ widget
-                    if hasattr(old_widget, '_cpp_widget') and old_widget._cpp_widget:
-                        try:
-                            old_widget._cpp_widget.setVisible(False)
-                            old_widget._cpp_widget.hide()
-                        except RuntimeError:
-                            pass
                     # Remove from parent to prevent it from being shown
                     old_widget.setParent(None)
                     # Delete the widget to free resources (same as main node system)
@@ -1472,7 +1449,7 @@ class StandaloneVisualizationWindow(QMainWindow):
     
     def __init__(self, graph_manager: GraphManager, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Aurora ML Visualizations")
+        self.setWindowTitle("Mielin Visualizations")
         self.setMinimumSize(1200, 800)
         self.resize(1600, 1000)
         
@@ -1739,20 +1716,11 @@ class StandaloneVisualizationWindow(QMainWindow):
     
     def display_graph(self, graph_id: str) -> None:
         """Display a graph in the adaptive layout."""
-        if not CPP_VIZ_AVAILABLE:
-            QMessageBox.warning(
-                self,
-                "Visualization Error",
-                "C++ visualization engine is not available.\n\n"
-                "Please rebuild the C++ library: cd cpp_viz && build.bat"
-            )
-            return
-        
         if not self.graph_manager.is_widget(graph_id):
-            QMessageBox.warning(
+            QMessageBox.information(
                 self,
-                "Graph Error",
-                f"Graph {graph_id} is not a C++ widget graph."
+                "Charts",
+                "Charts are not available in this build; they will be reimplemented later."
             )
             return
         

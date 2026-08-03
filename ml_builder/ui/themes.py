@@ -1,5 +1,5 @@
 """
-Theme system for Aurora ML Builder with multiple theme options.
+Theme system for Mielin — VS Code-inspired themes.
 """
 
 from dataclasses import dataclass
@@ -14,53 +14,53 @@ class ThemeColors:
     background_secondary: str
     background_tertiary: str
     background_hover: str
-    
+
     # Borders
     border_light: str
     border_medium: str
     border_focus: str
-    
+
     # Text
     text_primary: str
     text_secondary: str
     text_disabled: str
     text_inverse: str
-    
+
     # Accent colors
     accent_primary: str
     accent_secondary: str
     accent_hover: str
     accent_active: str
-    
+
     # Node colors
     node_background: str
     node_background_selected: str
     node_border: str
     node_border_selected: str
     node_shadow: str
-    
+
     # Port colors
     port_input: str
     port_output: str
     port_hover: str
-    
+
     # Connection colors
     connection_normal: str
     connection_hover: str
     connection_active: str
-    
+
     # Status colors
     status_success: str
     status_error: str
     status_warning: str
     status_running: str
-    
+
     # UI element colors
     button_background: str
     button_hover: str
     button_pressed: str
     button_disabled: str
-    
+
     input_background: str
     input_border: str
     input_focus: str
@@ -68,18 +68,20 @@ class ThemeColors:
 
 class Theme:
     """A complete theme definition."""
-    
+
     def __init__(self, name: str, display_name: str, colors: ThemeColors):
         self.name = name
         self.display_name = display_name
         self.colors = colors
-    
+
     def get_stylesheet(self, font_size: int = 12) -> str:
         """Get the complete stylesheet for this theme."""
         return _generate_stylesheet(self.colors, font_size)
 
 
-# Dark Theme (Enhanced)
+# ─────────────────────────────────────────────────────────────────────────────
+# Dark (VS Code Dark+) — default
+# ─────────────────────────────────────────────────────────────────────────────
 DARK_THEME_COLORS = ThemeColors(
     background_primary="#1e1e1e",
     background_secondary="#252526",
@@ -120,97 +122,143 @@ DARK_THEME_COLORS = ThemeColors(
     input_focus="#0e639c",
 )
 
-# Light Theme
-LIGHT_THEME_COLORS = ThemeColors(
-    background_primary="#ffffff",
-    background_secondary="#f5f5f5",
-    background_tertiary="#e8e8e8",
-    background_hover="#e0e0e0",
-    border_light="#d0d0d0",
-    border_medium="#b0b0b0",
-    border_focus="#0078d4",
-    text_primary="#1e1e1e",
-    text_secondary="#3e3e3e",
-    text_disabled="#9e9e9e",
-    text_inverse="#ffffff",
-    accent_primary="#0078d4",
-    accent_secondary="#005a9e",
-    accent_hover="#106ebe",
-    accent_active="#004578",
-    node_background="#f8f8f8",
-    node_background_selected="#e8f4fd",
-    node_border="#d0d0d0",
-    node_border_selected="#0078d4",
-    node_shadow="rgba(0, 0, 0, 0.15)",
-    port_input="#0078d4",
-    port_output="#ff8c00",
-    port_hover="#005a9e",
-    connection_normal="#a0a0a0",
-    connection_hover="#0078d4",
-    connection_active="#ff8c00",
-    status_success="#107c10",
-    status_error="#d13438",
-    status_warning="#ffaa44",
-    status_running="#ffaa44",
-    button_background="#0078d4",
-    button_hover="#106ebe",
-    button_pressed="#005a9e",
-    button_disabled="#d0d0d0",
-    input_background="#ffffff",
-    input_border="#d0d0d0",
-    input_focus="#0078d4",
+# ─────────────────────────────────────────────────────────────────────────────
+# Monokai — warm dark, vivid accent palette
+# ─────────────────────────────────────────────────────────────────────────────
+MONOKAI_THEME_COLORS = ThemeColors(
+    background_primary="#272822",
+    background_secondary="#2e2f28",
+    background_tertiary="#3e3d32",
+    background_hover="#49483e",
+    border_light="#49483e",
+    border_medium="#75715e",
+    border_focus="#a6e22e",
+    text_primary="#f8f8f2",
+    text_secondary="#cfcfc2",
+    text_disabled="#75715e",
+    text_inverse="#272822",
+    accent_primary="#a6e22e",       # vivid green
+    accent_secondary="#66d9e8",     # cyan
+    accent_hover="#b8f547",
+    accent_active="#6e9e1e",
+    node_background="#46453a",      # warm tan — clearly lighter than canvas #272822
+    node_background_selected="#565545",
+    node_border="#75715e",
+    node_border_selected="#a6e22e",
+    node_shadow="rgba(0, 0, 0, 0.5)",
+    port_input="#66d9e8",
+    port_output="#fd971f",
+    port_hover="#f8f8f2",
+    connection_normal="#75715e",
+    connection_hover="#a6e22e",
+    connection_active="#fd971f",
+    status_success="#a6e22e",
+    status_error="#f92672",
+    status_warning="#e6db74",
+    status_running="#fd971f",
+    button_background="#6e9e1e",
+    button_hover="#a6e22e",
+    button_pressed="#517415",
+    button_disabled="#49483e",
+    input_background="#3e3d32",
+    input_border="#75715e",
+    input_focus="#a6e22e",
 )
 
-# High Contrast Theme
-HIGH_CONTRAST_THEME_COLORS = ThemeColors(
-    background_primary="#000000",
-    background_secondary="#1a1a1a",
-    background_tertiary="#2a2a2a",
-    background_hover="#3a3a3a",
-    border_light="#ffffff",
-    border_medium="#ffffff",
-    border_focus="#ffff00",
-    text_primary="#ffffff",
-    text_secondary="#ffffff",
-    text_disabled="#888888",
-    text_inverse="#000000",
-    accent_primary="#ffff00",
-    accent_secondary="#00ffff",
-    accent_hover="#ffff88",
-    accent_active="#ffff00",
-    node_background="#1a1a1a",
-    node_background_selected="#2a2a2a",
-    node_border="#ffffff",
-    node_border_selected="#ffff00",
-    node_shadow="rgba(255, 255, 255, 0.3)",
-    port_input="#00ffff",
-    port_output="#ffff00",
-    port_hover="#ffffff",
-    connection_normal="#ffffff",
-    connection_hover="#ffff00",
-    connection_active="#00ffff",
-    status_success="#00ff00",
-    status_error="#ff0000",
-    status_warning="#ffff00",
-    status_running="#ffff00",
-    button_background="#ffffff",
-    button_hover="#ffff00",
-    button_pressed="#ffffff",
-    button_disabled="#666666",
-    input_background="#000000",
-    input_border="#ffffff",
-    input_focus="#ffff00",
+# ─────────────────────────────────────────────────────────────────────────────
+# Solarized Dark — cool teal/blue on deep teal-black
+# ─────────────────────────────────────────────────────────────────────────────
+SOLARIZED_DARK_THEME_COLORS = ThemeColors(
+    background_primary="#002b36",   # base03
+    background_secondary="#073642", # base02
+    background_tertiary="#0a3d4a",
+    background_hover="#0d4e5d",
+    border_light="#073642",
+    border_medium="#586e75",        # base01
+    border_focus="#268bd2",         # blue
+    text_primary="#839496",         # base0
+    text_secondary="#657b83",       # base00
+    text_disabled="#586e75",
+    text_inverse="#002b36",
+    accent_primary="#2aa198",       # cyan
+    accent_secondary="#268bd2",     # blue
+    accent_hover="#3bbfb3",
+    accent_active="#1a7e78",
+    node_background="#0d3f52",      # medium teal — clearly lighter than canvas #002b36
+    node_background_selected="#1a5066",
+    node_border="#2a6070",          # visible teal border
+    node_border_selected="#2aa198",
+    node_shadow="rgba(0, 0, 0, 0.5)",
+    port_input="#268bd2",
+    port_output="#b58900",          # yellow
+    port_hover="#93a1a1",
+    connection_normal="#586e75",
+    connection_hover="#2aa198",
+    connection_active="#b58900",
+    status_success="#859900",
+    status_error="#dc322f",
+    status_warning="#b58900",
+    status_running="#b58900",
+    button_background="#1a7e78",
+    button_hover="#2aa198",
+    button_pressed="#126260",
+    button_disabled="#073642",
+    input_background="#073642",
+    input_border="#586e75",
+    input_focus="#268bd2",
+)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Midnight — deep navy with blue/green accents
+# ─────────────────────────────────────────────────────────────────────────────
+MIDNIGHT_THEME_COLORS = ThemeColors(
+    background_primary="#0d1117",
+    background_secondary="#161b22",
+    background_tertiary="#21262d",
+    background_hover="#30363d",
+    border_light="#30363d",
+    border_medium="#484f58",
+    border_focus="#388bfd",
+    text_primary="#e6edf3",
+    text_secondary="#8b949e",
+    text_disabled="#484f58",
+    text_inverse="#ffffff",
+    accent_primary="#58a6ff",       # blue
+    accent_secondary="#3fb950",     # green
+    accent_hover="#79c0ff",
+    accent_active="#1f6feb",
+    node_background="#1c2535",      # distinct navy blue — much lighter than canvas
+    node_background_selected="#243046",
+    node_border="#3a4555",
+    node_border_selected="#58a6ff",
+    node_shadow="rgba(0, 0, 0, 0.6)",
+    port_input="#58a6ff",
+    port_output="#ff9f0a",          # orange
+    port_hover="#e6edf3",
+    connection_normal="#484f58",
+    connection_hover="#58a6ff",
+    connection_active="#ff9f0a",
+    status_success="#3fb950",
+    status_error="#f85149",
+    status_warning="#ff9f0a",
+    status_running="#ff9f0a",
+    button_background="#1f6feb",
+    button_hover="#388bfd",
+    button_pressed="#1158c7",
+    button_disabled="#21262d",
+    input_background="#0d1117",
+    input_border="#30363d",
+    input_focus="#388bfd",
 )
 
 
 def _generate_stylesheet(colors: ThemeColors, font_size: int) -> str:
     """Generate a complete stylesheet from theme colors and font size."""
-    # Scale other fonts relative to base size
     title_size = font_size + 1
     small_size = max(10, font_size - 1)
-    
+
     return f"""
-/* Modern Professional Theme - Flattened & Clean */
+/* Modern Professional Theme */
 QMainWindow {{
     background-color: {colors.background_primary};
     color: {colors.text_primary};
@@ -531,6 +579,16 @@ QTableWidget, QTableView {{
 }}
 
 /* Scrollbars */
+QAbstractScrollArea::corner {{
+    background-color: {colors.background_primary};
+    border: none;
+}}
+
+QScrollArea,
+QScrollArea > QWidget > QWidget {{
+    background-color: {colors.background_primary};
+}}
+
 QScrollBar:vertical {{
     background-color: transparent;
     width: 10px;
@@ -590,11 +648,11 @@ QSplitter::handle:vertical {{
     height: 1px;
 }}
 
-/* Group Box - Clean & Minimal */
+/* Group Box */
 QGroupBox {{
     border: 1px solid {colors.border_light};
     border-radius: 4px;
-    margin-top: 8px; /* Reduced margin */
+    margin-top: 8px;
     padding-top: 10px;
     font-size: {font_size}px;
     font-weight: 600;
@@ -604,19 +662,18 @@ QGroupBox::title {{
     subcontrol-origin: margin;
     subcontrol-position: top left;
     left: 8px;
-    padding: 0 4px; /* Minimal padding */
-    background-color: {colors.background_primary}; /* Mask border behind title */
+    padding: 0 4px;
+    background-color: {colors.background_primary};
     color: {colors.accent_primary};
 }}
 
-/* Frame - No bevels */
+/* Frame */
 QFrame {{
     border: 1px solid {colors.border_light};
     border-radius: 4px;
 }}
 
-/* Remove border from specific frames if needed, but default to 1px solid */
-QFrame[frameShape="0"] {{ /* NoFrame */
+QFrame[frameShape="0"] {{
     border: none;
 }}
 
@@ -650,7 +707,6 @@ QLabel#headerLabel {{
 QLabel#scoreLabel {{
     font-size: {font_size + 10}px;
     font-weight: bold;
-    /* Color set dynamically */
 }}
 
 QLabel#sectionHeader {{
@@ -716,16 +772,18 @@ QProgressBar::chunk {{
 """
 
 
-# Create theme instances
-DARK_THEME = Theme("dark", "Dark", DARK_THEME_COLORS)
-LIGHT_THEME = Theme("light", "Light", LIGHT_THEME_COLORS)
-HIGH_CONTRAST_THEME = Theme("high_contrast", "High Contrast", HIGH_CONTRAST_THEME_COLORS)
+# Theme instances
+DARK_THEME = Theme("dark", "Dark+", DARK_THEME_COLORS)
+MONOKAI_THEME = Theme("monokai", "Monokai", MONOKAI_THEME_COLORS)
+SOLARIZED_DARK_THEME = Theme("solarized_dark", "Solarized Dark", SOLARIZED_DARK_THEME_COLORS)
+MIDNIGHT_THEME = Theme("midnight", "Midnight", MIDNIGHT_THEME_COLORS)
 
 # Theme registry
 THEMES: Dict[str, Theme] = {
     "dark": DARK_THEME,
-    "light": LIGHT_THEME,
-    "high_contrast": HIGH_CONTRAST_THEME,
+    "monokai": MONOKAI_THEME,
+    "solarized_dark": SOLARIZED_DARK_THEME,
+    "midnight": MIDNIGHT_THEME,
 }
 
 
@@ -739,21 +797,6 @@ def get_default_theme() -> Theme:
     return DARK_THEME
 
 
-def list_themes() -> list[str]:
-    """List all available theme names."""
-    return list(THEMES.keys())
-
-
-def get_theme(name: str) -> Optional[Theme]:
-    """Get a theme by name."""
-    return THEMES.get(name)
-
-
-def get_default_theme() -> Theme:
-    """Get the default theme."""
-    return DARK_THEME
-
-
-def list_themes() -> list[str]:
+def list_themes() -> list:
     """List all available theme names."""
     return list(THEMES.keys())

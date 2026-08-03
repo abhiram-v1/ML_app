@@ -5,12 +5,12 @@ builder for Windows.
 
 Mielin is released under the [MIT License](https://github.com/abhiram-v1/ML_app/blob/main/LICENSE).
 
-## Data Source hotfix
+## August 3, 2026 hotfixes
 
-The installer was rebuilt on August 3, 2026 to restore Data Source profiling
-with pandas 3. The deprecated `infer_datetime_format` argument was replaced by
-the supported mixed-format parser. Existing download links now serve the fixed
-build.
+- Fixed Data Source date profiling with pandas 3.
+- Restored XGBoost in the packaged app by bundling its native DLL and VERSION
+  resource. The frozen executable now passes an XGBoost import, fit, and
+  prediction self-test.
 
 ## Highlights
 
@@ -32,13 +32,13 @@ build.
 Asset: `Mielin-Setup-1.0.0.exe`
 
 ```text
-SHA-256: 9EA56BEAA535BF3A13C03CB27E2E5E11EDA5D2C5638E11CEEB6DDC9EE98D84D7
-Size: 323,615,709 bytes (approximately 309 MB)
-Installed size: approximately 1.2 GB
+SHA-256: D31AA69101DBCE34EEA83A60FA2D3DD0C393BA96E219126C3B63354958665C19
+Size: 378,265,707 bytes (approximately 361 MB)
+Installed size: approximately 1.3 GB
 Platform: 64-bit Windows 10 or Windows 11
 ```
 
-See the [installation and verification guide](https://github.com/abhiram-v1/ML_app/blob/beta/docs/INSTALLATION.md)
+See the [installation and verification guide](https://github.com/abhiram-v1/ML_app/blob/main/docs/INSTALLATION.md)
 before running the beta.
 
 ## Known limitations
@@ -54,5 +54,5 @@ before running the beta.
 
 ## Feedback
 
-Please follow the [Beta Testing Guide](https://github.com/abhiram-v1/ML_app/blob/beta/docs/BETA_TESTING.md)
+Please follow the [Beta Testing Guide](https://github.com/abhiram-v1/ML_app/blob/main/docs/BETA_TESTING.md)
 and use the repository's structured bug or feature request forms.

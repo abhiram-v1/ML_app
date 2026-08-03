@@ -38,7 +38,7 @@ class PipelineCodeGenerator:
         # Combine all sections
         code = f'''"""
 Generated Pipeline Code
-This code was automatically generated from the Aurora ML Builder pipeline.
+This code was automatically generated from the Mielin pipeline.
 You can modify and use this code independently.
 """
 
@@ -122,9 +122,9 @@ You can modify and use this code independently.
         
         if "train_test_split" in node_types:
             imports.add("from sklearn.model_selection import train_test_split")
-        
-        if "standard_scaler" in node_types:
-            imports.add("from sklearn.preprocessing import StandardScaler")
+        if "hyperparameter_tuner" in node_types:
+            imports.add("from sklearn.model_selection import GridSearchCV")
+            imports.add("from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor")
         
         if "data_balancer" in node_types:
             imports.add("from imblearn.over_sampling import SMOTE, RandomOverSampler, ADASYN, BorderlineSMOTE")
@@ -136,8 +136,7 @@ You can modify and use this code independently.
             imports.add("from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score")
             imports.add("from sklearn.metrics import roc_curve, auc, precision_recall_curve, average_precision_score")
         
-        if any(nt in ["scatter_plot", "roc_curve", "pr_curve", "confusion_matrix_plot", 
-                      "feature_distribution", "correlation_heatmap", "loss_curve"] for nt in node_types):
+        if any(nt in ["histogram", "scatter_plot", "feature_distribution", "correlation_heatmap", "box_plot", "line_plot"] for nt in node_types):
             imports.add("import matplotlib.pyplot as plt")
             imports.add("import seaborn as sns")
         
@@ -228,6 +227,8 @@ You can modify and use this code independently.
                         port_values[(node_id, output_port)] = f"{var_name}_test"
                     elif output_port == "model":
                         port_values[(node_id, output_port)] = f"{var_name}_model"
+                    elif output_port in ("parameters", "best_params"):
+                        port_values[(node_id, output_port)] = f"{var_name}_params"
                     elif output_port == "test_data":
                         port_values[(node_id, output_port)] = f"{var_name}_test"
                     else:
@@ -279,14 +280,6 @@ You can modify and use this code independently.
 {var_name}_train = {{"X": {var_name}_X_train, "y": {var_name}_y_train}}
 {var_name}_test = {{"X": {var_name}_X_test, "y": {var_name}_y_test}}'''
         
-        elif node_type == "standard_scaler":
-            train_var = inputs.get("train", "X_train")
-            test_var = inputs.get("test", "X_test")
-            return f'''# Standard Scaler
-{var_name}_scaler = StandardScaler()
-{var_name}_X_train = {var_name}_scaler.fit_transform({train_var})
-{var_name}_X_test = {var_name}_scaler.transform({test_var})'''
-        
         elif node_type == "data_balancer":
             method = props.get("method", "none").lower()
             train_var = inputs.get("train", "train_data")
@@ -327,15 +320,32 @@ You can modify and use this code independently.
 {var_name}_X_test = {test_var}["X"]
 {var_name}_y_test = {test_var}["y"]'''
         
+        elif node_type == "hyperparameter_tuner":
+            train_var = inputs.get("train", "train_data")
+            test_var = inputs.get("test", "test_data")
+            base_model = props.get("base_model", "random_forest")
+            target_col = props.get("target_column", "target")
+            return f'''# Hyperparameter Tuner (base_model={base_model}, target={target_col})
+{var_name}_base = RandomForestClassifier(n_estimators=100, random_state=42)  # placeholder: use {base_model}
+{var_name}_param_grid = {{"n_estimators": [100, 200], "max_depth": [3, 5, None]}}
+{var_name}_search = GridSearchCV({var_name}_base, {var_name}_param_grid, cv=3, scoring="accuracy", n_jobs=-1)
+{var_name}_search.fit({train_var}["X"], {train_var}["y"])
+{var_name}_model = {var_name}_search.best_estimator_
+{var_name}_params = {var_name}_search.best_params_'''
+        
         elif node_type == "random_forest":
             train_var = inputs.get("train", "train_data")
+            params_var = inputs.get("parameters")
             n_estimators = props.get("n_estimators", "200")
             max_depth = props.get("max_depth", "None")
             random_state = props.get("random_state", "42")
             problem_type = props.get("problem_type", "classification")
-            
             model_class = "RandomForestClassifier" if problem_type == "classification" else "RandomForestRegressor"
             max_depth_str = max_depth if max_depth != "None" else "None"
+            if params_var:
+                return f'''# Random Forest (tuned parameters from {params_var})
+{var_name}_model = {model_class}(**{params_var})
+{var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
             return f'''# Random Forest
 {var_name}_model = {model_class}(
     n_estimators={n_estimators},
@@ -346,21 +356,30 @@ You can modify and use this code independently.
         
         elif node_type == "svm":
             train_var = inputs.get("train", "train_data")
+            params_var = inputs.get("parameters")
             kernel = props.get("kernel", '"rbf"')
             c = props.get("c", "1.0")
             gamma = props.get("gamma", '"scale"')
             problem_type = props.get("problem_type", "classification")
-            
             model_class = "SVC" if problem_type == "classification" else "SVR"
+            if params_var:
+                return f'''# SVM (tuned parameters from {params_var})
+{var_name}_model = {model_class}(**{params_var})
+{var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
             return f'''# SVM
 {var_name}_model = {model_class}(kernel={kernel}, C={c}, gamma={gamma})
 {var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
         
         elif node_type == "logistic_regression":
             train_var = inputs.get("train", "train_data")
+            params_var = inputs.get("parameters")
             c = props.get("c", "1.0")
             max_iter = props.get("max_iter", "1000")
             random_state = props.get("random_state", "42")
+            if params_var:
+                return f'''# Logistic Regression (tuned parameters from {params_var})
+{var_name}_model = LogisticRegression(**{params_var})
+{var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
             return f'''# Logistic Regression
 {var_name}_model = LogisticRegression(C={c}, max_iter={max_iter}, random_state={random_state})
 {var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
@@ -436,15 +455,25 @@ You can modify and use this code independently.
         
         elif node_type == "knn":
             train_var = inputs.get("train", "train_data")
+            params_var = inputs.get("parameters")
             n_neighbors = props.get("n_neighbors", "5")
             problem_type = props.get("problem_type", "classification")
             model_class = "KNeighborsClassifier" if problem_type == "classification" else "KNeighborsRegressor"
+            if params_var:
+                return f'''# K-Nearest Neighbors (tuned parameters from {params_var})
+{var_name}_model = {model_class}(**{params_var})
+{var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
             return f'''# K-Nearest Neighbors
 {var_name}_model = {model_class}(n_neighbors={n_neighbors})
 {var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
         
         elif node_type == "naive_bayes":
             train_var = inputs.get("train", "train_data")
+            params_var = inputs.get("parameters")
+            if params_var:
+                return f'''# Naive Bayes (tuned parameters from {params_var})
+{var_name}_model = GaussianNB(**{params_var})
+{var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
             return f'''# Naive Bayes
 {var_name}_model = GaussianNB()
 {var_name}_model.fit({train_var}["X"], {train_var}["y"])'''
@@ -492,7 +521,7 @@ if __name__ == "__main__":
         """Generate empty template when no nodes exist."""
         return '''"""
 Generated Pipeline Code
-This code was automatically generated from the Aurora ML Builder pipeline.
+This code was automatically generated from the Mielin pipeline.
 """
 
 import pandas as pd

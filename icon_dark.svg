@@ -1,0 +1,102 @@
+<svg width="512" height="512" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+
+    <!-- ── Body gradient: very dark charcoal, lighter toward center-top ── -->
+    <radialGradient id="bodyGrad" cx="48%" cy="38%" r="62%" fx="45%" fy="32%">
+      <stop offset="0%"   stop-color="#252525"/>
+      <stop offset="35%"  stop-color="#131313"/>
+      <stop offset="75%"  stop-color="#080808"/>
+      <stop offset="100%" stop-color="#030303"/>
+    </radialGradient>
+
+    <!-- ── Teal linear sweep: brightest at very bottom, fades to black ── -->
+    <linearGradient id="tealLinear" x1="50%" y1="100%" x2="50%" y2="5%">
+      <stop offset="0%"   stop-color="#3ed4c2" stop-opacity="1"/>
+      <stop offset="18%"  stop-color="#26b5a5" stop-opacity="0.95"/>
+      <stop offset="42%"  stop-color="#0d5e56" stop-opacity="0.70"/>
+      <stop offset="68%"  stop-color="#021a18" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- ── Radial teal: focal hot-spot at lower-left inner rim ── -->
+    <radialGradient id="tealRadial" cx="36%" cy="82%" r="72%" fx="32%" fy="88%">
+      <stop offset="0%"   stop-color="#56dccb" stop-opacity="1"/>
+      <stop offset="22%"  stop-color="#2bb8a8" stop-opacity="0.9"/>
+      <stop offset="50%"  stop-color="#0a4a42" stop-opacity="0.55"/>
+      <stop offset="80%"  stop-color="#011412" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- ── Outer-edge bottom teal accent (subtle outer rim warmth) ── -->
+    <radialGradient id="outerRimGlow" cx="50%" cy="98%" r="55%" fx="45%" fy="100%">
+      <stop offset="0%"   stop-color="#2fc8b8" stop-opacity="0.55"/>
+      <stop offset="40%"  stop-color="#0a6058" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- ── Top outer rim slight dark highlight ── -->
+    <radialGradient id="topSheen" cx="50%" cy="8%" r="50%">
+      <stop offset="0%"   stop-color="#2a2a2a" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- ── Mask that cuts the donut hole out of everything ── -->
+    <mask id="donutMask">
+      <rect width="512" height="512" fill="white"/>
+      <!-- Hole: slightly offset up-right relative to outer ring centre -->
+      <ellipse cx="258" cy="232" rx="121" ry="111" fill="black"/>
+    </mask>
+
+    <!-- ── Soft-shadow filter for the whole icon ── -->
+    <filter id="iconShadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="6"/>
+      <feOffset dx="0" dy="6"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.5"/></feComponentTransfer>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+  </defs>
+
+  <!-- ── Black background ── -->
+  <rect width="512" height="512" fill="#050505"/>
+
+  <!-- ── All torus layers share one mask ── -->
+  <g mask="url(#donutMask)" filter="url(#iconShadow)">
+
+    <!-- 1. Dark charcoal body base -->
+    <ellipse cx="256" cy="275" rx="235" ry="228"
+             fill="url(#bodyGrad)"/>
+
+    <!-- 2. Outer bottom rim teal warmth -->
+    <ellipse cx="256" cy="275" rx="235" ry="228"
+             fill="url(#outerRimGlow)"/>
+
+    <!-- 3. Top outer sheen (slight lighter edge) -->
+    <ellipse cx="256" cy="275" rx="235" ry="228"
+             fill="url(#topSheen)"/>
+
+    <!-- 4. Teal linear sweep — the main 3D inner-wall glow -->
+    <ellipse cx="256" cy="275" rx="235" ry="228"
+             fill="url(#tealLinear)" opacity="0.92"/>
+
+    <!-- 5. Radial hot-spot at lower-left (deepens the 3D effect) -->
+    <ellipse cx="256" cy="275" rx="235" ry="228"
+             fill="url(#tealRadial)" opacity="0.88"/>
+
+    <!-- 6. Thin bright inner-rim highlight arc along the bottom of the hole -->
+    <path d="M 162 308 A 110 100 0 0 0 358 310"
+          fill="none" stroke="#5ee6d6" stroke-width="3"
+          stroke-linecap="round" opacity="0.50"/>
+    <path d="M 168 304 A 100 92 0 0 0 350 305"
+          fill="none" stroke="#9ffaf0" stroke-width="1.2"
+          stroke-linecap="round" opacity="0.35"/>
+
+  </g>
+
+  <!-- ── White inner hole (on top — simulates the open void) ── -->
+  <ellipse cx="258" cy="237" rx="100" ry="96" fill="white"/>
+
+</svg>

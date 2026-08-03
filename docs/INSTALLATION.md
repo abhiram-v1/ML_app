@@ -3,8 +3,8 @@
 ## Requirements
 
 - 64-bit Windows 10 or Windows 11
-- Approximately 309 MB for the installer download
-- Approximately 1.2 GB of free disk space after installation
+- Approximately 361 MB for the installer download
+- Approximately 1.3 GB of free disk space after installation
 - A standard Windows user account; administrator access is not normally needed
 
 ## Download and verify
@@ -15,7 +15,7 @@ Download `Mielin-Setup-1.0.0.exe` only from the project's
 The expected SHA-256 checksum is:
 
 ```text
-9EA56BEAA535BF3A13C03CB27E2E5E11EDA5D2C5638E11CEEB6DDC9EE98D84D7
+D31AA69101DBCE34EEA83A60FA2D3DD0C393BA96E219126C3B63354958665C19
 ```
 
 To verify it, open PowerShell in the folder containing the installer and run:
