@@ -1,0 +1,76 @@
+name: Bug report
+description: Report a reproducible problem in the Mielin beta
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Mielin. Do not attach private datasets, credentials, or personal information.
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options:
+        - Blocker - cannot install, launch, or complete a basic pipeline
+        - Major - a feature fails or produces an incorrect result
+        - Minor - a workaround exists
+        - Cosmetic - visual or wording issue
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: What were you trying to do?
+      placeholder: Describe the workflow or task.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open...
+        2. Add...
+        3. Click...
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result
+      placeholder: Explain what you expected, then what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Mielin version
+      value: 1.0.0 beta
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2, for example
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware details
+      description: CPU, RAM, and GPU if relevant.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Console output or screenshots
+      description: Remove personal information and use a synthetic dataset where possible.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Safety check
+      options:
+        - label: I have removed private data, credentials, and personal information from this report.
+          required: true

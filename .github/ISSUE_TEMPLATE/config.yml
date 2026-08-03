@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Beta testing guide
+    url: https://github.com/abhiram-v1/ML_app/blob/beta/docs/BETA_TESTING.md
+    about: Read the testing and reporting guidance before opening an issue.

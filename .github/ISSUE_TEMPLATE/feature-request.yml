@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest a workflow or usability improvement for Mielin
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to accomplish?
+      description: Describe the workflow and where the current experience becomes difficult.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Suggested improvement
+      description: Explain your preferred behavior, node, or interaction.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: Tell us how you handle the task today, if applicable.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Product area
+      options:
+        - Installation and startup
+        - Dataset import and management
+        - Pipeline editor
+        - Statistics and visualization
+        - Machine learning
+        - Deep learning
+        - Models and export
+        - Scripting and custom nodes
+        - Accessibility and usability
+        - Other
+    validations:
+      required: true
