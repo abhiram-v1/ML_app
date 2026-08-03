@@ -15,7 +15,7 @@ Download `Mielin-Setup-1.0.0.exe` only from the project's
 The expected SHA-256 checksum is:
 
 ```text
-150BCCFB90E73BCF5C242596B7B75BABDA4A46F96815237408BBBB7EFF42A875
+9EA56BEAA535BF3A13C03CB27E2E5E11EDA5D2C5638E11CEEB6DDC9EE98D84D7
 ```
 
 To verify it, open PowerShell in the folder containing the installer and run:
