@@ -11,7 +11,7 @@ having to assemble every workflow in code.
 ## Download
 
 Download the latest Windows installer from
-[GitHub Releases](https://github.com/abhiram-v1/ML_app/releases/latest).
+[the Mielin 1.0.0 beta release](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.0-beta).
 
 Mielin currently supports 64-bit Windows 10 and Windows 11. The installer is
 about 309 MB and the installed application uses approximately 1.2 GB.
