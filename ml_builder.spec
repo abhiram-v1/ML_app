@@ -5,7 +5,12 @@ This bundles Python runtime, dependencies, Qt DLLs, and C++ components.
 """
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import (
+    collect_data_files,
+    collect_dynamic_libs,
+    collect_submodules,
+    copy_metadata,
+)
 
 block_cipher = None
 
@@ -21,13 +26,19 @@ datas += collect_data_files('ml_builder', includes=['**/*.json', '**/*.svg'])
 datas += collect_data_files('imblearn')
 datas += collect_data_files('qtawesome')
 datas += collect_data_files('plotly')
+# XGBoost 3.3 reads its VERSION file while importing the native C API.
+datas += collect_data_files('xgboost', includes=['VERSION', 'py.typed'])
 for distribution in ('imbalanced-learn', 'scikit-learn', 'xgboost', 'openml'):
     try:
         datas += copy_metadata(distribution)
     except Exception:
         pass
 
-binaries = []
+# XGBoost's Python package loads a native library at runtime. PyInstaller can
+# discover the Python modules without automatically preserving this DLL, which
+# leaves the installed app unable to import XGBoost. Keep the package-relative
+# destination (xgboost/lib) expected by xgboost.libpath.find_lib_path().
+binaries = collect_dynamic_libs('xgboost')
 
 # Hidden imports for PySide6 and other packages
 hiddenimports = [

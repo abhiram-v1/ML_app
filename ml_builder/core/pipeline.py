@@ -1451,7 +1451,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 continue
             
             # Categorical / object check
-            if pd.api.types.is_categorical_dtype(dtype) or dtype == object:
+            if isinstance(dtype, pd.CategoricalDtype) or dtype == object:
                 # Check cardinality for potential ID-like detection (if not already caught by profiler)
                 n_unique = df[col].nunique()
                 n_total = len(df[col].dropna())

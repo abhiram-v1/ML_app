@@ -14,7 +14,7 @@ Download the latest Windows installer from
 [the Mielin 1.0.0 beta release](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.0-beta).
 
 Mielin currently supports 64-bit Windows 10 and Windows 11. The installer is
-about 309 MB and the installed application uses approximately 1.2 GB.
+about 361 MB and the installed application uses approximately 1.3 GB.
 
 The current beta installer is not digitally signed, so Windows may display a
 reputation warning. Download only from this repository and verify the SHA-256

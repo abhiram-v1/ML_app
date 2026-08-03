@@ -252,7 +252,7 @@ def infer_openml_data_type(series: pd.Series) -> str:
         return "numeric"
     if pd.api.types.is_datetime64_any_dtype(series):
         return "date"
-    if pd.api.types.is_categorical_dtype(series):
+    if isinstance(series.dtype, pd.CategoricalDtype):
         return "nominal"
 
     non_null = series.dropna()
@@ -293,7 +293,10 @@ def _looks_datetime(series: pd.Series) -> bool:
     sample = series.astype(str).head(100)
     if sample.empty:
         return False
-    parsed = pd.to_datetime(sample, errors="coerce", infer_datetime_format=True)
+    # pandas 2 made strict format inference the default and pandas 3 removed
+    # the deprecated ``infer_datetime_format`` argument entirely. ``mixed``
+    # keeps this heuristic tolerant of columns containing multiple date forms.
+    parsed = pd.to_datetime(sample, errors="coerce", format="mixed")
     return float(parsed.notna().mean()) >= 0.8
 
 

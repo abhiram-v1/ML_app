@@ -23,11 +23,18 @@ builder for Windows.
 Asset: `Mielin-Setup-1.0.0.exe`
 
 ```text
-SHA-256: 150BCCFB90E73BCF5C242596B7B75BABDA4A46F96815237408BBBB7EFF42A875
-Size: 323,668,554 bytes (approximately 309 MB)
-Installed size: approximately 1.2 GB
+SHA-256: D31AA69101DBCE34EEA83A60FA2D3DD0C393BA96E219126C3B63354958665C19
+Size: 378,265,707 bytes (approximately 361 MB)
+Installed size: approximately 1.3 GB
 Platform: 64-bit Windows 10 or Windows 11
 ```
+
+### August 3, 2026 hotfixes
+
+- Fixed Data Source date profiling with pandas 3.
+- Restored XGBoost in the packaged app by bundling its native DLL and VERSION
+  resource. The frozen executable now passes an XGBoost import, fit, and
+  prediction self-test.
 
 See the [installation and verification guide](https://github.com/abhiram-v1/ML_app/blob/beta/docs/INSTALLATION.md)
 before running the beta.

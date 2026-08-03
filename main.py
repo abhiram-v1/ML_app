@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import ctypes
+import traceback
 from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
@@ -9,6 +10,27 @@ from PySide6.QtWidgets import QApplication
 APP_NAME = "Mielin"
 APP_VERSION = "1.0.0"
 WINDOWS_APP_ID = "Mielin.Desktop.App"
+PACKAGING_SELF_TEST = "--packaging-self-test=xgboost"
+
+
+def _run_xgboost_packaging_self_test() -> int:
+    """Exercise XGBoost inside the frozen app without starting the GUI."""
+    try:
+        from xgboost import XGBClassifier
+
+        model = XGBClassifier(n_estimators=1, max_depth=1, n_jobs=1, verbosity=0)
+        model.fit([[0.0], [1.0], [0.1], [0.9]], [0, 1, 0, 1])
+        model.predict([[0.2], [0.8]])
+    except Exception:
+        report_arg = next(
+            (arg for arg in sys.argv if arg.startswith("--self-test-report=")),
+            None,
+        )
+        if report_arg:
+            report_path = Path(report_arg.split("=", 1)[1]).expanduser()
+            report_path.write_text(traceback.format_exc(), encoding="utf-8")
+        return 1
+    return 0
 
 
 def _resource_path(filename: str) -> Path:
@@ -119,4 +141,6 @@ def main(app: QApplication | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if PACKAGING_SELF_TEST in sys.argv:
+        raise SystemExit(_run_xgboost_packaging_self_test())
     raise SystemExit(main())

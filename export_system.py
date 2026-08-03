@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import importlib.util
 import os
 import shutil
@@ -34,7 +35,7 @@ def validate_sources() -> None:
     if missing:
         raise SystemExit(f"Missing required packaging files: {', '.join(missing)}")
 
-    modules = ("PyInstaller", "PySide6", "pandas", "sklearn", "torch")
+    modules = ("PyInstaller", "PySide6", "pandas", "sklearn", "torch", "xgboost")
     missing_modules = [name for name in modules if importlib.util.find_spec(name) is None]
     if missing_modules:
         raise SystemExit(
@@ -79,11 +80,42 @@ def build_application(clean: bool) -> None:
 
     if not APP_EXE.is_file():
         raise SystemExit(f"PyInstaller did not create the expected executable: {APP_EXE}")
+    validate_application_bundle()
+    print(f"Application bundle created: {DIST_DIR}")
+
+
+def validate_application_bundle() -> None:
+    """Fail before installer creation when required packaged files are unusable."""
+    if not APP_EXE.is_file():
+        raise SystemExit(f"Application bundle not found: {APP_EXE}")
     if not (DIST_DIR / "_internal" / "icon.png").is_file():
         raise SystemExit("The packaged application is missing icon.png.")
     if not (DIST_DIR / "_internal" / "icon.ico").is_file():
         raise SystemExit("The packaged application is missing icon.ico.")
-    print(f"Application bundle created: {DIST_DIR}")
+    xgboost_dll = DIST_DIR / "_internal" / "xgboost" / "lib" / "xgboost.dll"
+    if not xgboost_dll.is_file():
+        raise SystemExit(
+            "The packaged application is missing xgboost/lib/xgboost.dll. "
+            "The installer would ship a broken XGBoost node."
+        )
+
+    # Loading this exact packaged DLL catches missing transitive native
+    # dependencies without launching an unsigned executable. Some Windows
+    # Application Control policies block locally-built EXEs before they run.
+    if sys.platform == "win32":
+        ctypes.WinDLL(str(xgboost_dll))
+    print("Packaged XGBoost DLL presence and native-load probe passed.")
+
+    # CI and developer machines that permit unsigned local executables can opt
+    # into the full frozen import/fit/predict test.
+    if os.environ.get("MIELIN_RUN_FROZEN_SELF_TEST") == "1":
+        subprocess.run(
+            [str(APP_EXE), "--packaging-self-test=xgboost"],
+            cwd=PROJECT_ROOT,
+            check=True,
+            timeout=120,
+        )
+        print("Frozen XGBoost import, fit, and prediction probe passed.")
 
 
 def find_inno_compiler() -> Path:
@@ -110,8 +142,7 @@ def find_inno_compiler() -> Path:
 
 def build_installer() -> None:
     heading("3. Building the downloadable Windows installer")
-    if not APP_EXE.is_file():
-        raise SystemExit(f"Application bundle not found: {APP_EXE}")
+    validate_application_bundle()
 
     compiler = find_inno_compiler()
     (PROJECT_ROOT / "release").mkdir(exist_ok=True)
