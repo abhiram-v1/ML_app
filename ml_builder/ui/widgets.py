@@ -12,7 +12,7 @@ except ImportError:
     WEB_ENGINE_AVAILABLE = False
 
 import pandas as pd
-from PySide6.QtCore import Qt, QSize, Signal, QMimeData, QAbstractTableModel, QRectF, QTimer
+from PySide6.QtCore import Qt, QSize, Signal, QMimeData, QAbstractTableModel, QRectF, QTimer, QEvent, QPointF, QRect
 from PySide6.QtGui import QDrag, QColor, QPainter, QPen, QBrush, QFont, QFontMetrics, QIcon
 from pathlib import Path
 from .material_icons import icon, icon_label, get_icon_name
@@ -51,9 +51,18 @@ from PySide6.QtWidgets import (
 
 from typing import TYPE_CHECKING, Any
 
+from ..core.config_manager import get_global_config_manager
 from ..core.dataset_manager import DatasetRef
 from ..core.nodes import NodeInstance, build_default_registry
-from .constants import COLUMN_MIME_TYPE, DATASET_MIME_TYPE, NODE_MIME_TYPE, MODEL_MIME_TYPE, CHART_MIME_TYPE
+from .constants import (
+    CATEGORY_COLORS,
+    CHART_MIME_TYPE,
+    COLUMN_MIME_TYPE,
+    DATASET_MIME_TYPE,
+    DEFAULT_CATEGORY_COLOR,
+    MODEL_MIME_TYPE,
+    NODE_MIME_TYPE,
+)
 
 if TYPE_CHECKING:
     from ..core.model_store import ModelStore
@@ -261,6 +270,8 @@ class CollapsibleSection(QWidget):
                 background-color: #252526;
                 border: none;
                 border-bottom: 1px solid #2a2a2a;
+                border-radius: 0px;
+                margin: 0px;
                 text-align: left;
                 padding: 8px 12px;
                 font-weight: 600;
@@ -295,6 +306,8 @@ class CollapsibleSection(QWidget):
                 background-color: {colors.background_secondary};
                 border: none;
                 border-bottom: 1px solid {colors.border_light};
+                border-radius: 0px;
+                margin: 0px;
                 text-align: left;
                 padding: 8px 12px;
                 font-weight: 600;
@@ -2133,159 +2146,622 @@ class DataInspector(QWidget):
         pass
 
 
+def _port_signature(defn) -> str:
+    """Compact 'inputs → outputs' summary derived from a NodeDefinition."""
+    def names(ports) -> str:
+        ns = [p.name for p in ports[:3]]
+        if len(ports) > 3:
+            ns.append("…")
+        return ", ".join(ns)
+
+    ins, outs = names(defn.inputs), names(defn.outputs)
+    if not ins and not outs:
+        return ""
+    if not ins:
+        return f"→ {outs}"
+    if not outs:
+        return f"{ins} →"
+    return f"{ins} → {outs}"
+
+
+def _fuzzy_match(query: str, text: str) -> tuple[bool, int, list[int]]:
+    """Match query against text. Returns (matched, score, matched char indices).
+
+    Substring matches rank above subsequence matches; earlier and
+    word-boundary matches rank higher still.
+    """
+    q = query.lower()
+    t = text.lower()
+    if not q:
+        return True, 0, []
+    idx = t.find(q)
+    if idx >= 0:
+        score = 100 - idx
+        if idx == 0:
+            score += 50
+        elif t[idx - 1] in " _-":
+            score += 25
+        return True, score, list(range(idx, idx + len(q)))
+    # subsequence match — tighter spans score higher
+    positions: list[int] = []
+    ti = 0
+    for ch in q:
+        ti = t.find(ch, ti)
+        if ti < 0:
+            return False, 0, []
+        positions.append(ti)
+        ti += 1
+    span = positions[-1] - positions[0] + 1
+    return True, max(1, 40 - (span - len(q))), positions
+
+
+class _NodeItem(QWidget):
+    """A single draggable, clickable node row in the palette.
+
+    Custom-painted: category accent tick, name (with fuzzy-match highlight)
+    and a muted right-aligned port signature when there is room.
+    """
+
+    activated = Signal(str)
+
+    HEIGHT = 26
+    _TEXT_X = 22
+    _HIGHLIGHT = "#4ec9b0"
+
+    def __init__(self, defn, accent: str, parent=None) -> None:
+        super().__init__(parent)
+        self._type_name = defn.type_name
+        self._display_name = defn.display_name
+        self._signature = _port_signature(defn)
+        self._accent = QColor(accent)
+        self._match_positions: list[int] = []
+        self._hovered = False
+        self._selected = False
+        self._drag_origin = None
+        self.setFixedHeight(self.HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
+        tip = f"<b>{defn.display_name}</b><br/>{defn.category}"
+        if self._signature:
+            tip += f"<br/><span style='color:#9a9a9a'>{self._signature}</span>"
+        self.setToolTip(tip)
+
+    # ── state ─────────────────────────────────────────────────────────────────
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != selected:
+            self._selected = selected
+            self.update()
+
+    def set_match(self, positions) -> None:
+        self._match_positions = list(positions or [])
+        self.update()
+
+    def enterEvent(self, _e) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, _e) -> None:
+        self._hovered = False
+        self.update()
+
+    # ── painting ──────────────────────────────────────────────────────────────
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect()
+
+        if self._selected:
+            bg = QColor(self._accent)
+            bg.setAlpha(36)
+            p.setPen(Qt.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(r.adjusted(2, 1, -2, -1), 4, 4)
+        elif self._hovered:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#2a2d2e"))
+            p.drawRoundedRect(r.adjusted(2, 1, -2, -1), 4, 4)
+
+        # category accent tick
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._accent)
+        p.drawRoundedRect(QRectF(9, (r.height() - 10) / 2, 3, 10), 1.5, 1.5)
+
+        name_font = QFont(self.font())
+        name_font.setPixelSize(12)
+        fm = QFontMetrics(name_font)
+        baseline = int((r.height() + fm.ascent() - fm.descent()) / 2)
+        avail = r.width() - self._TEXT_X - 10
+        name_color = QColor("#ffffff" if (self._selected or self._hovered) else "#cccccc")
+        name_w = fm.horizontalAdvance(self._display_name)
+
+        # right-aligned port signature when there is room
+        sig_font = QFont(self.font())
+        sig_font.setPixelSize(10)
+        sfm = QFontMetrics(sig_font)
+        sig_avail = avail - name_w - 18
+        if self._signature and sig_avail >= 50:
+            sig = sfm.elidedText(self._signature, Qt.ElideRight, sig_avail)
+            p.setFont(sig_font)
+            p.setPen(QColor("#6a6a6a"))
+            p.drawText(r.width() - 10 - sfm.horizontalAdvance(sig), baseline, sig)
+
+        p.setFont(name_font)
+        if name_w > avail:
+            p.setPen(name_color)
+            p.drawText(self._TEXT_X, baseline, fm.elidedText(self._display_name, Qt.ElideRight, avail))
+        elif self._match_positions:
+            x = float(self._TEXT_X)
+            matched = set(self._match_positions)
+            highlight = QColor(self._HIGHLIGHT)
+            for i, ch in enumerate(self._display_name):
+                p.setPen(highlight if i in matched else name_color)
+                p.drawText(QPointF(x, baseline), ch)
+                x += fm.horizontalAdvance(ch)
+        else:
+            p.setPen(name_color)
+            p.drawText(self._TEXT_X, baseline, self._display_name)
+
+    # ── mouse: click to add, drag to canvas ───────────────────────────────────
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton:
+            self._drag_origin = e.position().toPoint()
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton and self._drag_origin is not None:
+            self.activated.emit(self._type_name)
+        self._drag_origin = None
+
+    def mouseMoveEvent(self, e) -> None:
+        if (
+            self._drag_origin is None
+            or (e.position().toPoint() - self._drag_origin).manhattanLength() <= 6
+        ):
+            return
+        type_name = self._type_name
+        mime = QMimeData()
+        mime.setData(NODE_MIME_TYPE, type_name.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.setPixmap(self.grab())
+        drag.setHotSpot(e.position().toPoint())
+        self._drag_origin = None
+        result = drag.exec(Qt.CopyAction)
+        # `self` may have been destroyed while the drag ran (popup palettes
+        # close on focus loss) — only touch globals from here on.
+        if result == Qt.CopyAction:
+            cm = get_global_config_manager()
+            if cm is not None:
+                try:
+                    cm.add_recent_node(type_name)
+                except Exception:
+                    pass
+
+
+class _SectionHeader(QWidget):
+    """Clickable, collapsible category header: arrow, colour dot, title, count."""
+
+    clicked = Signal()
+
+    HEIGHT = 26
+
+    def __init__(self, title: str, accent: str, count: int, parent=None) -> None:
+        super().__init__(parent)
+        self._title = title.upper()
+        self._accent = QColor(accent)
+        self._count = count
+        self._collapsed = False
+        self._hovered = False
+        self.setFixedHeight(self.HEIGHT)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        if self._collapsed != collapsed:
+            self._collapsed = collapsed
+            self.update()
+
+    def set_count(self, count: int) -> None:
+        if self._count != count:
+            self._count = count
+            self.update()
+
+    def enterEvent(self, _e) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, _e) -> None:
+        self._hovered = False
+        self.update()
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect()
+
+        # hairline under the header
+        p.setPen(QColor("#2a2a2a"))
+        p.drawLine(2, r.height() - 1, r.width() - 2, r.height() - 1)
+
+        # disclosure arrow
+        arrow_font = QFont(self.font())
+        arrow_font.setPixelSize(9)
+        p.setFont(arrow_font)
+        p.setPen(QColor("#9a9a9a" if self._hovered else "#6a6a6a"))
+        p.drawText(QRect(4, 0, 14, r.height()), Qt.AlignCenter, "▸" if self._collapsed else "▾")
+
+        # category colour dot
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._accent)
+        p.drawEllipse(QPointF(25, r.height() / 2), 3, 3)
+
+        # title
+        title_font = QFont(self.font())
+        title_font.setPixelSize(10)
+        title_font.setBold(True)
+        title_font.setLetterSpacing(QFont.AbsoluteSpacing, 1.0)
+        p.setFont(title_font)
+        p.setPen(QColor("#c0c8c6" if self._hovered else "#8f9b99"))
+        fm = QFontMetrics(title_font)
+        baseline = int((r.height() + fm.ascent() - fm.descent()) / 2)
+        p.drawText(35, baseline, self._title)
+
+        # item count, right-aligned
+        count_font = QFont(self.font())
+        count_font.setPixelSize(10)
+        p.setFont(count_font)
+        p.setPen(QColor("#5a5a5a"))
+        cfm = QFontMetrics(count_font)
+        count_text = str(self._count)
+        p.drawText(r.width() - 8 - cfm.horizontalAdvance(count_text), baseline, count_text)
+
+
+class _PaletteSection(QWidget):
+    """A category header plus its node rows. Collapsible by clicking the header.
+
+    While a search is active, sections are forced open so matches stay visible;
+    the user's collapse choice is restored when the search is cleared.
+    """
+
+    def __init__(self, title: str, accent: str, items: list, on_toggle=None, parent=None) -> None:
+        super().__init__(parent)
+        self.items = items
+        self.collapsed = False          # the user's choice
+        self._searching = False
+        self._on_toggle = on_toggle
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        self.header = _SectionHeader(title, accent, len(items))
+        self.header.clicked.connect(self._toggle)
+        v.addWidget(self.header)
+
+        self.body = QWidget()
+        bv = QVBoxLayout(self.body)
+        bv.setContentsMargins(0, 3, 0, 7)
+        bv.setSpacing(1)
+        for item in items:
+            bv.addWidget(item)
+        v.addWidget(self.body)
+
+    def is_collapsed(self) -> bool:
+        return self.collapsed and not self._searching
+
+    def set_searching(self, searching: bool) -> None:
+        self._searching = searching
+        self._update_body()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self.collapsed = collapsed
+        self._update_body()
+
+    def _toggle(self) -> None:
+        if self._searching:
+            return
+        self.set_collapsed(not self.collapsed)
+        if self._on_toggle is not None:
+            self._on_toggle()
+
+    def _update_body(self) -> None:
+        effective = self.is_collapsed()
+        self.body.setVisible(not effective)
+        self.header.set_collapsed(effective)
+
+
 class NodePalette(QWidget):
+    """Single-column node palette: collapsible category sections, fuzzy search
+    with match highlighting, keyboard navigation, drag-and-drop, and a
+    persisted Recently Used section. Category accents match node colours
+    on the canvas.
+    """
+
     node_activated = Signal(str)
+
+    _BG        = "#1e1e1e"
+    _SEARCH_BG = "#252526"
+
+    _CATEGORY_ORDER = [
+        "Data", "Processing", "Models", "Architecture", "Activation",
+        "Init & Regularization", "Training", "Evaluation", "Visualization",
+        "Outputs", "Testing", "Debugging", "Logic", "Variables",
+        "Error Handling", "Custom",
+    ]
 
     def __init__(self, registry=None, show_search: bool = True) -> None:
         super().__init__()
         self.registry = registry or build_default_registry()
         self.show_search = show_search
+        self._sections: list[_PaletteSection] = []
+        self._recent_section: Optional[_PaletteSection] = None
+        self._visible_items: list[_NodeItem] = []
+        self._selected_item: Optional[_NodeItem] = None
+        self._empty_label: Optional[QLabel] = None
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Search bar
+        # ── search bar ───────────────────────────────────────────────────────
         if show_search:
-            search_container = QWidget()
-            search_container.setObjectName("paletteSearchBar")
-            search_container.setStyleSheet("""
-                #paletteSearchBar {
-                    background-color: #252526;
-                    border-bottom: 1px solid #3c3c3c;
-                }
-            """)
-            search_layout = QHBoxLayout(search_container)
-            search_layout.setContentsMargins(8, 7, 8, 7)
+            bar = QWidget()
+            bar.setFixedHeight(46)
+            bar.setStyleSheet(
+                f"background:{self._SEARCH_BG}; border-bottom:1px solid #2e2e2e;"
+            )
+            bl = QHBoxLayout(bar)
+            bl.setContentsMargins(10, 8, 10, 8)
             self.search_edit = QLineEdit()
-            self.search_edit.setPlaceholderText("  Search nodes...")
+            self.search_edit.setPlaceholderText("Search nodes…")
+            self.search_edit.setClearButtonEnabled(True)
             self.search_edit.setStyleSheet("""
                 QLineEdit {
-                    background-color: #3c3c3c;
-                    color: #d4d4d4;
-                    border: 1px solid #4a4a4a;
-                    border-radius: 4px;
-                    padding: 5px 8px;
-                    font-size: 12px;
-                    selection-background-color: #094771;
+                    background:#2d2d2d; color:#d4d4d4;
+                    border:1px solid #3c3c3c; border-radius:6px;
+                    padding:5px 10px; font-size:12px;
                 }
-                QLineEdit:focus {
-                    border-color: #007acc;
-                    background-color: #3f3f3f;
-                }
-                QLineEdit::placeholder {
-                    color: #6e6e6e;
-                }
+                QLineEdit:focus { border-color:#4ec9b0; }
+                QLineEdit::placeholder { color:#5a5a5a; }
             """)
             self.search_edit.textChanged.connect(self._filter_nodes)
-            search_layout.addWidget(self.search_edit)
-            layout.addWidget(search_container)
+            self.search_edit.installEventFilter(self)
+            bl.addWidget(self.search_edit)
+            root.addWidget(bar)
 
-        # Tree fills all remaining space — no redundant scroll area or group box wrapper
-        self.tree = NodeTreeWidget()
-        self.tree.setHeaderHidden(True)
-        self.tree.itemDoubleClicked.connect(self._handle_double_click)
-        layout.addWidget(self.tree, 1)
+        # ── scrollable body ──────────────────────────────────────────────────
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll.setFocusPolicy(Qt.NoFocus)
+        self._scroll.setStyleSheet(f"""
+            QScrollArea {{ background:{self._BG}; border:none; }}
+            QScrollBar:vertical {{
+                background:{self._BG}; width:6px; border:none;
+            }}
+            QScrollBar::handle:vertical {{
+                background:#3a3a3a; border-radius:3px; min-height:20px;
+            }}
+            QScrollBar::handle:vertical:hover {{ background:#4a4a4a; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0; }}
+        """)
+        self._body = QWidget()
+        self._body.setStyleSheet(f"background:{self._BG};")
+        self._body_layout = QVBoxLayout(self._body)
+        self._body_layout.setContentsMargins(6, 2, 6, 8)
+        self._body_layout.setSpacing(0)
+        self._scroll.setWidget(self._body)
+        root.addWidget(self._scroll, 1)
 
-        self._all_items: Dict[str, QTreeWidgetItem] = {}
         self._populate()
+
+    # ── build ─────────────────────────────────────────────────────────────────
+
+    @classmethod
+    def _category_accent(cls, category: str) -> str:
+        accent = CATEGORY_COLORS.get(category)
+        if accent:
+            return accent
+        if "Custom" in category:
+            return CATEGORY_COLORS["Custom"]
+        return DEFAULT_CATEGORY_COLOR
+
+    def _make_item(self, defn) -> _NodeItem:
+        item = _NodeItem(defn, self._category_accent(defn.category))
+        item.activated.connect(self._on_item_activated)
+        return item
 
     def _populate(self) -> None:
-        self.tree.clear()
-        self._all_items.clear()
-        categories = self.registry.list_by_category()
-        # Define category order (preprocessing/processing should come before models)
-        category_order = [
-            "Data",
-            "Processing",  # Preprocessing nodes
-            "Models",
-            "Architecture",
-            "Activation",
-            "Init & Regularization",
-            "Training",
-            "Evaluation",
-            "Visualization",
-            "Outputs",
-            "Testing",
-            "Debugging",
-            "Logic",
-            "Variables",
-            "Error Handling",
-            "Custom",
-        ]
-        # Sort categories according to defined order
-        def get_category_priority(category: str) -> int:
+        while self._body_layout.count():
+            entry = self._body_layout.takeAt(0)
+            w = entry.widget()
+            if w:
+                w.deleteLater()
+        self._sections = []
+        self._recent_section = None
+        self._selected_item = None
+
+        def _prio(cat):
             try:
-                return category_order.index(category)
+                return self._CATEGORY_ORDER.index(cat)
             except ValueError:
-                # Categories not in the list go to the end
-                return len(category_order)
-        
-        _cat_color = QColor("#4ec9b0")
-        _cat_bg = QColor("#2a2a2a")
-        _cat_size_hint = QSize(0, 28)
-        _node_size_hint = QSize(0, 26)
-        _cat_font = QFont()
-        _cat_font.setBold(True)
-        _cat_font.setPointSize(10)
+                return len(self._CATEGORY_ORDER)
 
-        sorted_categories = sorted(categories.items(), key=lambda x: get_category_priority(x[0]))
-        for category, definitions in sorted_categories:
-            cat_item = QTreeWidgetItem([f"  {category}"])
-            cat_item.setFont(0, _cat_font)
-            cat_item.setForeground(0, _cat_color)
-            cat_item.setBackground(0, _cat_bg)
-            cat_item.setSizeHint(0, _cat_size_hint)
-            self.tree.addTopLevelItem(cat_item)
-            self._all_items[category] = cat_item
+        categories = self.registry.list_by_category()
 
-            sorted_definitions = sorted(definitions, key=lambda d: d.display_name)
-            for definition in sorted_definitions:
-                node_item = QTreeWidgetItem([definition.display_name])
-                node_item.setData(0, Qt.UserRole, definition.type_name)
-                node_item.setSizeHint(0, _node_size_hint)
-                cat_item.addChild(node_item)
-                self._all_items[definition.type_name] = node_item
-            cat_item.setExpanded(True)
+        # Recently used — only types that still exist in this registry
+        defs_by_type = {d.type_name: d for defs in categories.values() for d in defs}
+        cm = get_global_config_manager()
+        recent_types = cm.get_recent_nodes() if cm else []
+        recent_defs = [defs_by_type[t] for t in recent_types if t in defs_by_type]
+        if recent_defs:
+            items = [self._make_item(d) for d in recent_defs]
+            self._recent_section = _PaletteSection(
+                "Recent", "#4ec9b0", items, on_toggle=self._rebuild_visible
+            )
+            self._body_layout.addWidget(self._recent_section)
 
-    
-    def refresh(self) -> None:
-        """Refresh the palette to show newly registered nodes."""
-        self._populate()
+        for cat, defs in sorted(categories.items(), key=lambda x: _prio(x[0])):
+            items = [
+                self._make_item(d)
+                for d in sorted(defs, key=lambda d: d.display_name)
+            ]
+            section = _PaletteSection(
+                cat, self._category_accent(cat), items, on_toggle=self._rebuild_visible
+            )
+            self._sections.append(section)
+            self._body_layout.addWidget(section)
 
-    def _filter_nodes(self, search_text: str) -> None:
-        """Filter nodes based on search text."""
-        search_lower = search_text.lower()
-        
-        # Show/hide items based on search
-        for item in self._all_items.values():
-            if item.parent() is None:  # Category item
-                # Check if any child matches
-                has_match = False
-                for i in range(item.childCount()):
-                    child = item.child(i)
-                    if search_lower in child.text(0).lower():
-                        child.setHidden(False)
-                        has_match = True
-                    else:
-                        child.setHidden(True)
-                item.setHidden(not has_match and search_text != "")
-            else:  # Node item
-                if search_lower in item.text(0).lower():
-                    item.setHidden(False)
+        self._empty_label = QLabel("No nodes match your search")
+        self._empty_label.setAlignment(Qt.AlignCenter)
+        self._empty_label.setStyleSheet("color:#5a5a5a; font-size:12px; padding:24px 0;")
+        self._empty_label.hide()
+        self._body_layout.addWidget(self._empty_label)
+        self._body_layout.addStretch(1)
+
+        self._rebuild_visible()
+
+    # ── activation / recents ──────────────────────────────────────────────────
+
+    def _on_item_activated(self, type_name: str) -> None:
+        cm = get_global_config_manager()
+        if cm is not None:
+            try:
+                cm.add_recent_node(type_name)
+            except Exception:
+                pass
+        self.node_activated.emit(type_name)
+
+    # ── search ────────────────────────────────────────────────────────────────
+
+    def _filter_nodes(self, text: str) -> None:
+        q = text.strip()
+        searching = bool(q)
+
+        if self._recent_section is not None:
+            self._recent_section.set_searching(searching)
+            self._recent_section.setVisible(not searching)
+
+        any_visible = False
+        best_item: Optional[_NodeItem] = None
+        best_score = -1
+        for section in self._sections:
+            section.set_searching(searching)
+            match_count = 0
+            for item in section.items:
+                if searching:
+                    ok_name, s_name, positions = _fuzzy_match(q, item._display_name)
+                    ok_type, s_type, _ = _fuzzy_match(q, item._type_name.replace("_", " "))
+                    ok = ok_name or ok_type
+                    score = max(
+                        s_name if ok_name else -1,
+                        s_type - 5 if ok_type else -1,
+                    )
+                    item.set_match(positions if ok_name else [])
                 else:
-                    item.setHidden(True)
+                    ok, score = True, 0
+                    item.set_match([])
+                item.setVisible(ok)
+                if ok:
+                    match_count += 1
+                    if searching and score > best_score:
+                        best_score, best_item = score, item
+            section.header.set_count(match_count if searching else len(section.items))
+            section.setVisible(match_count > 0)
+            any_visible = any_visible or match_count > 0
 
-    def _handle_double_click(self, item: QTreeWidgetItem) -> None:
-        type_name = item.data(0, Qt.UserRole)
-        if type_name:
-            self.node_activated.emit(type_name)
-    
+        if self._empty_label is not None:
+            self._empty_label.setVisible(searching and not any_visible)
+
+        self._rebuild_visible()
+        self._set_selected(best_item if searching else None)
+
+    # ── selection / keyboard ──────────────────────────────────────────────────
+
+    def _all_sections(self) -> list[_PaletteSection]:
+        recents = [self._recent_section] if self._recent_section is not None else []
+        return recents + self._sections
+
+    def _rebuild_visible(self) -> None:
+        self._visible_items = []
+        for section in self._all_sections():
+            if section.isHidden() or section.is_collapsed():
+                continue
+            for item in section.items:
+                if not item.isHidden():
+                    self._visible_items.append(item)
+        if self._selected_item is not None and self._selected_item not in self._visible_items:
+            self._set_selected(None)
+
+    def _set_selected(self, item: Optional[_NodeItem]) -> None:
+        if self._selected_item is item:
+            return
+        if self._selected_item is not None:
+            self._selected_item.set_selected(False)
+        self._selected_item = item
+        if item is not None:
+            item.set_selected(True)
+            self._scroll.ensureWidgetVisible(item, 0, 40)
+
+    def move_selection(self, delta: int) -> None:
+        if not self._visible_items:
+            return
+        if self._selected_item not in self._visible_items:
+            idx = 0 if delta >= 0 else len(self._visible_items) - 1
+        else:
+            idx = self._visible_items.index(self._selected_item) + delta
+            idx %= len(self._visible_items)
+        self._set_selected(self._visible_items[idx])
+
+    def activate_selection(self) -> bool:
+        item = self._selected_item
+        if item is None and self._visible_items:
+            item = self._visible_items[0]
+        if item is None:
+            return False
+        self._on_item_activated(item._type_name)
+        return True
+
+    def eventFilter(self, obj, event):
+        if (
+            self.show_search
+            and obj is getattr(self, "search_edit", None)
+            and event.type() == QEvent.KeyPress
+        ):
+            key = event.key()
+            if key == Qt.Key_Down:
+                self.move_selection(1)
+                return True
+            if key == Qt.Key_Up:
+                self.move_selection(-1)
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                if self.activate_selection():
+                    return True
+        return super().eventFilter(obj, event)
+
+    # ── public API ────────────────────────────────────────────────────────────
+
+    def refresh(self) -> None:
+        self._populate()
+        if self.show_search and hasattr(self, "search_edit") and self.search_edit.text():
+            self._filter_nodes(self.search_edit.text())
+
     def focus_search(self) -> None:
-        """Focus the search box if it exists."""
-        if self.show_search and hasattr(self, 'search_edit'):
+        if self.show_search and hasattr(self, "search_edit"):
             self.search_edit.setFocus()
             self.search_edit.selectAll()
+
+    def get_first_visible_type(self) -> str | None:
+        if self._selected_item is not None:
+            return self._selected_item._type_name
+        if self._visible_items:
+            return self._visible_items[0]._type_name
+        return None
 
 
 @dataclass
@@ -2404,7 +2880,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "columns": PropertyField("Columns to Drop (comma-separated)", ""),
     },
     "select_columns": {
-        "columns": PropertyField("Columns to Keep (comma-separated)", ""),
+        "columns": PropertyField("Columns to Keep (fallback)", ""),
     },
     "train_test_split": {
         "test_size": PropertyField("Test Size", "0.2"),
@@ -2889,7 +3365,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "filter_column": PropertyField("Column", "", None, False),
         "filter_operator": PropertyField("Operator", ">", [">", "<", ">=", "<=", "==", "!=", "contains", "isin", "not_in"], False),
         "filter_value": PropertyField("Value", "", None, False),
-        "condition": PropertyField("Condition Expression (Advanced)", "", None, False),
+        "condition": PropertyField("Condition Expression (fallback)", "", None, False),
     },
     "branch": {
         "condition": PropertyField("Condition Expression (optional if using condition port)", ""),
@@ -3010,6 +3486,29 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     "statistics": {
         "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
         "statistics_methods": PropertyField("Statistics Methods", ""),  # Comma-separated list, empty = all
+    },
+    "correlation_analysis": {
+        "columns": PropertyField("Numeric Columns (empty means all)", ""),
+        "method": PropertyField("Method", "pearson", ["pearson", "spearman", "kendall"]),
+        "min_absolute_correlation": PropertyField(
+            "Minimum Absolute Correlation", "0.3", None, False, "slider", 0.0, 1.0, 0.05, 2
+        ),
+        "top_pairs": PropertyField("Maximum Ranked Pairs", "10", None, False, "slider", 1, 100, 1, 0),
+    },
+    "distribution_analysis": {
+        "columns": PropertyField("Numeric Columns (empty means all)", ""),
+        "normality_test": PropertyField("Normality Test", "auto", ["auto", "shapiro", "dagostino", "none"]),
+        "alpha": PropertyField("Significance Level", "0.05", None, False, "slider", 0.001, 0.2, 0.001, 3),
+    },
+    "relationship_test": {
+        "column_a": PropertyField("Column A", "", None, True, "column"),
+        "column_b": PropertyField("Column B", "", None, True, "column"),
+        "test": PropertyField(
+            "Test",
+            "auto",
+            ["auto", "pearson", "spearman", "independent_t", "mann_whitney", "chi_square", "one_way_anova"],
+        ),
+        "alpha": PropertyField("Significance Level", "0.05", None, False, "slider", 0.001, 0.2, 0.001, 3),
     },
 }
 
@@ -3524,7 +4023,8 @@ class PropertiesPanel(QWidget):
         passthrough = {
             "data_profiler", "missing_values", "missing_value_handler", "outlier_treatment",
             "feature_scaling", "categorical_encoding", "train_test_split",
-            "statistics", "console", "save_dataset", "combine_datasets",
+            "statistics", "correlation_analysis", "distribution_analysis", "relationship_test",
+            "console", "save_dataset", "combine_datasets",
         }
         if typ in passthrough:
             return upstream_columns(node_id, "dataframe")

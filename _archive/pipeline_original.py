@@ -1614,7 +1614,7 @@ class PipelineExecutor:
         
         # Initialize profiler with target column if available
         from pathlib import Path
-        config_dir = Path.home() / ".aurora_ml"
+        config_dir = Path.home() / ".ml_node_app"
         rules_path = config_dir / "profiler_rules.json"
         
         target_column = payload.get("target")

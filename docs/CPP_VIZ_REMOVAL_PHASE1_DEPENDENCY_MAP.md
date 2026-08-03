@@ -65,7 +65,7 @@ So C++ is only invoked when a widget is actually created from stored data (lazy,
 
 ## 6. Verification Commands (Phase 1)
 
-Run from repo root (`ml_node_app/`):
+Run from repo root (`mielin/`):
 
 ```bash
 # All Python/spec/build references

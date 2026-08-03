@@ -14,6 +14,7 @@ from ..core.dataset_manager import DatasetManager
 from ..core.model_store import ModelStore
 from ..core.graph_manager import GraphManager
 from ..core.worker import PipelineWorker
+from ..core.config_manager import default_config_dir
 
 from .profiler_console import ProfilerConsole
 
@@ -84,6 +85,9 @@ class PipelineTab(QWidget):
         # --- Dormant state (rich — kept in RAM for instant reactivation) ---
         self._dormant_graph_model = None       # GraphModel object (not serialized)
         self._dormant_undo_manager = None      # UndoManager preserved
+        # Raw graph dict deferred until first activation (avoids eager from_dict)
+        self._deferred_graph_data: Optional[Dict[str, Any]] = None
+        self._deferred_graph_registry = None
         self._dormant_view_state: Optional[Dict[str, Any]] = None
         self._dormant_console_visible: bool = True
         self._dormant_pipeline_executed: bool = False
@@ -359,12 +363,28 @@ class PipelineTab(QWidget):
         self.node_scene = NodeGraphScene(self.registry, self.dataset_manager, self.data_inspector)
         self.node_scene.set_undo_manager(self.undo_manager)
         self.node_scene._pipeline_tab = self
-        
+
+        # Resolve any deferred graph data (lazy from_dict)
+        if self._deferred_graph_data is not None:
+            from ..core.pipeline import GraphModel
+            reg = self._deferred_graph_registry or self.registry
+            try:
+                graph_model = GraphModel.from_dict(self._deferred_graph_data, reg)
+                self.node_scene.set_graph_model(graph_model)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("Failed to restore deferred graph: %s", exc)
+            self._deferred_graph_data = None
+            self._deferred_graph_registry = None
+        elif self._dormant_graph_model is not None:
+            self.node_scene.set_graph_model(self._dormant_graph_model)
+            self._dormant_graph_model = None
+
         self.node_view = NodeGraphView(self.node_scene)
-        
+
         self._insert_view_into_layout()
         self._connect_scene_signals()
-    
+
     def _activate_from_dormant(self) -> None:
         """Restore from dormant state — reuse GraphModel from RAM."""
         from ..core.pipeline import PipelineExecutor
@@ -598,6 +618,11 @@ class PipelineTab(QWidget):
             return self.node_scene.graph_model
         elif self._dormant_graph_model is not None:
             return self._dormant_graph_model
+        elif self._deferred_graph_data is not None:
+            # Materialise the model on demand (e.g. for autosave)
+            from ..core.pipeline import GraphModel
+            reg = self._deferred_graph_registry or self.registry
+            return GraphModel.from_dict(self._deferred_graph_data, reg)
         return None
 
     def set_graph_model(self, graph_model) -> None:
@@ -606,9 +631,31 @@ class PipelineTab(QWidget):
             self.node_scene.set_graph_model(graph_model)
         else:
             self._dormant_graph_model = graph_model
+            self._deferred_graph_data = None  # Clear any pending deferred data
+
+    def set_raw_graph_data(self, data: dict, registry) -> None:
+        """Store raw graph dict to defer GraphModel construction until activation.
+
+        Call this instead of set_graph_model for tabs that are not yet active.
+        GraphModel.from_dict is called lazily on first activate(), avoiding
+        unnecessary object construction for pipelines the user may never open.
+        """
+        if self._lifecycle_state == TabLifecycleState.ACTIVE and self.node_scene:
+            # Tab is already active — reconstruct immediately
+            from ..core.pipeline import GraphModel
+            graph_model = GraphModel.from_dict(data, registry)
+            self.node_scene.set_graph_model(graph_model)
+        else:
+            self._deferred_graph_data = data
+            self._deferred_graph_registry = registry
+            self._dormant_graph_model = None  # Clear any previously stored model
     
     def get_graph_dict(self) -> Optional[dict]:
         """Get graph as dict for serialization (works in any state)."""
+        # For deferred tabs return the raw dict directly — no need to materialise
+        # a full GraphModel just to immediately re-serialise it.
+        if self._deferred_graph_data is not None and self._lifecycle_state != TabLifecycleState.ACTIVE:
+            return self._deferred_graph_data
         gm = self.get_graph_model()
         if gm:
             return gm.to_dict()
@@ -941,7 +988,10 @@ class PipelineTab(QWidget):
                         console_tab.display_findings(findings)
 
                 # 2. Handle Text Output (Statistics, Console, Log, Inspect, Profiler, SHAP)
-                if node.definition.type_name in ("console", "log", "inspect", "statistics", "data_profiler", "shap_explainer"):
+                if node.definition.type_name in (
+                    "console", "log", "inspect", "statistics", "correlation_analysis",
+                    "distribution_analysis", "relationship_test", "data_profiler", "shap_explainer",
+                ):
                     console_key = (node_id, "console_output")
                     console_output = self.executor._current_port_values.get(console_key)
                     
@@ -1314,7 +1364,8 @@ class PipelineTab(QWidget):
         # For other nodes that pass through dataframes, trace their dataframe input
         passthrough_nodes = {"missing_values", "missing_value_handler", "outlier_treatment", 
                             "feature_scaling", "categorical_encoding", "train_test_split",
-                            "statistics", "console", "save_dataset"}
+                            "statistics", "correlation_analysis", "distribution_analysis", "relationship_test",
+                            "console", "save_dataset"}
         if node.definition.type_name in passthrough_nodes:
             for conn in graph.connections:
                 if conn.target_node == node_id and conn.target_port == "dataframe":
@@ -1356,11 +1407,8 @@ class PipelineTab(QWidget):
         Returns insights dict with findings list.
         """
         from ..core.data_profiler import DataProfiler
-        from pathlib import Path
-        
         try:
-            config_dir = Path.home() / ".ml_node_app"
-            rules_path = config_dir / "profiler_rules.json"
+            rules_path = default_config_dir() / "profiler_rules.json"
             
             profiler = DataProfiler(
                 rules_path=rules_path if rules_path.exists() else None,
@@ -1484,7 +1532,8 @@ class PipelineTab(QWidget):
         passthrough = {
             "data_profiler", "missing_values", "missing_value_handler", "outlier_treatment",
             "feature_scaling", "categorical_encoding", "train_test_split",
-            "statistics", "console", "save_dataset", "combine_datasets",
+            "statistics", "correlation_analysis", "distribution_analysis", "relationship_test",
+            "console", "save_dataset", "combine_datasets",
             "group_by", "breakpoint",
         }
         if typ in passthrough:

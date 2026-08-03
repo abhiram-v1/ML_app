@@ -24,6 +24,8 @@ from sklearn.model_selection import (
 )
 from datetime import datetime
 from ..data_profiler import DataProfiler, ProfilerFindings
+from ..config_manager import default_config_dir
+from ..openml_profile import build_dataset_meta_features, build_openml_feature_profile
 import json
 
 # Optional dependencies (copied from pipeline.py)
@@ -65,24 +67,9 @@ class DatasetExecMixin:
         # No auto-inference of target - only use explicitly set target column
         target_column = instance.properties.get("target_column") or None
         
-        # If target is present, drop it from feature frame for schema
-        if target_column and target_column in df_out.columns:
-            feature_frame = df_out.drop(columns=[target_column], errors="ignore").copy()
-        else:
-            feature_frame = df_out.copy()
-            
-        raw_schema = []
-        for column in feature_frame.columns:
-            series = feature_frame[column]
-            is_numeric = pd.api.types.is_numeric_dtype(series)
-            entry = {
-                "name": column,
-                "kind": "numeric" if is_numeric else "categorical",
-                "dtype": str(series.dtype),
-            }
-            if not is_numeric:
-                entry["options"] = [str(value) for value in series.dropna().unique()[:50]]
-            raw_schema.append(entry)
+        openml_features = build_openml_feature_profile(df_out, target_column)
+        raw_schema = [feature for feature in openml_features if feature.get("role") != "target"]
+        dataset_meta = build_dataset_meta_features(df_out, target_column)
         return NodeExecutionResult(
             outputs={
                 "dataframe": {
@@ -92,7 +79,37 @@ class DatasetExecMixin:
                     "dataset_id": dataset_id,
                     "dataset_name": ref.name,
                     "raw_schema": raw_schema,
+                    "openml_features": openml_features,
+                    "dataset_meta": dataset_meta,
                     "preprocessors": [],
+                }
+            }
+        )
+
+    def _exec_test_dataset(self, instance: NodeInstance) -> NodeExecutionResult:
+        """Load a dataset for evaluation/inference testing and emit it as test_data."""
+        dataset_id = instance.properties.get("dataset_id")
+        if not dataset_id:
+            raise ValueError(
+                "Evaluation Dataset: no dataset selected. "
+                "Pick a dataset in the node properties."
+            )
+        ref = self.datasets.get_dataset(dataset_id)
+        if ref is None:
+            raise ValueError(
+                f"Evaluation Dataset: dataset '{dataset_id}' not found. "
+                "Make sure the dataset is still loaded in the Dataset panel."
+            )
+        target_column = instance.properties.get("target_column") or None
+        df = ref.dataframe.copy()
+        return NodeExecutionResult(
+            outputs={
+                "test_data": {
+                    "data": df,
+                    "target": target_column,
+                    "problem_type": ref.problem_type,
+                    "dataset_id": dataset_id,
+                    "dataset_name": ref.name,
                 }
             }
         )
@@ -132,7 +149,8 @@ class DatasetExecMixin:
             X = pd.DataFrame(data, columns=[f"pixel_{i}" for i in range(data.shape[1])])
             y = pd.Series(target, name="target")
             df = pd.concat([X, y], axis=1)
-            raw_schema = [{"name": c, "kind": "numeric", "dtype": str(df[c].dtype)} for c in df.columns]
+            openml_features = build_openml_feature_profile(df, "target")
+            raw_schema = [feature for feature in openml_features if feature.get("role") != "target"]
             return NodeExecutionResult(
                 outputs={
                     "dataframe": {
@@ -142,6 +160,8 @@ class DatasetExecMixin:
                         "dataset_id": "builtin:mnist",
                         "dataset_name": "mnist",
                         "raw_schema": raw_schema,
+                        "openml_features": openml_features,
+                        "dataset_meta": build_dataset_meta_features(df, "target"),
                         "preprocessors": [],
                         "image_mode": True,
                         "image_size": (28, 28),
@@ -156,14 +176,8 @@ class DatasetExecMixin:
         y = pd.Series(bunch.target, name="target")
         df = pd.concat([X, y], axis=1)
 
-        raw_schema = []
-        for col in X.columns:
-            raw_schema.append({
-                "name": col,
-                "kind": "numeric",
-                "dtype": str(X[col].dtype),
-            })
-        raw_schema.append({"name": "target", "kind": "categorical", "dtype": str(y.dtype)})
+        openml_features = build_openml_feature_profile(df, "target")
+        raw_schema = [feature for feature in openml_features if feature.get("role") != "target"]
 
         return NodeExecutionResult(
             outputs={
@@ -174,6 +188,8 @@ class DatasetExecMixin:
                     "dataset_id": f"builtin:{dataset_name}",
                     "dataset_name": dataset_name,
                     "raw_schema": raw_schema,
+                    "openml_features": openml_features,
+                    "dataset_meta": build_dataset_meta_features(df, "target"),
                     "preprocessors": [],
                 }
             }
@@ -721,9 +737,7 @@ class DatasetExecMixin:
         df: pd.DataFrame = payload["data"].copy()
         
         # Initialize profiler with target column if available
-        from pathlib import Path
-        config_dir = Path.home() / ".ml_node_app"
-        rules_path = config_dir / "profiler_rules.json"
+        rules_path = default_config_dir() / "profiler_rules.json"
         
         target_column = payload.get("target")
         profiler = DataProfiler(

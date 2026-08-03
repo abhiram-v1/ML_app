@@ -8,6 +8,10 @@ import pandas as pd
 from ml_builder.core.dataset_manager import DatasetManager
 from ml_builder.core.nodes import NodeInstance, PortDirection
 from ml_builder.core.pipeline import NodeExecutionResult, GraphModel
+from ml_builder.core.openml_profile import (
+    build_dataset_meta_features,
+    build_openml_feature_profile,
+)
 
 
 def exec_dataset(executor: Any, instance: NodeInstance) -> NodeExecutionResult:
@@ -39,24 +43,9 @@ def exec_dataset(executor: Any, instance: NodeInstance) -> NodeExecutionResult:
     if row_limit > 0:
         df = df.iloc[:row_limit]
 
-    # If target is present, drop it from feature frame for schema
-    if target_column and target_column in df.columns:
-        feature_frame = df.drop(columns=[target_column], errors="ignore").copy()
-    else:
-        feature_frame = df.copy()
-
-    raw_schema = []
-    for column in feature_frame.columns:
-        series = feature_frame[column]
-        is_numeric = pd.api.types.is_numeric_dtype(series)
-        entry: Dict[str, Any] = {
-            "name": column,
-            "kind": "numeric" if is_numeric else "categorical",
-            "dtype": str(series.dtype),
-        }
-        if not is_numeric:
-            entry["options"] = [str(value) for value in series.dropna().unique()[:50]]
-        raw_schema.append(entry)
+    openml_features = build_openml_feature_profile(df, target_column)
+    raw_schema = [feature for feature in openml_features if feature.get("role") != "target"]
+    dataset_meta = build_dataset_meta_features(df, target_column)
 
     return NodeExecutionResult(
         outputs={
@@ -67,6 +56,8 @@ def exec_dataset(executor: Any, instance: NodeInstance) -> NodeExecutionResult:
                 "dataset_id": dataset_id,
                 "dataset_name": ref.name,
                 "raw_schema": raw_schema,
+                "openml_features": openml_features,
+                "dataset_meta": dataset_meta,
                 "preprocessors": [],
             }
         }

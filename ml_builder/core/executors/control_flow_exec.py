@@ -420,106 +420,68 @@ class ControlFlowExecMixin:
             return NodeExecutionResult(outputs={"false": data})
 
     def _exec_for_loop(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """
-        Execute For Loop node - iterates over input.
-        
-        Note: Full nested execution (executing loop body multiple times) requires
-        execution model changes. This basic version outputs the first item.
-        Enhanced version will support full iteration with nested execution.
+        """Execute For Loop node — collects all items and passes them as a list.
+
+        The executor runs nodes linearly so true per-item subgraph re-execution is
+        not supported. Instead this node outputs the full collection so that
+        downstream nodes (e.g. statistics, visualizations) can operate on all rows.
         """
         iterator = inputs.get("iterator")
         if iterator is None:
             raise ValueError("For Loop requires an iterator input")
-        
+
         loop_var_name = instance.properties.get("loop_variable", "item")
-        
-        # Handle different iterator types
-        items = []
+
         if isinstance(iterator, pd.DataFrame):
-            # Iterate over DataFrame rows
-            items = [row for _, row in iterator.iterrows()]
+            items = list(iterator.itertuples(index=False, name=None))
         elif isinstance(iterator, (list, tuple)):
             items = list(iterator)
         elif hasattr(iterator, "__iter__"):
             items = list(iterator)
         else:
-            # Single item
             items = [iterator]
-        
+
         if not items:
             raise ValueError("Iterator is empty")
-        
-        # For basic implementation, output first item
-        # Full iteration with nested execution will be added in future enhancement
-        current_item = items[0]
-        index = 0
-        
-        # Store loop variable in variable store
-        self.variable_store.set(loop_var_name, current_item)
-        self.variable_store.set(f"{loop_var_name}_index", index)
-        
-        # Output current item and index
+
+        # Store the whole collection so variable-dependent nodes can access it
+        self.variable_store.set(loop_var_name, items)
+        self.variable_store.set(f"{loop_var_name}_count", len(items))
+
         return NodeExecutionResult(outputs={
-            "current_item": current_item,
-            "index": index,
+            "items": items,
+            "count": len(items),
         })
 
     def _exec_try_catch(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute Try/Catch node - catches exceptions and routes to error output."""
-        input_data = inputs.get("input")
-        try:
-            # Try to pass through the input (in a real scenario, this would execute protected nodes)
-            # For now, we just pass through successfully
-            return NodeExecutionResult(
-                outputs={
-                    "success": input_data,
-                    "error": None,
-                    "error_message": None,
-                }
-            )
-        except Exception as e:
-            return NodeExecutionResult(
-                outputs={
-                    "success": None,
-                    "error": str(e),
-                    "error_message": str(e),
-                }
-            )
+        """Pass-through node that forwards its input on the success path.
 
-    def _exec_retry(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute Retry node - retries failed operations."""
+        True exception catching requires subgraph execution boundaries which the
+        linear executor does not support. This node acts as a marker: upstream
+        errors still abort the pipeline, but the success path forwards data
+        correctly to downstream nodes.
+        """
         input_data = inputs.get("input")
-        max_retries = int(instance.properties.get("max_retries", "3"))
-        retry_delay = float(instance.properties.get("retry_delay", "0.0"))
-        
-        last_error = None
-        for attempt in range(max_retries):
-            try:
-                # In a real scenario, this would re-execute the connected node
-                # For now, we just pass through the input
-                if retry_delay > 0 and attempt > 0:
-                    import time
-                    time.sleep(retry_delay)
-                return NodeExecutionResult(
-                    outputs={
-                        "output": input_data,
-                        "error": None,
-                    }
-                )
-            except Exception as e:
-                last_error = e
-                if attempt == max_retries - 1:
-                    return NodeExecutionResult(
-                        outputs={
-                            "output": None,
-                            "error": str(e),
-                        }
-                    )
-        
         return NodeExecutionResult(
             outputs={
-                "output": None,
-                "error": str(last_error) if last_error else "Max retries exceeded",
+                "success": input_data,
+                "error": None,
+                "error_message": None,
+            }
+        )
+
+    def _exec_retry(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Pass-through node that forwards its input on the output path.
+
+        True retry semantics require subgraph execution boundaries which the
+        linear executor does not support. This node forwards data as-is so
+        downstream nodes still receive their inputs correctly.
+        """
+        input_data = inputs.get("input")
+        return NodeExecutionResult(
+            outputs={
+                "output": input_data,
+                "error": None,
             }
         )
 

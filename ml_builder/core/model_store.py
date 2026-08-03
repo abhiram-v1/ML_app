@@ -272,8 +272,6 @@ class ModelStore:
                 path.rmdir()
         model_dir.rmdir()
 
-        model_dir.rmdir()
-
     def archive_model(self, model_id: str) -> None:
         """Archive a model."""
         meta_file = self._meta_path(model_id)

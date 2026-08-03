@@ -107,6 +107,41 @@ class MemoryCacheLayer:
                 self._dataset_cache_mb -= size_mb
 
     # ------------------------------------------------- Execution results cache
+    @staticmethod
+    def _estimate_mb(value, _seen: set = None) -> float:
+        """Recursively estimate the in-memory size of a port value in MB.
+
+        Handles DataFrames, Series, NumPy arrays, dicts, and lists with
+        object-identity deduplication so shared objects are not double-counted.
+        Falls back to sys.getsizeof for everything else.
+        """
+        import sys
+        import numpy as np
+        import pandas as pd
+
+        if _seen is None:
+            _seen = set()
+        obj_id = id(value)
+        if obj_id in _seen:
+            return 0.0
+        _seen.add(obj_id)
+        try:
+            if isinstance(value, pd.DataFrame):
+                return value.memory_usage(deep=True).sum() / (1024 * 1024)
+            if isinstance(value, pd.Series):
+                return value.memory_usage(deep=True) / (1024 * 1024)
+            if isinstance(value, np.ndarray):
+                return value.nbytes / (1024 * 1024)
+            if isinstance(value, dict):
+                return sum(
+                    MemoryCacheLayer._estimate_mb(v, _seen) for v in value.values()
+                )
+            if isinstance(value, (list, tuple)):
+                return sum(MemoryCacheLayer._estimate_mb(v, _seen) for v in value)
+            return sys.getsizeof(value) / (1024 * 1024)
+        except Exception:
+            return 0.001
+
     def cache_execution_results(self, tab_id: str, port_values: Dict) -> None:
         """Cache execution results for a tab with LRU eviction.
 
@@ -114,16 +149,9 @@ class MemoryCacheLayer:
             tab_id: Unique tab identifier
             port_values: Dict of (node_id, port_name) -> value from executor
         """
-        # Estimate size: measure DataFrames precisely, ~1KB per anything else.
-        size_mb: float = 0.0
-        for v in port_values.values():
-            try:
-                if hasattr(v, 'memory_usage'):
-                    size_mb += v.memory_usage(deep=True).sum() / (1024 * 1024)
-                else:
-                    size_mb += 0.001
-            except Exception:
-                size_mb += 0.001
+        size_mb: float = sum(
+            self._estimate_mb(v) for v in port_values.values()
+        )
 
         with self._lock:
             # Remove existing entry first to avoid double-counting its size.

@@ -1,7 +1,7 @@
-# Proposed Professional ML Nodes for FlowLabML
+# Proposed Professional ML Nodes for Mielin
 
 ## Overview
-This document proposes professional-level nodes to transform FlowLabML into a comprehensive ML sandbox where students and engineers can experiment with machine learning without always needing to code.
+This document proposes professional-level nodes to transform Mielin into a comprehensive ML sandbox where students and engineers can experiment with machine learning without always needing to code.
 
 ## Current Node Categories
 - **Data**: dataset, python_code
@@ -537,7 +537,7 @@ This document proposes professional-level nodes to transform FlowLabML into a co
 
 ## Conclusion
 
-These proposed nodes would transform FlowLabML into a comprehensive ML sandbox where:
+These proposed nodes would transform Mielin into a comprehensive ML sandbox where:
 - Students can learn ML concepts visually
 - Engineers can prototype quickly without coding
 - Complex workflows are manageable through visual pipelines

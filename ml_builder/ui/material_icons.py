@@ -35,6 +35,7 @@ ICON_MAPPINGS = {
     "save": "mdi.content-save",
     "delete": "mdi.delete",
     "edit": "mdi.pencil",
+    "code": "mdi.code-tags",
     "add": "mdi.plus",
     "remove": "mdi.minus",
     "refresh": "mdi.refresh",

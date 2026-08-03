@@ -2818,7 +2818,7 @@ class NodeItem(QGraphicsItem):
             ))
             return None
         
-        if prop_key == "columns" and node_type in ("categorical_encoding", "rename_columns", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns", "outlier_treatment", "distribution_transform", "statistics", "derived_expression"):
+        if prop_key == "columns" and node_type in ("categorical_encoding", "rename_columns", "feature_scaling", "categorical_normalize", "drop_columns", "select_columns", "outlier_treatment", "distribution_transform", "statistics", "correlation_analysis", "distribution_analysis", "derived_expression"):
             # For categorical_encoding, use the special per-column encoding selector (keep as proxy — complex widget)
             if node_type == "categorical_encoding":
                 return self._create_per_column_encoding_selector(prop_key, prop_field, current_value, width)
@@ -6072,7 +6072,7 @@ class NodeItem(QGraphicsItem):
                     
                     # Provide a default template if code is empty
                     if not code.strip():
-                        code = """# FlowLabML - Custom Python Code
+                        code = """# Mielin - Custom Python Code
 # Available variables:
 #   df - The input DataFrame from previous node
 #   inputs - Dictionary of all connected inputs
@@ -7076,66 +7076,103 @@ class NodeGraphScene(QGraphicsScene):
                 node_ids.remove(node_id)
                 self.graph_model.update_comment_box(comment_id, node_ids=node_ids)
 
+    # Number of nodes added per event-loop tick during incremental loading.
+    # Lower = more responsive UI; higher = faster total load time.
+    _RENDER_BATCH_SIZE = 40
+
     def set_graph_model(self, graph: GraphModel) -> None:
-        """Set the graph model and rebuild the scene."""
+        """Set the graph model and rebuild the scene.
+
+        Small graphs (≤ _RENDER_BATCH_SIZE nodes) are loaded synchronously.
+        Larger graphs are loaded incrementally — one batch per event-loop tick —
+        so the UI stays responsive and does not freeze during startup or tab
+        activation with large workflows.
+        """
         self.clear()
         self._node_items.clear()
         self._connection_items.clear()
         self._comment_boxes.clear()
         self.graph_model = graph
-        
-        # Recreate node items
-        for node in graph.nodes.values():
+
+        nodes = list(graph.nodes.values())
+        if len(nodes) <= self._RENDER_BATCH_SIZE:
+            # Fast synchronous path for typical graphs
+            self._add_node_items(nodes)
+            self._add_comment_box_items()
+            self._add_connection_items()
+        else:
+            # Incremental path: keeps event loop alive between batches
+            self._start_incremental_load(nodes)
+
+    def _add_node_items(self, nodes: list) -> None:
+        """Add a list of NodeItems to the scene and refresh spawn_use editors."""
+        for node in nodes:
             item = NodeItem(node)
             item.setPos(QPointF(node.position[0], node.position[1]))
             self.addItem(item)
             self._node_items[node.node_id] = item
-        
-        # Refresh spawn_use editors now that all nodes (including spawn) are in the scene
         for node_id, item in self._node_items.items():
             if item.instance.definition.type_name == "spawn_use":
                 item.refresh_inline_editors()
-        
-        # Recreate comment boxes
-        for comment_id, comment_data in graph.comment_boxes.items():
+
+    def _add_comment_box_items(self) -> None:
+        """Add CommentBoxItems for the current graph_model to the scene."""
+        for comment_id, comment_data in self.graph_model.comment_boxes.items():
             color_hex = comment_data.get("color", "#6496FF")
             color = QColor(color_hex)
-            color.setAlpha(30)  # Semi-transparent
+            color.setAlpha(30)
             comment_box = CommentBoxItem(
                 comment_id,
                 comment_data.get("name", "Comment"),
-                color
+                color,
             )
             position = comment_data.get("position", (0.0, 0.0))
             pos = QPointF(position[0], position[1])
             comment_box.setPos(pos)
-            comment_box._last_position = pos  # Initialize position tracking
-            
-            # Add nodes to comment box
+            comment_box._last_position = pos
             for node_id in comment_data.get("node_ids", []):
                 comment_box.add_node(node_id)
-            
             self.addItem(comment_box)
             self._comment_boxes[comment_id] = comment_box
-            
-        # Update comment box bounds after all items are added
         for comment_box in self._comment_boxes.values():
             comment_box.update_bounds()
-            
-        # Recreate connection items
-        for conn in graph.connections:
+
+    def _add_connection_items(self) -> None:
+        """Add ConnectionItems for the current graph_model to the scene."""
+        for conn in self.graph_model.connections:
             source_item = self._node_items.get(conn.source_node)
             target_item = self._node_items.get(conn.target_node)
-            
             if source_item and target_item:
                 source_port = source_item.output_ports.get(conn.source_port)
                 target_port = target_item.input_ports.get(conn.target_port)
-                
                 if source_port and target_port:
                     item = ConnectionItem(source_port, target_port, conn)
                     self.addItem(item)
                     key = (conn.source_node, conn.source_port, conn.target_node, conn.target_port)
                     self._connection_items[key] = item
+
+    def _start_incremental_load(self, nodes: list) -> None:
+        """Load a large graph in batches, yielding to the event loop between each."""
+        batch_size = self._RENDER_BATCH_SIZE
+        batches = [nodes[i:i + batch_size] for i in range(0, len(nodes), batch_size)]
+
+        def _load_batch(idx: int) -> None:
+            if idx < len(batches):
+                for node in batches[idx]:
+                    item = NodeItem(node)
+                    item.setPos(QPointF(node.position[0], node.position[1]))
+                    self.addItem(item)
+                    self._node_items[node.node_id] = item
+                QTimer.singleShot(0, lambda i=idx: _load_batch(i + 1))
+            else:
+                # All nodes rendered — wire up spawn_use, comments, and connections
+                for item in self._node_items.values():
+                    if item.instance.definition.type_name == "spawn_use":
+                        item.refresh_inline_editors()
+                self._add_comment_box_items()
+                self._add_connection_items()
+
+        _load_batch(0)
 
     def _on_properties_changed(self, node_id: str, properties: dict) -> None:
         """Handle property changes, including updating python_code nodes in-place."""

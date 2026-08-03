@@ -2,12 +2,32 @@ from __future__ import annotations
 
 import ast
 import math
+import re
 from typing import Any, Dict
 
 
 def _step(x: float) -> float:
     """Step (Heaviside) function: 1 if x >= 0 else 0."""
     return 1.0 if (float(x) >= 0) else 0.0
+
+
+def _starts_with(value: Any, prefix: Any) -> bool:
+    return str(value).startswith(str(prefix))
+
+
+def _ends_with(value: Any, suffix: Any) -> bool:
+    return str(value).endswith(str(suffix))
+
+
+def _contains(value: Any, item: Any) -> bool:
+    try:
+        return item in value
+    except TypeError:
+        return str(item) in str(value)
+
+
+def _matches(value: Any, pattern: Any) -> bool:
+    return re.search(str(pattern), str(value)) is not None
 
 
 class ExpressionEvaluator:
@@ -18,6 +38,24 @@ class ExpressionEvaluator:
     
     # Row-dependent functions (injected per row by pipeline when evaluating create_column)
     ALLOWED_ROW_FUNCTIONS = frozenset({"cumulative_avg", "cumulative_sum", "row_number"})
+
+    # Names injected by nodes that evaluate expressions against column metadata.
+    COLUMN_CONTEXT_NAMES = frozenset(
+        {
+            "columns",
+            "name",
+            "dtype",
+            "position",
+            "is_numeric",
+            "is_categorical",
+            "is_text",
+            "is_boolean",
+            "is_datetime",
+            "n_unique",
+            "null_count",
+            "null_ratio",
+        }
+    )
     
     # Safe builtin functions allowed in expressions
     SAFE_BUILTINS: Dict[str, Any] = {
@@ -46,6 +84,11 @@ class ExpressionEvaluator:
         "sin": math.sin,
         "cos": math.cos,
         "tan": math.tan,
+        # String and collection predicates
+        "starts_with": _starts_with,
+        "ends_with": _ends_with,
+        "contains": _contains,
+        "matches": _matches,
     }
     
     def __init__(self, variable_store=None):
@@ -122,13 +165,16 @@ class ExpressionEvaluator:
         # List of allowed node types
         ALLOWED_NODE_TYPES = {
             # Literals
-            ast.Constant, ast.Num, ast.Str, ast.NameConstant,  # Python < 3.8 compat
+            # Python 3.11+ represents all literals with Constant.  The legacy
+            # Num/Str/NameConstant aliases were removed in Python 3.14.
+            ast.Constant,
             # Expressions
             ast.Expression,
             # Operators
             ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
             # Comparisons
             ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+            ast.In, ast.NotIn, ast.Is, ast.IsNot,
             # Logical
             ast.And, ast.Or, ast.Not,
             # Unary
@@ -144,9 +190,9 @@ class ExpressionEvaluator:
             # Attributes (for accessing object properties, limited)
             ast.Attribute,
             # Subscripts (for list/dict access)
-            ast.Subscript, ast.Index,
+            ast.Subscript, ast.Slice,
             # List/Dict/Tuple
-            ast.List, ast.Dict, ast.Tuple,
+            ast.List, ast.Dict, ast.Tuple, ast.Set,
         }
         
         # Forbid node types
@@ -199,4 +245,3 @@ class ExpressionEvaluator:
             return False, str(e)
         except Exception as e:
             return False, f"Validation error: {e}"
-

@@ -660,7 +660,7 @@ class Panel:
 # ---------------------------------------------------------------------------
 
 class Chart:
-    """Fluent canvas chart builder for FlowLabML custom node scripts.
+    """Fluent canvas chart builder for Mielin custom node scripts.
 
     **Single chart** (default, ``rows=1, cols=1``)::
 

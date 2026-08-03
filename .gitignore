@@ -37,6 +37,7 @@ ml_builder/core/translations/
 
 # Saved models (can be regenerated)
 saved_models/
+optimization_memory/
 
 # IDE
 .vscode/

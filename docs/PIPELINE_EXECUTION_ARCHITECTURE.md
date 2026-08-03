@@ -1,4 +1,4 @@
-# Pipeline Execution Architecture (FlowLabML)
+# Pipeline Execution Architecture (Mielin)
 
 This document describes how the **pipeline execution engine** is structured after the refactors we just performed. It is intended for future you (and contributors) so you can safely extend or refactor `PipelineExecutor` without breaking the app.
 

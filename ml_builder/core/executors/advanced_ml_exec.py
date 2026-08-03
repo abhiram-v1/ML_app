@@ -19,6 +19,7 @@ from sklearn.model_selection import (
     StratifiedKFold,
     cross_val_score,
 )
+from ..cpu_utils import effective_n_jobs
 from ..nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, NodeStatus, PortDirection
 from sklearn.ensemble import VotingClassifier, VotingRegressor, StackingClassifier, StackingRegressor
 import logging
@@ -117,7 +118,7 @@ class AdvancedMlExecMixin:
                 cv=cv_folds,
                 scoring=scoring,
                 random_state=random_state,
-                n_jobs=-1,
+                n_jobs=effective_n_jobs(),
                 verbose=0
             )
             
@@ -205,10 +206,10 @@ class AdvancedMlExecMixin:
         param_grid = self._get_default_param_grid(model_type, problem_type)
         
         if tuning_method == "grid_search":
-            search = GridSearchCV(model, param_grid, cv=cv_folds, scoring=scoring, n_jobs=-1)
+            search = GridSearchCV(model, param_grid, cv=cv_folds, scoring=scoring, n_jobs=effective_n_jobs())
         elif tuning_method == "random_search":
             n_iter = int(instance.properties.get("n_iter", "20"))
-            search = RandomizedSearchCV(model, param_grid, n_iter=n_iter, cv=cv_folds, scoring=scoring, n_jobs=-1, random_state=42)
+            search = RandomizedSearchCV(model, param_grid, n_iter=n_iter, cv=cv_folds, scoring=scoring, n_jobs=effective_n_jobs(), random_state=42)
         else:
             raise ValueError(f"Unknown tuning method: {tuning_method}")
         
@@ -256,7 +257,7 @@ class AdvancedMlExecMixin:
         # Perform cross validation
         try:
             kfold = KFold(n_splits=k_folds, shuffle=True, random_state=random_state)
-            cv_scores = cross_val_score(model, X_train, y_train, cv=kfold, scoring=scoring, n_jobs=-1)
+            cv_scores = cross_val_score(model, X_train, y_train, cv=kfold, scoring=scoring, n_jobs=effective_n_jobs())
             
             # Train final model on all training data
             model.fit(X_train, y_train)
@@ -313,7 +314,7 @@ class AdvancedMlExecMixin:
         # Perform stratified cross validation
         try:
             skfold = StratifiedKFold(n_splits=k_folds, shuffle=True, random_state=random_state)
-            cv_scores = cross_val_score(model, X_train, y_train, cv=skfold, scoring=scoring, n_jobs=-1)
+            cv_scores = cross_val_score(model, X_train, y_train, cv=skfold, scoring=scoring, n_jobs=effective_n_jobs())
             
             # Train final model on all training data
             model.fit(X_train, y_train)
@@ -373,7 +374,7 @@ class AdvancedMlExecMixin:
         else:
             cv = KFold(n_splits=n_folds, shuffle=True, random_state=42)
         
-        scores = cross_val_score(model, X_train, y_train, cv=cv, scoring=scoring, n_jobs=-1)
+        scores = cross_val_score(model, X_train, y_train, cv=cv, scoring=scoring, n_jobs=effective_n_jobs())
         
         return NodeExecutionResult(
             outputs={
@@ -714,13 +715,13 @@ class AdvancedMlExecMixin:
             X_test_selected = pd.DataFrame(selector.transform(X_test), columns=X_test.columns[selector.get_support()])
         elif method == "rfe":
             from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-            base_estimator = RandomForestClassifier(n_estimators=50, random_state=42) if problem_type == "classification" else RandomForestRegressor(n_estimators=50, random_state=42)
+            base_estimator = RandomForestClassifier(n_estimators=50, random_state=42, n_jobs=effective_n_jobs()) if problem_type == "classification" else RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=effective_n_jobs())
             selector = RFE(estimator=base_estimator, n_features_to_select=min(k, X_train.shape[1]))
             X_train_selected = pd.DataFrame(selector.fit_transform(X_train, y_train), columns=X_train.columns[selector.get_support()])
             X_test_selected = pd.DataFrame(selector.transform(X_test), columns=X_test.columns[selector.get_support()])
         elif method == "selectfrommodel":
             from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-            base_estimator = RandomForestClassifier(n_estimators=50, random_state=42) if problem_type == "classification" else RandomForestRegressor(n_estimators=50, random_state=42)
+            base_estimator = RandomForestClassifier(n_estimators=50, random_state=42, n_jobs=effective_n_jobs()) if problem_type == "classification" else RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=effective_n_jobs())
             selector = SelectFromModel(base_estimator, max_features=k)
             X_train_selected = pd.DataFrame(selector.fit_transform(X_train, y_train), columns=X_train.columns[selector.get_support()])
             X_test_selected = pd.DataFrame(selector.transform(X_test), columns=X_test.columns[selector.get_support()])
@@ -1260,14 +1261,16 @@ class AdvancedMlExecMixin:
                 explainer = shap.TreeExplainer(model) if hasattr(model, 'tree_') or hasattr(model, 'estimators_') else shap.KernelExplainer(model.predict, X_sample)
             
             shap_values = explainer.shap_values(X_sample)
-            
-            # Handle multi-class case
-            # Handle multi-class: take class 1 for binary, or mean abs across classes
-            if isinstance(shap_values, list):
+
+            # Normalise to 2-D (samples × features) regardless of SHAP version/model type.
+            # Newer SHAP may return a 3-D ndarray (samples, features, classes).
+            if isinstance(shap_values, np.ndarray) and shap_values.ndim == 3:
+                shap_values = np.mean(np.abs(shap_values), axis=2)
+            elif isinstance(shap_values, list):
                 if len(shap_values) == 2:
-                    shap_values = shap_values[1]  # binary: positive class
+                    shap_values = shap_values[1]  # binary: use positive class
                 else:
-                    shap_values = np.mean(np.abs(np.array(shap_values)), axis=0)  # multi-class
+                    shap_values = np.mean(np.abs(np.array(shap_values)), axis=0)  # multiclass
 
             algorithm = model_input.get("algorithm", "Model")
             problem_type = model_input.get("problem_type", "classification")

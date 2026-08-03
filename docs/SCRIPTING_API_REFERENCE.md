@@ -1,4 +1,4 @@
-# FlowLabML — Scripting API Reference
+# Mielin — Scripting API Reference
 
 This document covers everything you need to write custom node scripts in The app's **Scripting Tab**. It explains the full `ml_app` SDK: the `@node` decorator, every UI control, all visualisation helpers, the pipeline builder API, and the variable/model store. Read it top to bottom once, then use it as a reference.
 
@@ -1811,6 +1811,37 @@ Use these `type_name` strings in `p.add_node(type_name, ...)` when building pipe
 | `create_column` | Create Column |
 | `derived_expression` | Derived Expression |
 | `extract` | Extract |
+
+#### Expression-driven filtering
+
+`filter_rows` and `select_columns` both accept the `expression` output from a
+`derived_expression` node. A connected expression takes priority over the
+node's fallback properties.
+
+Row Filter evaluates the expression once per row. Selected dataframe columns
+are available by name:
+
+```python
+age >= 18 and status == "active"
+```
+
+Column Select accepts either an explicit list:
+
+```python
+["age", "income", "country"]
+```
+
+or a predicate evaluated once per column:
+
+```python
+is_numeric and null_ratio < 0.2 and not starts_with(name, "id_")
+```
+
+Column predicates can use `name`, `dtype`, `position`, `is_numeric`,
+`is_categorical`, `is_text`, `is_boolean`, `is_datetime`, `n_unique`,
+`null_count`, `null_ratio`, and `columns`. The helpers `starts_with`,
+`ends_with`, `contains`, and `matches` are also available. Column Select
+continues to preserve the configured target column.
 
 ### Machine Learning Models
 

@@ -42,13 +42,40 @@ class DataframeOpsExecMixin:
             raise ValueError("Filter Rows requires dataframe input")
         
         df: pd.DataFrame = payload["data"].copy()
-        condition_expr = instance.properties.get("condition", "")
+        connected_expression = inputs.get("expression")
+        condition_expr = (
+            str(connected_expression).strip()
+            if connected_expression is not None
+            else instance.properties.get("condition", "").strip()
+        )
         filter_column = instance.properties.get("filter_column", "")
         filter_operator = instance.properties.get("filter_operator", "")
         filter_value = instance.properties.get("filter_value", "")
         
-        # Prefer simple filter if all components are provided
-        if filter_column and filter_operator and filter_value:
+        # A connected expression is the most explicit configuration, followed by
+        # the advanced property and then the simple column/operator/value controls.
+        if condition_expr:
+            try:
+                mask_values = []
+                for row_index, row in df.iterrows():
+                    try:
+                        result = self.expression_evaluator.evaluate(
+                            condition_expr,
+                            row.to_dict(),
+                        )
+                    except Exception as exc:
+                        raise ValueError(
+                            f"condition failed at row {row_index!r}: {exc}"
+                        ) from exc
+                    mask_values.append(bool(result))
+
+                mask = pd.Series(mask_values, index=df.index, dtype=bool)
+                filtered_df = df.loc[mask].copy()
+            except Exception as e:
+                raise ValueError(
+                    f"Error filtering rows with condition '{condition_expr}': {e}"
+                ) from e
+        elif filter_column and filter_operator and filter_value:
             try:
                 col = df[filter_column]
                 
@@ -101,22 +128,6 @@ class DataframeOpsExecMixin:
                 
             except Exception as e:
                 raise ValueError(f"Error filtering rows: {e}")
-        elif condition_expr and condition_expr.strip():
-            # Use expression evaluator for custom expressions
-            try:
-                def evaluate_row_condition(row: pd.Series) -> bool:
-                    row_dict = row.to_dict()
-                    variables = {**row_dict}
-                    try:
-                        result = self.expression_evaluator.evaluate(condition_expr, variables)
-                        return bool(result)
-                    except Exception:
-                        return False
-                
-                mask = df.apply(evaluate_row_condition, axis=1)
-                filtered_df = df[mask].copy()
-            except Exception as e:
-                raise ValueError(f"Error filtering rows with condition '{condition_expr}': {e}")
         else:
             raise ValueError("Filter Rows requires either filter components (column, operator, value) or a condition expression")
         
@@ -143,10 +154,25 @@ class DataframeOpsExecMixin:
         df: pd.DataFrame = payload["data"].copy()
         target_col = payload.get("target")
         columns_str = instance.properties.get("columns", "").strip()
+        connected_expression = inputs.get("expression")
         
-        # Parse columns - support both JSON array and comma-separated formats
-        columns = []
-        if columns_str:
+        if connected_expression is not None:
+            columns = self._resolve_column_selection_expression(
+                connected_expression,
+                df,
+            )
+            missing_columns = [col for col in columns if col not in df.columns]
+            if missing_columns:
+                raise ValueError(
+                    "Column Select expression returned columns that do not exist: "
+                    + ", ".join(map(str, missing_columns))
+                )
+            if not columns:
+                raise ValueError("Column Select expression did not match any columns")
+        else:
+            # Parse the legacy property as JSON or a comma-separated list.
+            columns = []
+        if connected_expression is None and columns_str:
             # Try JSON first
             if columns_str.startswith("["):
                 try:
@@ -159,7 +185,7 @@ class DataframeOpsExecMixin:
             if not columns:
                 columns = [col.strip() for col in columns_str.split(",") if col.strip()]
         
-        if not columns:
+        if connected_expression is None and not columns:
             # If no columns specified, return all columns
             selected_df = df.copy()
         else:
@@ -185,6 +211,105 @@ class DataframeOpsExecMixin:
                     "preprocessors": payload.get("preprocessors", []),
                 }
             }
+        )
+
+    def _resolve_column_selection_expression(
+        self,
+        expression_value: Any,
+        df: pd.DataFrame,
+    ) -> List[Any]:
+        """Resolve an explicit column list or a predicate evaluated per column."""
+        if isinstance(expression_value, (list, tuple, set, pd.Index, np.ndarray)):
+            return self._normalize_column_selection_result(expression_value, df)
+
+        expression = str(expression_value).strip()
+        if not expression:
+            raise ValueError("Column Select received an empty expression")
+
+        import ast
+
+        try:
+            tree = ast.parse(expression, mode="eval")
+        except SyntaxError as exc:
+            raise ValueError(f"Invalid Column Select expression: {exc}") from exc
+
+        names = {
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+        }
+        is_explicit_selection = isinstance(
+            tree.body,
+            (ast.List, ast.Tuple, ast.Set, ast.Constant, ast.Subscript),
+        ) or "columns" in names
+
+        if is_explicit_selection:
+            result = self.expression_evaluator.evaluate(
+                expression,
+                {"columns": list(df.columns)},
+            )
+            return self._normalize_column_selection_result(result, df)
+
+        selected = []
+        for position, column_name in enumerate(df.columns):
+            series = df[column_name]
+            dtype = series.dtype
+            context = {
+                "columns": list(df.columns),
+                "name": column_name,
+                "dtype": str(dtype),
+                "position": position,
+                "is_numeric": bool(pd.api.types.is_numeric_dtype(dtype)),
+                "is_categorical": bool(
+                    isinstance(dtype, pd.CategoricalDtype)
+                    or pd.api.types.is_object_dtype(dtype)
+                ),
+                "is_text": bool(
+                    pd.api.types.is_string_dtype(dtype)
+                    or pd.api.types.is_object_dtype(dtype)
+                ),
+                "is_boolean": bool(pd.api.types.is_bool_dtype(dtype)),
+                "is_datetime": bool(pd.api.types.is_datetime64_any_dtype(dtype)),
+                "n_unique": int(series.nunique(dropna=True)),
+                "null_count": int(series.isna().sum()),
+                "null_ratio": float(series.isna().mean()),
+            }
+            try:
+                keep = self.expression_evaluator.evaluate(expression, context)
+            except Exception as exc:
+                raise ValueError(
+                    f"Column Select expression failed for column "
+                    f"{column_name!r}: {exc}"
+                ) from exc
+            if bool(keep):
+                selected.append(column_name)
+
+        return selected
+
+    @staticmethod
+    def _normalize_column_selection_result(
+        result: Any,
+        df: pd.DataFrame,
+    ) -> List[Any]:
+        """Convert expression output into an ordered list of column names."""
+        if isinstance(result, str):
+            return [result]
+        if isinstance(result, (pd.Series, np.ndarray, list, tuple, set, pd.Index)):
+            values = list(result)
+            if values and all(isinstance(value, (bool, np.bool_)) for value in values):
+                if len(values) != len(df.columns):
+                    raise ValueError(
+                        "Boolean column mask length must match the dataframe column count"
+                    )
+                return [
+                    column
+                    for column, keep in zip(df.columns, values)
+                    if bool(keep)
+                ]
+            return values
+        raise ValueError(
+            "Column Select expression must return a column name, a list of "
+            "column names, a boolean mask, or a boolean metadata predicate"
         )
 
     def _exec_drop_columns(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
@@ -477,6 +602,7 @@ class DataframeOpsExecMixin:
         allowed_names = set(columns)
         allowed_names.update(ExpressionEvaluator.SAFE_BUILTINS.keys())
         allowed_names.update(ExpressionEvaluator.ALLOWED_ROW_FUNCTIONS)
+        allowed_names.update(ExpressionEvaluator.COLUMN_CONTEXT_NAMES)
 
         invalid_vars = used_variables - allowed_names
         if invalid_vars:

@@ -23,7 +23,7 @@ def node(
     outputs: Optional[List[Dict[str, Any]]] = None,
 ) -> Callable:
     """
-    Decorator that marks a function as a custom FlowLabML node.
+    Decorator that marks a function as a custom Mielin node.
 
     Parameters
     ----------

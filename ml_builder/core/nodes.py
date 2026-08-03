@@ -2,7 +2,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from importlib.util import find_spec
 from typing import Dict, List, Optional, Tuple
+
+
+def _package_available(name: str) -> bool:
+    """Check whether a package is installed WITHOUT importing it.
+
+    Actually importing heavy optional packages (shap pulls in torch) costs
+    multiple seconds and build_default_registry runs during window startup.
+    """
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 class PortDirection(Enum):
@@ -368,6 +381,42 @@ def build_default_registry() -> NodeRegistry:
             outputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
                 PortSpec("statistics", "any", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="correlation_analysis",
+            display_name="Correlation Analysis",
+            category="Analysis",
+            inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
+            outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+                PortSpec("correlations", "any", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="distribution_analysis",
+            display_name="Distribution Analysis",
+            category="Analysis",
+            inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
+            outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+                PortSpec("distributions", "any", PortDirection.OUTPUT),
+            ],
+        )
+    )
+    registry.register(
+        NodeDefinition(
+            type_name="relationship_test",
+            display_name="Relationship Test",
+            category="Analysis",
+            inputs=[PortSpec("dataframe", "dataframe", PortDirection.INPUT)],
+            outputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
+                PortSpec("test_result", "any", PortDirection.OUTPUT),
             ],
         )
     )
@@ -904,6 +953,8 @@ def build_default_registry() -> NodeRegistry:
             category="Processing",
             inputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.INPUT),
+                # Optional condition supplied by an Expression node.
+                PortSpec("expression", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
@@ -954,6 +1005,8 @@ def build_default_registry() -> NodeRegistry:
             category="Processing",
             inputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.INPUT),
+                # Optional list or column-metadata predicate supplied by an Expression node.
+                PortSpec("expression", "any", PortDirection.INPUT),
             ],
             outputs=[
                 PortSpec("dataframe", "dataframe", PortDirection.OUTPUT),
@@ -1327,55 +1380,64 @@ def build_default_registry() -> NodeRegistry:
         )
     )
     
-    # LightGBM
-    registry.register(
-        NodeDefinition(
-            type_name="lightgbm",
-            display_name="LightGBM",
-            category="Models",
-            inputs=[
-                PortSpec("train", "dataframe", PortDirection.INPUT),
-                PortSpec("test", "dataframe", PortDirection.INPUT),
-                PortSpec("parameters", "any", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("model", "model", PortDirection.OUTPUT),
-            ],
+    # LightGBM — only register if the package is available
+    _has_lightgbm = _package_available("lightgbm")
+
+    if _has_lightgbm:
+        registry.register(
+            NodeDefinition(
+                type_name="lightgbm",
+                display_name="LightGBM",
+                category="Models",
+                inputs=[
+                    PortSpec("train", "dataframe", PortDirection.INPUT),
+                    PortSpec("test", "dataframe", PortDirection.INPUT),
+                    PortSpec("parameters", "any", PortDirection.INPUT),
+                ],
+                outputs=[
+                    PortSpec("model", "model", PortDirection.OUTPUT),
+                ],
+            )
         )
-    )
-    
-    # CatBoost
-    registry.register(
-        NodeDefinition(
-            type_name="catboost",
-            display_name="CatBoost",
-            category="Models",
-            inputs=[
-                PortSpec("train", "dataframe", PortDirection.INPUT),
-                PortSpec("test", "dataframe", PortDirection.INPUT),
-                PortSpec("parameters", "any", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("model", "model", PortDirection.OUTPUT),
-            ],
+
+    # CatBoost — only register if the package is available
+    _has_catboost = _package_available("catboost")
+
+    if _has_catboost:
+        registry.register(
+            NodeDefinition(
+                type_name="catboost",
+                display_name="CatBoost",
+                category="Models",
+                inputs=[
+                    PortSpec("train", "dataframe", PortDirection.INPUT),
+                    PortSpec("test", "dataframe", PortDirection.INPUT),
+                    PortSpec("parameters", "any", PortDirection.INPUT),
+                ],
+                outputs=[
+                    PortSpec("model", "model", PortDirection.OUTPUT),
+                ],
+            )
         )
-    )
-    
-    # SHAP Explainer
-    registry.register(
-        NodeDefinition(
-            type_name="shap_explainer",
-            display_name="SHAP Analysis",
-            category="Visualization",
-            inputs=[
-                PortSpec("model", "model", PortDirection.INPUT),
-                PortSpec("dataframe", "dataframe", PortDirection.INPUT),
-            ],
-            outputs=[
-                PortSpec("graph_output", "graph", PortDirection.OUTPUT),
-            ],
+
+    # SHAP Explainer — only register if the package is available
+    _has_shap = _package_available("shap")
+
+    if _has_shap:
+        registry.register(
+            NodeDefinition(
+                type_name="shap_explainer",
+                display_name="SHAP Analysis",
+                category="Visualization",
+                inputs=[
+                    PortSpec("model", "model", PortDirection.INPUT),
+                    PortSpec("dataframe", "dataframe", PortDirection.INPUT),
+                ],
+                outputs=[
+                    PortSpec("graph_output", "graph", PortDirection.OUTPUT),
+                ],
+            )
         )
-    )
     
     # Testing category nodes
     registry.register(
@@ -1459,9 +1521,11 @@ def build_sandbox_registry() -> NodeRegistry:
             type_name="saved_model_ref",
             display_name="Model Artifact",
             category="Models",
-            inputs=[],
+            inputs=[
+                PortSpec("dataframe", "dataframe", PortDirection.INPUT),
+            ],
             outputs=[
-                PortSpec("model", "model", PortDirection.OUTPUT),
+                PortSpec("predictions", "predictions", PortDirection.OUTPUT),
             ],
         )
     )

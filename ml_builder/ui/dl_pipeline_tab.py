@@ -538,7 +538,10 @@ class DLPipelineTab(QWidget):
 
         node = self.node_scene.graph_model.nodes.get(node_id)
         if node and success and hasattr(self.executor, "_current_port_values"):
-            if node.definition.type_name in ("console", "log", "inspect", "statistics", "data_profiler"):
+            if node.definition.type_name in (
+                "console", "log", "inspect", "statistics", "correlation_analysis",
+                "distribution_analysis", "relationship_test", "data_profiler",
+            ):
                 console_key = (node_id, "console_output")
                 console_output = self.executor._current_port_values.get(console_key)
                 if console_output:

@@ -1,5 +1,5 @@
 """
-ml_app  —  FlowLabML user scripting library
+ml_app  —  Mielin user scripting library
 ====================================================
 Users import from this package inside their custom node scripts.
 

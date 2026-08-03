@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from .config_manager import default_config_dir
+
 
 class Severity(Enum):
     """Severity levels for findings."""
@@ -800,9 +802,7 @@ class DataProfiler:
     def _load_rules(self, rules_path: Optional[Path] = None) -> Dict[str, Any]:
         """Load rules from JSON file or use defaults."""
         if rules_path is None:
-            # Try to find in config directory
-            config_dir = Path.home() / ".ml_node_app"
-            rules_path = config_dir / "profiler_rules.json"
+            rules_path = default_config_dir() / "profiler_rules.json"
         
         if rules_path.exists():
             try:

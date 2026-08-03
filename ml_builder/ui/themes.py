@@ -1,5 +1,5 @@
 """
-Theme system for FlowLabML — VS Code-inspired themes.
+Theme system for Mielin — VS Code-inspired themes.
 """
 
 from dataclasses import dataclass
@@ -579,6 +579,16 @@ QTableWidget, QTableView {{
 }}
 
 /* Scrollbars */
+QAbstractScrollArea::corner {{
+    background-color: {colors.background_primary};
+    border: none;
+}}
+
+QScrollArea,
+QScrollArea > QWidget > QWidget {{
+    background-color: {colors.background_primary};
+}}
+
 QScrollBar:vertical {{
     background-color: transparent;
     width: 10px;

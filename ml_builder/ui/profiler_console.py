@@ -31,6 +31,9 @@ NODE_COLORS: Dict[str, Dict[str, str]] = {
     "log":            {"bg": "#1c1710", "accent": "#d19a66", "text": "#d4c4a8"},
     "inspect":        {"bg": "#0e1c19", "accent": "#4ec9b0", "text": "#a8d8cf"},
     "statistics":     {"bg": "#180f1a", "accent": "#c586c0", "text": "#d4b8d4"},
+    "correlation_analysis": {"bg": "#111a22", "accent": "#56b6c2", "text": "#b8dfe3"},
+    "distribution_analysis": {"bg": "#181329", "accent": "#a78bfa", "text": "#d8ccff"},
+    "relationship_test": {"bg": "#1b1710", "accent": "#e5c07b", "text": "#e8d7ad"},
     "data_profiler":  {"bg": "#1c1209", "accent": "#ce9178", "text": "#d4bca8"},
     "pipeline_error":  {"bg": "#1e0808", "accent": "#f48771", "text": "#f48771"},
     "pipeline_warning":{"bg": "#1c1400", "accent": "#d4a017", "text": "#ffd580"},
@@ -125,6 +128,12 @@ class ProfilerConsole(QWidget):
 
     def _detect_node_type(self, text: str) -> str:
         t = text.lower()
+        if "correlation analysis" in t:
+            return "correlation_analysis"
+        if "distribution analysis" in t:
+            return "distribution_analysis"
+        if "relationship test" in t:
+            return "relationship_test"
         if "[statistics]" in t or "statistics" in t:
             return "statistics"
         if "[log]" in t or any(f"[{lv}]" in text for lv in ("DEBUG", "INFO", "WARNING", "ERROR")):

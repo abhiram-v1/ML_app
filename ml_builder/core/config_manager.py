@@ -6,6 +6,26 @@ from typing import Any, Dict, Optional
 _global_config_manager: Optional["ConfigManager"] = None
 
 
+def _windows_data_dir(environment_variable: str, fallback: str) -> Path:
+    value = os.environ.get(environment_variable)
+    return Path(value) if value else Path.home() / fallback
+
+
+def default_config_dir() -> Path:
+    configured = os.environ.get("ML_BUILDER_CONFIG_DIR")
+    return Path(configured) if configured else _windows_data_dir("APPDATA", "AppData/Roaming") / "Mielin"
+
+
+def default_data_dir() -> Path:
+    configured = os.environ.get("ML_BUILDER_DATA_DIR")
+    return Path(configured) if configured else _windows_data_dir("LOCALAPPDATA", "AppData/Local") / "Mielin" / "Data"
+
+
+def default_cache_dir() -> Path:
+    configured = os.environ.get("ML_BUILDER_CACHE_DIR")
+    return Path(configured) if configured else _windows_data_dir("LOCALAPPDATA", "AppData/Local") / "Mielin" / "Cache"
+
+
 def set_global_config_manager(cm: "ConfigManager") -> None:
     """Set the app-wide config manager (called from MainWindow)."""
     global _global_config_manager
@@ -19,8 +39,15 @@ def get_global_config_manager() -> Optional["ConfigManager"]:
 
 class ConfigManager:
     def __init__(self) -> None:
-        self.config_dir = Path.home() / ".ml_node_app"
+        self.config_dir = default_config_dir()
         self.config_file = self.config_dir / "config.json"
+        self.data_dir = default_data_dir()
+        self.cache_dir = default_cache_dir()
+        
+        # Ensure directories exist
+        for d in [self.config_dir, self.data_dir, self.cache_dir]:
+            d.mkdir(parents=True, exist_ok=True)
+            
         self._config: Dict[str, Any] = {}
         self._last_compute_device: Optional[str] = None  # runtime only; not persisted
         self._load_config()
@@ -98,6 +125,18 @@ class ConfigManager:
         self._config["autosave_interval"] = max(30, min(3600, interval))  # Clamp between 30s and 1h
         self._save_config()
     
+    def get_recent_nodes(self) -> list:
+        """Get recently used node type names, most recent first."""
+        recents = self._config.get("recent_nodes", [])
+        return list(recents) if isinstance(recents, list) else []
+
+    def add_recent_node(self, type_name: str, max_items: int = 8) -> None:
+        """Record a node type as recently used (for the palette's Recent section)."""
+        recents = [t for t in self.get_recent_nodes() if t != type_name]
+        recents.insert(0, type_name)
+        self._config["recent_nodes"] = recents[:max_items]
+        self._save_config()
+
     def get_theme(self) -> str:
         """Get the current theme name."""
         return self._config.get("theme", "dark")

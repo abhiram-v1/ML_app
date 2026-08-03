@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from sklearn.ensemble import AdaBoostClassifier, GradientBoostingClassifier, GradientBoostingRegressor, RandomForestClassifier
+from ..cpu_utils import effective_n_jobs
 from ..nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, NodeStatus, PortDirection
 from sklearn.linear_model import LogisticRegression, LinearRegression, SGDRegressor, Ridge, Lasso, ElasticNet
 from sklearn.preprocessing import PolynomialFeatures, StandardScaler
@@ -105,12 +106,14 @@ class ClassicMlExecMixin:
                     n_estimators=n_estimators,
                     max_depth=None if max_depth in (None, "", "None") else int(max_depth),
                     random_state=random_state,
+                    n_jobs=effective_n_jobs(),
                 )
             else:
                 model = RandomForestClassifier(
                     n_estimators=n_estimators,
                     max_depth=None if max_depth in (None, "", "None") else int(max_depth),
                     random_state=random_state,
+                    n_jobs=effective_n_jobs(),
                 )
             model.fit(X_train, y_train)
             predictions = model.predict(X_test)
@@ -508,9 +511,9 @@ class ClassicMlExecMixin:
             predictions = self._convert_to_cpu(predictions_gpu)
         else:
             if problem_type == "regression":
-                model = KNeighborsRegressor(n_neighbors=n_neighbors, weights=weights)
+                model = KNeighborsRegressor(n_neighbors=n_neighbors, weights=weights, n_jobs=effective_n_jobs())
             else:
-                model = KNeighborsClassifier(n_neighbors=n_neighbors, weights=weights)
+                model = KNeighborsClassifier(n_neighbors=n_neighbors, weights=weights, n_jobs=effective_n_jobs())
             
             model.fit(train_payload["X"], train_payload["y"])
             predictions = model.predict(test_payload["X"])

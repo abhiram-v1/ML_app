@@ -1,6 +1,6 @@
 """
-Inline settings panel for FlowLabML.
-Redesigned with modern card-based UI matching the FlowLabML dark theme.
+Inline settings panel for Mielin.
+Redesigned with modern card-based UI matching the Mielin dark theme.
 """
 
 from __future__ import annotations
@@ -446,7 +446,7 @@ class SettingsPanel(QWidget):
         info_grid.setColumnMinimumWidth(0, 120)
 
         rows = [
-            ("Application:", f"FlowLabML  v{_APP_VERSION}"),
+            ("Application:", f"Mielin  v{_APP_VERSION}"),
             ("Runtime:",     py_ver),
             ("Framework:",   f"PySide6  {_pyside_version}"),
             ("Platform:",    platform_str),

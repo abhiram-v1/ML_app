@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections import deque
 from typing import Deque, List, Optional, Tuple
 
@@ -44,16 +45,20 @@ def _shutdown_nvml() -> None:
 def _sample_gpu_vram(pid: int) -> float:
     """Per-process GPU VRAM in MB. Uses PyTorch's CUDA memory API (reliable on Windows).
     Falls back to NVML per-process if torch unavailable, then device-wide as last resort."""
-    # Primary: PyTorch CUDA memory (accurate per-process, works on Windows)
-    try:
-        import torch
-        if torch.cuda.is_available():
-            # memory_allocated = actual tensor memory used by this process
-            allocated = torch.cuda.memory_allocated()
-            if allocated > 0:
-                return allocated / (1024 * 1024)
-    except Exception:
-        pass
+    # Primary: PyTorch CUDA memory (accurate per-process, works on Windows).
+    # Only consult torch if it is already loaded — importing it here would
+    # block the GUI thread for seconds on the first timer tick, and a process
+    # that never imported torch cannot have torch-allocated VRAM anyway.
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                # memory_allocated = actual tensor memory used by this process
+                allocated = torch.cuda.memory_allocated()
+                if allocated > 0:
+                    return allocated / (1024 * 1024)
+        except Exception:
+            pass
 
     # Fallback 1: NVML per-process (works on Linux, usually 0 on Windows WDDM)
     if _init_nvml():

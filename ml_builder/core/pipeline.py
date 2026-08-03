@@ -77,19 +77,14 @@ from .expression_evaluator import ExpressionEvaluator
 from .data_profiler import DataProfiler, ProfilerFindings
 from .model_store import ModelStore
 
-# Try to import scipy for smoothing and transformations
+# scipy is imported lazily at the few call sites that need it: importing
+# scipy.signal/scipy.stats here costs ~0.8 s of app startup, and most
+# sessions never run the smoothing/winsorize nodes that use them.
 try:
-    from scipy.signal import savgol_filter
-    from scipy.ndimage import gaussian_filter1d
-    from scipy.stats import boxcox
-    from scipy.stats import mstats
-    SCIPY_AVAILABLE = True
-except ImportError:
+    from importlib.util import find_spec as _find_spec
+    SCIPY_AVAILABLE = _find_spec("scipy") is not None
+except (ImportError, ValueError):
     SCIPY_AVAILABLE = False
-    savgol_filter = None
-    gaussian_filter1d = None
-    boxcox = None
-    mstats = None
 
 # Try to import GPU libraries
 if is_cuml_available():
@@ -189,43 +184,82 @@ class GraphModel:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], registry) -> GraphModel:
-        """Create graph from dictionary."""
+        """Create graph from dictionary with structural validation.
+
+        Unknown node types are skipped with a warning.
+        Connections whose endpoints reference missing nodes are pruned so that
+        they cannot produce misleading cycle-detection errors later.
+        Duplicate node IDs are deduplicated (last-write wins).
+        """
+        import logging
+        _log = logging.getLogger(__name__)
+
         model = cls()
-        
-        # Load nodes
+        seen_ids: set = set()
+
+        # --- Nodes ---
+        unknown_types: list = []
         for node_data in data.get("nodes", []):
-            type_name = node_data["type_name"]
+            node_id = node_data.get("node_id")
+            type_name = node_data.get("type_name", "")
+            if not node_id:
+                _log.warning("Skipping node with missing node_id (type=%s)", type_name)
+                continue
+            if node_id in seen_ids:
+                _log.warning("Duplicate node_id '%s' — keeping last definition", node_id)
+                # Remove the earlier instance before re-adding
+                model.nodes.pop(node_id, None)
+            seen_ids.add(node_id)
             definition = registry.get(type_name)
-            if definition:
-                instance = NodeInstance(
-                    node_id=node_data["node_id"],
-                    definition=definition,
-                    properties=node_data.get("properties", {}),
-                    position=tuple(node_data.get("position", (0, 0))),
-                )
-                model.add_node(instance)
-                
-        # Load connections
+            if definition is None:
+                unknown_types.append(type_name)
+                _log.warning("Unknown node type '%s' (node_id=%s) — skipped", type_name, node_id)
+                continue
+            instance = NodeInstance(
+                node_id=node_id,
+                definition=definition,
+                properties=node_data.get("properties", {}),
+                position=tuple(node_data.get("position", (0, 0))),
+            )
+            model.add_node(instance)
+
+        if unknown_types:
+            unique_unknown = sorted(set(unknown_types))
+            _log.warning(
+                "Graph loaded with %d unresolvable node type(s): %s. "
+                "Connected edges were pruned.",
+                len(unique_unknown), unique_unknown,
+            )
+
+        # --- Connections (prune dangling endpoints) ---
+        valid_ids = set(model.nodes.keys())
+        pruned = 0
         for conn_data in data.get("connections", []):
+            src, tgt = conn_data.get("source_node"), conn_data.get("target_node")
+            if src not in valid_ids or tgt not in valid_ids:
+                pruned += 1
+                continue
             conn = Connection(
-                source_node=conn_data["source_node"],
+                source_node=src,
                 source_port=conn_data["source_port"],
-                target_node=conn_data["target_node"],
+                target_node=tgt,
                 target_port=conn_data["target_port"],
-                joints=conn_data.get("joints", [])  # Load joints if present
+                joints=conn_data.get("joints", []),
             )
             model.add_connection(conn)
-            
-        # Load comment boxes
+        if pruned:
+            _log.warning("Pruned %d connection(s) referencing missing nodes.", pruned)
+
+        # --- Comment boxes ---
         for comment_data in data.get("comment_boxes", []):
             model.add_comment_box(
                 comment_id=comment_data["comment_id"],
                 name=comment_data["name"],
                 color=comment_data["color"],
                 position=tuple(comment_data["position"]),
-                node_ids=comment_data.get("node_ids", [])
+                node_ids=comment_data.get("node_ids", []),
             )
-            
+
         return model
 
 
@@ -252,10 +286,11 @@ from .executors.visualization_exec import VisualizationExecMixin
 from .executors.dataframe_ops_exec import DataframeOpsExecMixin
 from .executors.control_flow_exec import ControlFlowExecMixin
 from .executors.io_exec import IoExecMixin
+from .executors.statistics_exec import StatisticsExecMixin
 
 
 
-class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMixin, DlExecMixin, AdvancedMlExecMixin, VisualizationExecMixin, DataframeOpsExecMixin, ControlFlowExecMixin, IoExecMixin):
+class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMixin, DlExecMixin, AdvancedMlExecMixin, VisualizationExecMixin, DataframeOpsExecMixin, ControlFlowExecMixin, IoExecMixin, StatisticsExecMixin):
     """Simplified executor that understands a handful of node types."""
 
     def __init__(self, datasets: DatasetManager, registry: NodeRegistry, graph_manager: Optional[GraphManager] = None, model_store: Optional[ModelStore] = None) -> None:
@@ -414,6 +449,9 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         execs["log"] = lambda inst, inputs, graph: self._exec_log(inst, inputs)
         execs["inspect"] = lambda inst, inputs, graph: self._exec_inspect(inst, inputs)
         execs["statistics"] = lambda inst, inputs, graph: self._exec_statistics(inst, inputs)
+        execs["correlation_analysis"] = lambda inst, inputs, graph: self._exec_correlation_analysis(inst, inputs)
+        execs["distribution_analysis"] = lambda inst, inputs, graph: self._exec_distribution_analysis(inst, inputs)
+        execs["relationship_test"] = lambda inst, inputs, graph: self._exec_relationship_test(inst, inputs)
         execs["breakpoint"] = lambda inst, inputs, graph: self._exec_breakpoint(inst, inputs)
         execs["extract"] = lambda inst, inputs, graph: self._exec_extract(inst, inputs)
         self._executors = execs
@@ -530,20 +568,24 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         self._current_port_values = port_values
         self._current_graph = graph
         
-        skipped_nodes = set()
+        skipped_nodes: set = set()
+        # (node_id, port_name) pairs for outputs that were NOT produced — used to
+        # propagate branch inactivity without skipping the branch node itself.
+        inactive_ports: set = set()
         total_nodes = len(ordered_nodes)
         for i, node_id in enumerate(ordered_nodes):
             instance = graph.nodes[node_id]
-            
+
             # Check if node is paused using proper state-driven property
             is_paused = instance.is_paused
-            
-            # Check if any input source was skipped (dependency propagation)
+
+            # Check if any input source was skipped or came from an inactive port
             input_skipped = False
             if not is_paused:
                 for connection in graph.connections:
                     if connection.target_node == node_id:
-                        if connection.source_node in skipped_nodes:
+                        src_key = (connection.source_node, connection.source_port)
+                        if connection.source_node in skipped_nodes or src_key in inactive_ports:
                             input_skipped = True
                             break
             
@@ -591,6 +633,13 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 # Store outputs in port_values FIRST (before checking pause)
                 for port_name, value in result.outputs.items():
                     port_values[(node_id, port_name)] = value
+
+                # Mark output ports that were NOT produced as inactive so
+                # downstream-only nodes (e.g. the inactive branch arm) are skipped.
+                produced = set(result.outputs.keys())
+                for out_spec in instance.definition.outputs:
+                    if out_spec.name not in produced:
+                        inactive_ports.add((node_id, out_spec.name))
                 
                 # Check if breakpoint paused execution
                 if instance.definition.type_name == "breakpoint" and self._paused:
@@ -610,7 +659,10 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                     return ExecutionOutcome(False, "Pipeline paused at breakpoint")
                     
                 # Store console output in node properties for UI display
-                if instance.definition.type_name in ("console", "log", "inspect", "statistics", "extract") and "console_output" in result.outputs:
+                if instance.definition.type_name in (
+                    "console", "log", "inspect", "statistics", "correlation_analysis",
+                    "distribution_analysis", "relationship_test", "extract",
+                ) and "console_output" in result.outputs:
                     instance.properties["_console_output"] = result.outputs["console_output"]
                     
                 if node_finish_callback:
@@ -1446,8 +1498,9 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 if std_val > 0:
                     bounds[col] = (mean_val - threshold * std_val, mean_val + threshold * std_val)
             elif strategy == "winsorize":
-                if not SCIPY_AVAILABLE or mstats is None:
+                if not SCIPY_AVAILABLE:
                     continue
+                from scipy.stats import mstats
                 limits = float(instance.properties.get("winsorize_limit", "0.05"))
                 w = mstats.winsorize(values, limits=[limits, limits])
                 bounds[col] = (float(np.min(w)), float(np.max(w)))
@@ -1864,7 +1917,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 return smoothed
             
             elif smoothing_method == "savgol":
-                if not SCIPY_AVAILABLE or savgol_filter is None:
+                if not SCIPY_AVAILABLE:
                     # Fallback to moving average if scipy not available
                     window = int(properties.get("smoothing_window", "5"))
                     window = max(3, min(window, len(data) // 2))
@@ -1884,10 +1937,11 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                     window -= 1
                 if window < 3:
                     return data
+                from scipy.signal import savgol_filter
                 return savgol_filter(data, window, polyorder)
             
             elif smoothing_method == "gaussian":
-                if not SCIPY_AVAILABLE or gaussian_filter1d is None:
+                if not SCIPY_AVAILABLE:
                     # Fallback to moving average if scipy not available
                     window = int(properties.get("smoothing_window", "5"))
                     window = max(3, min(window, len(data) // 2))
@@ -1897,6 +1951,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 
                 sigma = float(properties.get("smoothing_sigma", "1.0"))
                 sigma = max(0.1, min(10.0, sigma))
+                from scipy.ndimage import gaussian_filter1d
                 return gaussian_filter1d(data, sigma=sigma)
             
             elif smoothing_method == "custom":
@@ -3054,7 +3109,6 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         elif model_type == "linear_regression":
             return {
                 "fit_intercept": [True, False],
-                "normalize": [True, False],
             }
         elif model_type == "gradient_boosting":
             return {
@@ -3076,16 +3130,6 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         elif model_type == "naive_bayes":
             return {
                 "var_smoothing": [1e-9, 1e-8, 1e-7, 1e-6],
-            }
-        elif model_type == "linear_regression":
-            # Return hyperparameters for linear regression (including polynomial case)
-            return {
-                "degree": [1, 2, 3, 4],
-                "solver": ["normal", "sgd"],
-                "regularization": ["none", "l1", "l2", "elasticnet"],
-                "alpha": [0.01, 0.1, 1.0, 10.0],
-                "l1_ratio": [0.1, 0.3, 0.5, 0.7, 0.9],
-                "fit_intercept": [True, False],
             }
         elif model_type == "kmeans":
             return {

@@ -38,7 +38,7 @@ class PipelineCodeGenerator:
         # Combine all sections
         code = f'''"""
 Generated Pipeline Code
-This code was automatically generated from the FlowLabML pipeline.
+This code was automatically generated from the Mielin pipeline.
 You can modify and use this code independently.
 """
 
@@ -521,7 +521,7 @@ if __name__ == "__main__":
         """Generate empty template when no nodes exist."""
         return '''"""
 Generated Pipeline Code
-This code was automatically generated from the FlowLabML pipeline.
+This code was automatically generated from the Mielin pipeline.
 """
 
 import pandas as pd

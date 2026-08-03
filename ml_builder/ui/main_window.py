@@ -8,202 +8,301 @@ import pandas as pd
 import numpy as np
 
 from PySide6.QtCore import QPoint, QPointF, Qt, QTimer, QSize, QRect, Signal
-from PySide6.QtGui import QAction, QIcon, QPainter, QPen, QColor, QBrush
+from PySide6.QtGui import QAction, QIcon, QPainter, QPen, QColor, QBrush, QLinearGradient, QFont
 from pathlib import Path
 from PySide6.QtWidgets import QApplication, QDockWidget, QFrame, QInputDialog, QMainWindow, QMessageBox, QMenu, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTabBar, QVBoxLayout, QWidget, QFileDialog, QStatusBar, QLabel, QPushButton, QDialog, QHBoxLayout, QProgressBar, QListWidget, QListWidgetItem, QTextEdit
 from PySide6.QtCore import QThreadPool
 
 
 class CustomTabBar(QTabBar):
-    """Custom tab bar with visible close buttons that match the app's dark theme."""
+    """Full QPainter tab bar — no reliance on QStyle for tab rendering.
 
-    tabContextMenuRequested = Signal(int, QPoint)  # tab index, global position
+    Design language:
+    - Active tab: solid background_primary fill, 2 px accent top-border, accent-tinted glow strip
+    - Inactive tab: background_secondary fill, muted text, right separator line
+    - Hover: background_hover fill with text_secondary colour
+    - Close button: drawn as a thin × glyph, turns red on hover
+    - 36 px fixed height, variable width, 12 px horizontal padding
+    """
+
+    tabContextMenuRequested = Signal(int, QPoint)
+
+    # geometry constants
+    _H = 36              # tab bar height
+    _PAD_X = 14          # text left/right padding
+    _CLOSE_W = 14        # close button bounding square
+    _CLOSE_PAD = 6       # gap between text and close button
+    _ACCENT_H = 2        # top accent line thickness
+    _RADIUS = 4          # tab corner radius (top corners only)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._close_button_size = 14
-        self._close_button_padding = 6
-        self._hovered_close_btn = -1  # Index of tab whose close button is hovered
-        self._closable_tabs = set()  # Set of indices that should show close buttons
+        self._closable: set[int] = set()
+        self._hover_close: int = -1     # tab index whose × is hovered
+        self._hover_tab: int = -1       # tab index whose body is hovered
         self.setMouseTracking(True)
+        self.setDrawBase(False)         # suppress Qt's default baseline
+        self.setExpanding(False)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu_requested)
-    
-    def set_tab_closable(self, index: int, closable: bool):
-        """Set whether a specific tab should show its close button."""
-        changed = (index in self._closable_tabs) != closable
+
+        # Colour slots populated by apply_theme()
+        self._c_active_bg   = QColor("#1e1e1e")
+        self._c_inactive_bg = QColor("#252526")
+        self._c_hover_bg    = QColor("#3e3e42")
+        self._c_accent      = QColor("#4ec9b0")
+        self._c_text_active = QColor("#e0e0e0")
+        self._c_text_muted  = QColor("#6e6e6e")
+        self._c_text_hover  = QColor("#cccccc")
+        self._c_separator   = QColor("#3e3e42")
+        self._c_bar_bg      = QColor("#252526")
+
+    # ── public API ────────────────────────────────────────────────────────────
+
+    def apply_theme(self, colors) -> None:
+        self._c_active_bg   = QColor(colors.background_primary)
+        self._c_inactive_bg = QColor(colors.background_secondary)
+        self._c_hover_bg    = QColor(colors.background_hover)
+        self._c_accent      = QColor(colors.accent_primary)
+        self._c_text_active = QColor(colors.text_primary)
+        self._c_text_muted  = QColor(colors.text_disabled)
+        self._c_text_hover  = QColor(colors.text_secondary)
+        self._c_separator   = QColor(colors.border_light)
+        self._c_bar_bg      = QColor(colors.background_secondary)
+        self.update()
+
+    def set_tab_closable(self, index: int, closable: bool) -> None:
+        changed = (index in self._closable) != closable
         if closable:
-            self._closable_tabs.add(index)
+            self._closable.add(index)
         else:
-            self._closable_tabs.discard(index)
+            self._closable.discard(index)
         if changed:
-            self.updateGeometry()   # tab width depends on closable state
+            self.updateGeometry()
             self.update()
-    
-    def _get_close_button_rect(self, index: int) -> QRect:
-        """Get the rectangle for the close button of a tab."""
-        tab_rect = self.tabRect(index)
-        btn_size = self._close_button_size
-        # Position close button on the right side of the tab, vertically centered
-        x = tab_rect.right() - btn_size - self._close_button_padding
-        y = tab_rect.top() + (tab_rect.height() - btn_size) // 2
-        return QRect(x, y, btn_size, btn_size)
-    
+
+    # ── size hints ────────────────────────────────────────────────────────────
+
     def tabSizeHint(self, index: int) -> QSize:
-        """Override to add space for close button."""
-        size = super().tabSizeHint(index)
-        # Add extra width for close button if tab is closable
-        if index in self._closable_tabs:
-            size.setWidth(size.width() + self._close_button_size + self._close_button_padding)
-        return size
-    
-    def paintEvent(self, event):
-        """Custom paint to draw close buttons with X icons."""
-        super().paintEvent(event)
-        
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        
+        fm = self.fontMetrics()
+        text_w = fm.horizontalAdvance(self.tabText(index))
+        w = self._PAD_X * 2 + text_w
+        if index in self._closable:
+            w += self._CLOSE_PAD + self._CLOSE_W
+        return QSize(max(w, 90), self._H)
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        return self.tabSizeHint(index)
+
+    def sizeHint(self) -> QSize:
+        total_w = sum(self.tabRect(i).width() for i in range(self.count()))
+        return QSize(total_w, self._H)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, self._H)
+
+    # ── geometry helpers ──────────────────────────────────────────────────────
+
+    def _close_rect(self, index: int) -> QRect:
+        tr = self.tabRect(index)
+        x = tr.right() - self._CLOSE_PAD - self._CLOSE_W
+        y = tr.top() + (tr.height() - self._CLOSE_W) // 2
+        return QRect(x, y, self._CLOSE_W, self._CLOSE_W)
+
+    def _text_rect(self, index: int) -> QRect:
+        tr = self.tabRect(index)
+        left = tr.left() + self._PAD_X
+        right = tr.right() - self._PAD_X
+        if index in self._closable:
+            right -= self._CLOSE_W + self._CLOSE_PAD
+        return QRect(left, tr.top(), right - left, tr.height())
+
+    # ── painting ──────────────────────────────────────────────────────────────
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+
+        # Bar background
+        p.fillRect(self.rect(), self._c_bar_bg)
+
+        current = self.currentIndex()
+
+        # Draw inactive tabs first so the active tab paints on top
         for i in range(self.count()):
-            if i not in self._closable_tabs:
-                continue
-                
-            btn_rect = self._get_close_button_rect(i)
-            is_hovered = (i == self._hovered_close_btn)
-            
-            # Draw hover background
-            if is_hovered:
-                painter.setBrush(QBrush(QColor(255, 90, 90, 80)))
-                painter.setPen(Qt.NoPen)
-                painter.drawRoundedRect(btn_rect, 3, 3)
-            
-            # Draw X icon
-            pen = QPen(QColor("#c0c0c0") if not is_hovered else QColor("#ff6666"))
-            pen.setWidth(2)
-            pen.setCapStyle(Qt.RoundCap)
-            painter.setPen(pen)
-            
-            # Calculate X lines with proper margins
-            margin = 4
-            x1, y1 = btn_rect.left() + margin, btn_rect.top() + margin
-            x2, y2 = btn_rect.right() - margin, btn_rect.bottom() - margin
-            
-            painter.drawLine(x1, y1, x2, y2)
-            painter.drawLine(x2, y1, x1, y2)
-        
-        painter.end()
-    
-    def mouseMoveEvent(self, event):
-        """Track which close button is being hovered."""
-        pos = event.pos()
-        old_hovered = self._hovered_close_btn
-        self._hovered_close_btn = -1
-        
-        for i in range(self.count()):
-            if i in self._closable_tabs:
-                if self._get_close_button_rect(i).contains(pos):
-                    self._hovered_close_btn = i
-                    break
-        
-        if old_hovered != self._hovered_close_btn:
-            self.update()
-        
-        # Update cursor
-        if self._hovered_close_btn >= 0:
-            self.setCursor(Qt.PointingHandCursor)
+            if i != current:
+                self._draw_tab(p, i, active=False)
+        if current >= 0:
+            self._draw_tab(p, current, active=True)
+
+        p.end()
+
+    def _draw_tab(self, p: QPainter, index: int, *, active: bool) -> None:
+        tr = self.tabRect(index)
+        is_hover = (index == self._hover_tab) and not active
+
+        # ── background fill ──────────────────────────────────────────────────
+        if active:
+            fill = self._c_active_bg
+        elif is_hover:
+            fill = self._c_hover_bg
         else:
-            self.setCursor(Qt.ArrowCursor)
-        
+            fill = self._c_inactive_bg
+
+        # Draw rounded rect — only top corners rounded
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(fill))
+        # Clip bottom so corners are only at the top
+        p.save()
+        clip = QRect(tr.left(), tr.top(), tr.width(), tr.height() + self._RADIUS)
+        p.setClipRect(clip)
+        p.drawRoundedRect(tr, self._RADIUS, self._RADIUS)
+        p.restore()
+
+        # ── active accent & glow ─────────────────────────────────────────────
+        if active:
+            # Soft glow strip just below the accent line
+            glow = QLinearGradient(0, tr.top(), 0, tr.top() + 12)
+            glow_c = QColor(self._c_accent)
+            glow_c.setAlpha(40)
+            glow.setColorAt(0.0, glow_c)
+            glow_c2 = QColor(self._c_accent)
+            glow_c2.setAlpha(0)
+            glow.setColorAt(1.0, glow_c2)
+            p.fillRect(QRect(tr.left(), tr.top(), tr.width(), 12), glow)
+
+            # 2 px accent line
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(self._c_accent))
+            p.drawRect(tr.left(), tr.top(), tr.width(), self._ACCENT_H)
+        else:
+            # Subtle right separator between inactive tabs
+            sep_pen = QPen(self._c_separator)
+            sep_pen.setWidth(1)
+            p.setPen(sep_pen)
+            p.drawLine(tr.right(), tr.top() + 6, tr.right(), tr.bottom() - 4)
+
+        # ── label ────────────────────────────────────────────────────────────
+        if active:
+            text_color = self._c_text_active
+            font = self.font()
+            font.setWeight(QFont.Weight.DemiBold)
+        elif is_hover:
+            text_color = self._c_text_hover
+            font = self.font()
+        else:
+            text_color = self._c_text_muted
+            font = self.font()
+
+        p.setFont(font)
+        p.setPen(QPen(text_color))
+        txt_r = self._text_rect(index)
+        p.drawText(txt_r, Qt.AlignVCenter | Qt.AlignLeft, self.tabText(index))
+
+        # ── close button ─────────────────────────────────────────────────────
+        if index in self._closable:
+            cr = self._close_rect(index)
+            close_hovered = (index == self._hover_close)
+
+            if close_hovered:
+                # Red hover circle
+                hover_fill = QColor(220, 60, 60, 180)
+                p.setBrush(QBrush(hover_fill))
+                p.setPen(Qt.NoPen)
+                p.drawRoundedRect(cr, 3, 3)
+
+            # X glyph
+            x_pen = QPen(QColor("#ff6666") if close_hovered else QColor("#909090"))
+            x_pen.setWidth(2)
+            x_pen.setCapStyle(Qt.RoundCap)
+            p.setPen(x_pen)
+            m = 4
+            p.drawLine(cr.left() + m, cr.top() + m, cr.right() - m, cr.bottom() - m)
+            p.drawLine(cr.right() - m, cr.top() + m, cr.left() + m, cr.bottom() - m)
+
+    # ── mouse events ──────────────────────────────────────────────────────────
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.pos()
+        old_close = self._hover_close
+        old_tab   = self._hover_tab
+        self._hover_close = -1
+        self._hover_tab   = -1
+
+        for i in range(self.count()):
+            if i in self._closable and self._close_rect(i).contains(pos):
+                self._hover_close = i
+                break
+            if self.tabRect(i).contains(pos):
+                self._hover_tab = i
+
+        if old_close != self._hover_close or old_tab != self._hover_tab:
+            self.update()
+
+        self.setCursor(
+            Qt.PointingHandCursor if self._hover_close >= 0 else Qt.ArrowCursor
+        )
         super().mouseMoveEvent(event)
-    
-    def mousePressEvent(self, event):
-        """Handle close button clicks."""
+
+    def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             pos = event.pos()
             for i in range(self.count()):
-                if i in self._closable_tabs:
-                    if self._get_close_button_rect(i).contains(pos):
-                        # Emit close request
-                        parent = self.parent()
-                        if isinstance(parent, QTabWidget):
-                            parent.tabCloseRequested.emit(i)
-                        return
-        
+                if i in self._closable and self._close_rect(i).contains(pos):
+                    parent = self.parent()
+                    if isinstance(parent, QTabWidget):
+                        parent.tabCloseRequested.emit(i)
+                    return
         super().mousePressEvent(event)
-    
-    def leaveEvent(self, event):
-        """Clear hover state when mouse leaves."""
-        self._hovered_close_btn = -1
+
+    def leaveEvent(self, event) -> None:
+        self._hover_close = -1
+        self._hover_tab   = -1
         self.update()
         super().leaveEvent(event)
 
     def _on_context_menu_requested(self, pos: QPoint) -> None:
-        """Emit tabContextMenuRequested for the tab under the right-click."""
         idx = self.tabAt(pos)
         if idx >= 0:
             self.tabContextMenuRequested.emit(idx, self.mapToGlobal(pos))
 
 
 class CustomTabWidget(QTabWidget):
-    """Tab widget using our custom tab bar with visible close buttons."""
+    """QTabWidget using CustomTabBar, with theme-aware pane styling."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._custom_tab_bar = CustomTabBar(self)
         self.setTabBar(self._custom_tab_bar)
-        # Don't use Qt's built-in close buttons - we draw our own
-        self.setTabsClosable(False)
+        self.setTabsClosable(False)   # we draw our own × buttons
         from .themes import get_default_theme
         self.apply_theme(get_default_theme().colors)
 
     def apply_theme(self, colors) -> None:
-        """Re-apply the tab stylesheet using the given ThemeColors."""
+        """Propagate theme colours to both the tab bar and the pane border."""
+        self._custom_tab_bar.apply_theme(colors)
+        # Only the pane needs a stylesheet — tabs are fully QPainter-rendered
         self.setStyleSheet(f"""
             QTabWidget::pane {{
                 border: none;
                 border-top: 1px solid {colors.border_light};
                 background-color: {colors.background_primary};
             }}
-            QTabBar {{
-                background-color: {colors.background_secondary};
-            }}
-            QTabBar::tab {{
-                background-color: {colors.background_tertiary};
-                color: {colors.text_disabled};
-                padding: 9px 18px;
-                border: none;
-                border-right: 1px solid {colors.border_light};
-                font-size: 12px;
-                font-weight: 500;
-                min-width: 90px;
-            }}
-            QTabBar::tab:selected {{
-                background-color: {colors.background_primary};
-                color: {colors.text_primary};
-                border-top: 2px solid {colors.accent_primary};
-                font-weight: 600;
-            }}
-            QTabBar::tab:hover:!selected {{
-                background-color: {colors.background_hover};
-                color: {colors.text_secondary};
-            }}
             QTabBar::scroller {{
-                width: 20px;
+                width: 22px;
             }}
         """)
-    
-    def set_tab_closable(self, index: int, closable: bool):
-        """Set whether a specific tab should show its close button."""
+
+    def set_tab_closable(self, index: int, closable: bool) -> None:
         self._custom_tab_bar.set_tab_closable(index, closable)
-    
-    def update_closable_tabs(self):
-        """Refresh the closable state of all tabs (call after adding/removing tabs)."""
-        # Rebuild the closable set with updated indices
-        self._custom_tab_bar._closable_tabs = {
-            i for i in self._custom_tab_bar._closable_tabs 
-            if i < self.count()
+
+    def update_closable_tabs(self) -> None:
+        self._custom_tab_bar._closable = {
+            i for i in self._custom_tab_bar._closable if i < self.count()
         }
         self._custom_tab_bar.update()
+
 from ..core.worker import PipelineWorker
 from ..core.nodes import NodeStatus
 
@@ -239,7 +338,7 @@ from .resource_monitor_strip import ResourceMonitorStrip
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("FlowLabML")
+        self.setWindowTitle("Mielin")
         # Comfortable default size without overwhelming the editor
         self.resize(1500, 950)
         self.setMinimumSize(1200, 820)
@@ -256,7 +355,7 @@ class MainWindow(QMainWindow):
 
         # Load and apply theme
         self._apply_theme()
-        self.dataset_manager = DatasetManager()
+        self.dataset_manager = DatasetManager(self.config_manager.config_dir)
         # Defer dataset I/O until after the first event-loop cycle so the
         # window appears before pd.read_csv/json/excel blocks the main thread.
         from PySide6.QtCore import QTimer as _QTimer
@@ -265,8 +364,8 @@ class MainWindow(QMainWindow):
         
 
         
-        self.model_store = ModelStore(Path(__file__).resolve().parents[2] / "saved_models")
-        self.chart_store = ChartStore(Path(__file__).resolve().parents[2] / "saved_charts")
+        self.model_store = ModelStore(self.config_manager.data_dir / "saved_models")
+        self.chart_store = ChartStore(self.config_manager.data_dir / "saved_charts")
         self.graph_manager = GraphManager()
         
         # --- Memory Cache Layer: trades RAM for performance ---
@@ -377,16 +476,9 @@ class MainWindow(QMainWindow):
         self._autosave_timer.timeout.connect(self._on_autosave_timer_timeout) # Directly call handle save which checks project path
         self._update_autosave_timer()
 
-        # Auto-load last project, or use default project so pipeline is always saved/restored
-        last_project = self.config_manager.get_last_opened_project()
-        if last_project and Path(last_project).exists():
-            self._open_project(Path(last_project))
-        else:
-            # No project path yet: use a default project dir so autosave and restore work
-            default_project = self.config_manager.config_dir / "default_project"
-            default_project.mkdir(parents=True, exist_ok=True)
-            self.config_manager.set_last_opened_project(str(default_project))
-            self._open_project(default_project)
+        # Auto-load last project after the window has painted its first frame so
+        # startup feels instant even with large workflows.
+        QTimer.singleShot(0, self._load_initial_project)
         
         # Defer refresh operations until after window is shown for faster startup
         QTimer.singleShot(0, self._refresh_dataset_views)
@@ -584,6 +676,7 @@ class MainWindow(QMainWindow):
         # Each section is a CollapsibleSection with an _AutoResizeList that grows to show
         # all items. The single outer QScrollArea is the only scrolling mechanism.
         left_content = QWidget()
+        left_content.setObjectName("explorerContent")
         # Preferred vertical policy: content reports its natural height so the
         # scroll area can scroll when sections overflow the viewport.
         from PySide6.QtWidgets import QSizePolicy as _SP
@@ -598,6 +691,7 @@ class MainWindow(QMainWindow):
         # instead of spreading out with empty gaps.
         left_layout.addStretch(1)
         scroll = QScrollArea()
+        scroll.setObjectName("explorerScroll")
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -611,20 +705,60 @@ class MainWindow(QMainWindow):
             | QDockWidget.DockWidgetFeature.DockWidgetFloatable
             | QDockWidget.DockWidgetFeature.DockWidgetClosable
         )
-        from .themes import get_default_theme as _gdt2
-        _dc = _gdt2().colors
-        left_panel_dock.setStyleSheet(f"""
+        self._explorer_content = left_content
+        self._explorer_scroll = scroll
+        self.left_panel_dock = left_panel_dock
+        active_theme = get_theme(self.config_manager.get_theme()) or get_default_theme()
+        self._apply_explorer_theme(active_theme.colors)
+        self.addDockWidget(Qt.LeftDockWidgetArea, left_panel_dock)
+        # Keep refs for code that still expects these (e.g. Data Inspector hide/show)
+        self.dataset_dock = self.models_dock = self.charts_dock = left_panel_dock
+
+        # Defer saved models and charts refresh until after window is shown for faster startup
+        QTimer.singleShot(0, self.saved_models_panel.refresh_models)
+        QTimer.singleShot(0, self.saved_charts_panel.refresh_charts)
+
+    def _apply_explorer_theme(self, colors) -> None:
+        """Theme the Explorer container, including otherwise-unpainted viewport space."""
+        content = getattr(self, "_explorer_content", None)
+        scroll = getattr(self, "_explorer_scroll", None)
+        dock = getattr(self, "left_panel_dock", None)
+
+        if content is not None:
+            content.setStyleSheet(
+                f"QWidget#explorerContent {{ background-color: {colors.background_primary}; }}"
+            )
+        if scroll is not None:
+            scroll.setStyleSheet(f"""
+                QScrollArea#explorerScroll {{
+                    background-color: {colors.background_primary};
+                    border: none;
+                }}
+                QScrollArea#explorerScroll > QWidget > QWidget {{
+                    background-color: {colors.background_primary};
+                }}
+            """)
+            # A QScrollArea viewport is a private child QWidget and can retain
+            # the platform's light Base colour when the content is shorter.
+            scroll.viewport().setStyleSheet(
+                f"background-color: {colors.background_primary}; border: none;"
+            )
+        if dock is None:
+            return
+
+        dock.setStyleSheet(f"""
             QDockWidget {{
-                color: {_dc.text_primary};
+                background-color: {colors.background_primary};
+                color: {colors.text_primary};
                 font-size: 11px;
                 font-weight: 600;
                 letter-spacing: 0.5px;
                 text-transform: uppercase;
             }}
             QDockWidget::title {{
-                background-color: {_dc.background_secondary};
+                background-color: {colors.background_secondary};
                 padding: 6px 10px;
-                border-bottom: 1px solid {_dc.border_light};
+                border-bottom: 1px solid {colors.border_light};
                 text-align: left;
             }}
             QDockWidget::close-button,
@@ -635,18 +769,10 @@ class MainWindow(QMainWindow):
             }}
             QDockWidget::close-button:hover,
             QDockWidget::float-button:hover {{
-                background-color: {_dc.background_hover};
+                background-color: {colors.background_hover};
                 border-radius: 3px;
             }}
         """)
-        self.addDockWidget(Qt.LeftDockWidgetArea, left_panel_dock)
-        self.left_panel_dock = left_panel_dock
-        # Keep refs for code that still expects these (e.g. Data Inspector hide/show)
-        self.dataset_dock = self.models_dock = self.charts_dock = left_panel_dock
-
-        # Defer saved models and charts refresh until after window is shown for faster startup
-        QTimer.singleShot(0, self.saved_models_panel.refresh_models)
-        QTimer.singleShot(0, self.saved_charts_panel.refresh_charts)
     
     def _connect_dock_visibility_signals(self) -> None:
         """Connect dock visibility changes to update menu checkboxes."""
@@ -1838,6 +1964,17 @@ class MainWindow(QMainWindow):
             return
         self._open_project(Path(folder))
 
+    def _load_initial_project(self) -> None:
+        """Load the last-opened project after the window's first paint."""
+        last_project = self.config_manager.get_last_opened_project()
+        if last_project and Path(last_project).exists():
+            self._open_project(Path(last_project))
+        else:
+            default_project = self.config_manager.config_dir / "default_project"
+            default_project.mkdir(parents=True, exist_ok=True)
+            self.config_manager.set_last_opened_project(str(default_project))
+            self._open_project(default_project)
+
     def _open_project(self, folder: Path) -> None:
         self._loading_project = True  # Prevent _on_tab_changed from deactivating tabs
         try:
@@ -1935,11 +2072,15 @@ class MainWindow(QMainWindow):
                                 # Create new tab
                                 tab = self._add_pipeline_tab(name, activate=False)
 
-                            # Load graph
-                            from ..core.pipeline import GraphModel
+                            # Load graph — active tab renders immediately; inactive tabs
+                            # store raw data and defer from_dict until first activation.
                             try:
-                                graph_model = GraphModel.from_dict(graph_data, self.registry)
-                                tab.set_graph_model(graph_model)
+                                if tab.is_active():
+                                    from ..core.pipeline import GraphModel
+                                    graph_model = GraphModel.from_dict(graph_data, self.registry)
+                                    tab.set_graph_model(graph_model)
+                                else:
+                                    tab.set_raw_graph_data(graph_data, self.registry)
                             except Exception as tab_exc:
                                 self.status_bar.showMessage(
                                     f"Warning: could not restore tab '{name}': {tab_exc}", 6000)
@@ -2153,7 +2294,7 @@ class MainWindow(QMainWindow):
     
 
     def _update_window_title(self) -> None:
-        title = "FlowLabML"
+        title = "Mielin"
         if self._current_project_path:
             title += f" - {self._current_project_path.name}"
         self.setWindowTitle(title)
@@ -3005,6 +3146,7 @@ class MainWindow(QMainWindow):
             panel = getattr(self, panel_name, None)
             if panel is not None and hasattr(panel, "apply_theme"):
                 panel.apply_theme(theme.colors)
+        self._apply_explorer_theme(theme.colors)
         if hasattr(self, "dataset_panel"):
             self._refresh_dataset_views()
         if hasattr(self, "saved_models_panel"):
@@ -3020,6 +3162,8 @@ class MainWindow(QMainWindow):
             return
         for i in range(self.tab_widget.count()):
             tab = self.tab_widget.widget(i)
+            if hasattr(tab, "apply_theme"):
+                tab.apply_theme(theme.colors)
             if not hasattr(tab, "node_scene") or not hasattr(tab, "node_view"):
                 continue
             if not hasattr(tab, "node_scene") or tab.node_scene is None:

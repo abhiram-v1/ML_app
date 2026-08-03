@@ -2,7 +2,7 @@
 ml_app.builtins
 ---------------
 Convenience proxy functions that node scripts can call to interact with
-the FlowLabML runtime (model store, variable store, pipeline builder) without
+the Mielin runtime (model store, variable store, pipeline builder) without
 importing internal modules directly.
 
 These are injected into the execution namespace automatically.
@@ -75,7 +75,7 @@ def _emit_plot_spec(spec: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def save_model(model: Any, name: str) -> None:
-    """Persist a trained model to the FlowLabML model store."""
+    """Persist a trained model to the Mielin model store."""
     try:
         from ml_builder.core.model_store import get_model_store
         get_model_store().save(name, model)
@@ -84,7 +84,7 @@ def save_model(model: Any, name: str) -> None:
 
 
 def load_model(name: str) -> Optional[Any]:
-    """Load a previously saved model from the FlowLabML model store."""
+    """Load a previously saved model from the Mielin model store."""
     try:
         from ml_builder.core.model_store import get_model_store
         return get_model_store().load(name)

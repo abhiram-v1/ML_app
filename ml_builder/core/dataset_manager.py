@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
+from .config_manager import default_config_dir
 
 
 @dataclass
@@ -35,7 +36,7 @@ class DatasetManager:
 
     def __init__(self, config_dir: Optional[Path] = None) -> None:
         self._datasets: Dict[str, DatasetRef] = {}
-        self.config_dir = config_dir or Path.home() / ".ml_node_app"
+        self.config_dir = config_dir or default_config_dir()
         self.datasets_file = self.config_dir / "datasets.json"
         # Deferred: call initialize() after the UI is shown to avoid
         # blocking the main thread with pd.read_csv/json/excel on startup.

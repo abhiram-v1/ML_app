@@ -42,6 +42,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget, QWidgetAction,
 )
 
+from .material_icons import icon
+from .themes import get_default_theme
+
 if TYPE_CHECKING:
     from ..core.nodes import NodeInstance
 
@@ -141,6 +144,7 @@ class _CodeEditor(QPlainTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._theme_colors = get_default_theme().colors
 
         font = QFont("Cascadia Code, Consolas, Courier New", 11)
         font.setStyleHint(QFont.Monospace)
@@ -160,14 +164,20 @@ class _CodeEditor(QPlainTextEdit):
         self.cursorPositionChanged.connect(self._emit_cursor_pos)
         self._highlight_current_line()
 
-        self.setStyleSheet("""
-            QPlainTextEdit {
-                background-color: #1e1e1e;
-                color: #d4d4d4;
+        self.apply_theme(self._theme_colors)
+
+    def apply_theme(self, colors) -> None:
+        self._theme_colors = colors
+        self.setStyleSheet(f"""
+            QPlainTextEdit {{
+                background-color: {colors.background_primary};
+                color: {colors.text_primary};
                 border: none;
-                selection-background-color: #264f78;
-            }
+                selection-background-color: {colors.accent_active};
+            }}
         """)
+        self.viewport().update()
+        self._line_area.update()
 
     # --- keyboard shortcut ------------------------------------------------
 
@@ -210,10 +220,11 @@ class _CodeEditor(QPlainTextEdit):
 
     def _paint_line_numbers(self, event):
         painter = QPainter(self._line_area)
-        painter.fillRect(event.rect(), QColor("#252526"))
+        colors = self._theme_colors
+        painter.fillRect(event.rect(), QColor(colors.background_secondary))
 
         # Right-edge accent line
-        painter.setPen(QColor("#3e3e42"))
+        painter.setPen(QColor(colors.border_light))
         painter.drawLine(
             self._line_area.width() - 1, event.rect().top(),
             self._line_area.width() - 1, event.rect().bottom(),
@@ -231,7 +242,11 @@ class _CodeEditor(QPlainTextEdit):
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
                 is_current = (num == current_line)
-                painter.setPen(QColor("#c0c0c0") if is_current else QColor("#6e6e6e"))
+                painter.setPen(
+                    QColor(colors.text_secondary)
+                    if is_current
+                    else QColor(colors.text_disabled)
+                )
                 painter.drawText(
                     0, top, self._line_area.width() - 8, h,
                     Qt.AlignRight | Qt.AlignVCenter,
@@ -245,7 +260,7 @@ class _CodeEditor(QPlainTextEdit):
     def _highlight_current_line(self):
         # Current-line highlight
         sel = QTextEdit.ExtraSelection()
-        sel.format.setBackground(QColor("#282828"))
+        sel.format.setBackground(QColor(self._theme_colors.background_hover))
         sel.format.setProperty(QTextCharFormat.FullWidthSelection, True)
         sel.cursor = self.textCursor()
         sel.cursor.clearSelection()
@@ -282,7 +297,9 @@ class _CodeEditor(QPlainTextEdit):
 
         # Re-apply so both current-line and error selections are active
         current_sel = QTextEdit.ExtraSelection()
-        current_sel.format.setBackground(QColor("#282828"))
+        current_sel.format.setBackground(
+            QColor(self._theme_colors.background_hover)
+        )
         current_sel.format.setProperty(QTextCharFormat.FullWidthSelection, True)
         current_sel.cursor = self.textCursor()
         current_sel.cursor.clearSelection()
@@ -300,14 +317,22 @@ class _ScriptingConsole(QTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._theme_colors = get_default_theme().colors
         self.setReadOnly(True)
         self.setFont(QFont("Cascadia Code, Consolas, Courier New", 9))
-        self.setStyleSheet("""
-            QTextEdit {
-                background-color: #141414;
-                color: #cccccc;
+        self.setFrameShape(QFrame.NoFrame)
+        self.apply_theme(self._theme_colors)
+
+    def apply_theme(self, colors) -> None:
+        self._theme_colors = colors
+        self.setStyleSheet(f"""
+            QTextEdit {{
+                background-color: {colors.background_primary};
+                color: {colors.text_secondary};
                 border: none;
-            }
+                padding: 8px 10px;
+                selection-background-color: {colors.accent_active};
+            }}
         """)
 
     def _ts(self) -> str:
@@ -343,73 +368,127 @@ class _ScriptingConsole(QTextEdit):
 # ---------------------------------------------------------------------------
 
 class _ConsolePanel(QWidget):
-    """Wraps the console with a professional header bar."""
+    """Collapsible execution output drawer."""
 
     def __init__(self, console: _ScriptingConsole, parent=None):
         super().__init__(parent)
+        self._console = console
+        self._theme_colors = get_default_theme().colors
+        self._expanded = False
+        self._message_count = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         # ── Header ──────────────────────────────────────────────────────
-        header = QWidget()
-        header.setFixedHeight(30)
-        header.setStyleSheet(
-            "QWidget { background:#1e1e1e; border-top:1px solid #3e3e42;"
-            " border-bottom:1px solid #333; }"
-        )
-        hb = QHBoxLayout(header)
+        self._header = QWidget()
+        self._header.setObjectName("OutputHeader")
+        self._header.setFixedHeight(32)
+        hb = QHBoxLayout(self._header)
         hb.setContentsMargins(12, 0, 8, 0)
-        hb.setSpacing(8)
+        hb.setSpacing(6)
 
-        title_lbl = QLabel("OUTPUT")
-        title_lbl.setStyleSheet(
-            "QLabel { color:#666; font-size:10px; font-weight:700;"
-            " letter-spacing:1.5px; border:none; background:transparent; }"
-        )
-        hb.addWidget(title_lbl)
+        self._toggle_btn = QPushButton("Output")
+        self._toggle_btn.setObjectName("OutputToggle")
+        self._toggle_btn.setFixedHeight(26)
+        self._toggle_btn.setCursor(Qt.PointingHandCursor)
+        self._toggle_btn.clicked.connect(self.toggle)
+        hb.addWidget(self._toggle_btn)
         hb.addStretch()
 
-        self._line_count_lbl = QLabel("")
-        self._line_count_lbl.setStyleSheet(
-            "QLabel { color:#444; font-size:10px; border:none; background:transparent; }"
-        )
-        hb.addWidget(self._line_count_lbl)
+        self._count_label = QLabel("")
+        self._count_label.setObjectName("OutputCount")
+        self._count_label.setAlignment(Qt.AlignCenter)
+        self._count_label.setFixedHeight(18)
+        hb.addWidget(self._count_label)
 
-        sep = QFrame()
-        sep.setFrameShape(QFrame.VLine)
-        sep.setStyleSheet("QFrame { background:#333; border:none; }")
-        sep.setFixedWidth(1)
-        sep.setFixedHeight(14)
-        hb.addWidget(sep)
+        self._clear_btn = QPushButton()
+        self._clear_btn.setObjectName("OutputClear")
+        self._clear_btn.setFixedSize(26, 26)
+        self._clear_btn.setIcon(icon("delete", size=14))
+        self._clear_btn.setIconSize(QSize(14, 14))
+        self._clear_btn.setToolTip("Clear output")
+        self._clear_btn.setCursor(Qt.PointingHandCursor)
+        self._clear_btn.clicked.connect(console.clear)
+        hb.addWidget(self._clear_btn)
 
-        clear_btn = QPushButton("Clear")
-        clear_btn.setFixedHeight(20)
-        clear_btn.setStyleSheet("""
-            QPushButton {
-                background: transparent; color: #555;
-                border: none; font-size: 10px;
-                padding: 0 6px; border-radius: 3px;
-            }
-            QPushButton:hover { background: #2d2d2d; color: #aaa; }
-            QPushButton:pressed { background: #1a1a1a; }
-        """)
-        clear_btn.setCursor(Qt.PointingHandCursor)
-        clear_btn.clicked.connect(console.clear)
-        clear_btn.clicked.connect(lambda: self._line_count_lbl.setText(""))
-        hb.addWidget(clear_btn)
-
-        layout.addWidget(header)
+        layout.addWidget(self._header)
         layout.addWidget(console)
 
         console.document().blockCountChanged.connect(self._update_line_count)
+        self.apply_theme(self._theme_colors)
+        self._update_line_count(console.document().blockCount())
+        self.set_expanded(False)
 
     def _update_line_count(self, count: int):
-        n = count - 1  # first block is always there
-        if n > 0:
-            self._line_count_lbl.setText(f"{n} line{'s' if n != 1 else ''}")
-        else:
-            self._line_count_lbl.setText("")
+        self._message_count = max(0, count - 1)
+        self._count_label.setText(
+            str(self._message_count) if self._message_count else ""
+        )
+        has_messages = self._message_count > 0
+        self._count_label.setVisible(has_messages)
+        self._clear_btn.setVisible(has_messages)
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = expanded
+        self._console.setVisible(expanded)
+        self.setMinimumHeight(32 if not expanded else 112)
+        self.setMaximumHeight(32 if not expanded else 16777215)
+        icon_name = "expand_more" if not expanded else "expand_less"
+        self._toggle_btn.setIcon(
+            icon(icon_name, color=self._theme_colors.text_disabled, size=14)
+        )
+        self._toggle_btn.setIconSize(QSize(14, 14))
+        self._toggle_btn.setToolTip(
+            "Show script output" if not expanded else "Hide script output"
+        )
+        self.updateGeometry()
+
+    def apply_theme(self, colors) -> None:
+        self._theme_colors = colors
+        self._console.apply_theme(colors)
+        self._clear_btn.setIcon(
+            icon("delete", color=colors.text_disabled, size=14)
+        )
+        self.setStyleSheet(f"""
+            QWidget#OutputHeader {{
+                background: {colors.background_secondary};
+                border-top: 1px solid {colors.border_light};
+                border-bottom: 1px solid {colors.border_light};
+            }}
+            QPushButton#OutputToggle {{
+                background: transparent;
+                color: {colors.text_secondary};
+                border: none;
+                text-align: left;
+                font-size: 11px;
+                font-weight: 600;
+                padding: 0 4px;
+            }}
+            QPushButton#OutputToggle:hover {{
+                color: {colors.text_primary};
+            }}
+            QLabel#OutputCount {{
+                background: {colors.background_tertiary};
+                color: {colors.text_disabled};
+                border: 1px solid {colors.border_light};
+                border-radius: 3px;
+                padding: 0 5px;
+                font-size: 9px;
+            }}
+            QPushButton#OutputClear {{
+                background: transparent;
+                border: none;
+                border-radius: 3px;
+            }}
+            QPushButton#OutputClear:hover {{
+                background: {colors.background_hover};
+            }}
+        """)
+        self.set_expanded(self._expanded)
 
 
 # ---------------------------------------------------------------------------
@@ -467,6 +546,9 @@ class ScriptingTab(QWidget):
         self._last_parse_ok = False
         self._selected_color: str = ""
         self._modified = False
+        self._theme_colors = get_default_theme().colors
+        self._status_kind = "idle"
+        self._status_text = "Ready"
 
         self._build_ui()
         self._build_timer()
@@ -490,36 +572,23 @@ class ScriptingTab(QWidget):
         root.setSpacing(0)
 
         # ── Toolbar ─────────────────────────────────────────────────────
-        toolbar = QWidget()
-        toolbar.setFixedHeight(44)
-        toolbar.setStyleSheet(
-            "QWidget#ScriptingToolbar {"
-            "  background: #252526;"
-            "  border-bottom: 1px solid #3e3e42;"
-            "}"
-        )
-        toolbar.setObjectName("ScriptingToolbar")
-        tb = QHBoxLayout(toolbar)
-        tb.setContentsMargins(10, 0, 10, 0)
-        tb.setSpacing(0)
+        self._toolbar = QWidget()
+        self._toolbar.setFixedHeight(44)
+        self._toolbar.setObjectName("ScriptingToolbar")
+        tb = QHBoxLayout(self._toolbar)
+        tb.setContentsMargins(12, 0, 12, 0)
+        tb.setSpacing(8)
 
         # Run button
         self._run_btn = QPushButton("▶  Run")
-        self._run_btn.setFixedHeight(28)
-        self._run_btn.setFixedWidth(88)
-        self._run_btn.setToolTip("Run script and commit to node  (Ctrl+Enter)")
+        self._run_btn.setText("Run")
+        self._run_btn.setObjectName("ScriptRunButton")
+        self._run_btn.setFixedSize(78, 30)
+        self._run_btn.setIcon(icon("play_arrow", color="#ffffff", size=15))
+        self._run_btn.setIconSize(QSize(15, 15))
+        self._run_btn.setToolTip("Run script (Ctrl+Enter)")
         self._run_btn.setCursor(Qt.PointingHandCursor)
-        self._run_btn.setStyleSheet("""
-            QPushButton {
-                background: #0e639c; color: #ffffff;
-                border: none; border-radius: 4px;
-                font-weight: 600; font-size: 12px;
-                letter-spacing: 0.3px;
-            }
-            QPushButton:hover   { background: #1177bb; }
-            QPushButton:pressed { background: #0a4f7a; }
-            QPushButton:disabled { background: #2d2d2d; color: #555; }
-        """)
+        self._run_btn.setStyleSheet("")
         self._run_btn.clicked.connect(self._on_run)
         tb.addWidget(self._run_btn)
 
@@ -527,7 +596,7 @@ class ScriptingTab(QWidget):
 
         # Color swatch
         self._color_btn = QPushButton()
-        self._color_btn.setFixedSize(28, 28)
+        self._color_btn.setFixedSize(24, 24)
         self._color_btn.setToolTip(
             "Node header colour\n"
             "Left-click: palette  |  Right-click: full colour dialog"
@@ -538,6 +607,7 @@ class ScriptingTab(QWidget):
         self._color_btn.setContextMenuPolicy(Qt.CustomContextMenu)
         self._color_btn.customContextMenuRequested.connect(self._on_color_full_dialog)
         tb.addWidget(self._color_btn)
+        self._color_btn.setVisible(self._node_instance is not None)
 
         # Separator
         tb.addSpacing(10)
@@ -546,126 +616,187 @@ class ScriptingTab(QWidget):
 
         # Snippets button
         self._snippet_btn = QPushButton("⊞  Snippets")
-        self._snippet_btn.setFixedHeight(28)
+        self._snippet_btn.setText("Snippets")
+        self._snippet_btn.setObjectName("ScriptSecondaryButton")
+        self._snippet_btn.setFixedHeight(30)
+        self._snippet_btn.setIcon(icon("code", size=15))
+        self._snippet_btn.setIconSize(QSize(15, 15))
         self._snippet_btn.setToolTip("Insert a code snippet at cursor")
         self._snippet_btn.setCursor(Qt.PointingHandCursor)
-        self._snippet_btn.setStyleSheet("""
-            QPushButton {
-                background: #2d2d30; color: #c8c8c8;
-                border: 1px solid #3e3e42; border-radius: 4px;
-                font-size: 11px; padding: 0 10px;
-            }
-            QPushButton:hover   { background: #3a3a3d; border-color: #555; color: #fff; }
-            QPushButton:pressed { background: #1e1e1e; }
-        """)
+        self._snippet_btn.setStyleSheet("")
         self._snippet_btn.clicked.connect(self._on_snippets_clicked)
         tb.addWidget(self._snippet_btn)
 
         tb.addStretch()
 
-        # Node ID pill
-        self._id_label = QLabel(self._node_short_id)
-        self._id_label.setStyleSheet(
-            "QLabel { background: #2a2d2e; color: #9cdcfe;"
-            " font-size: 10px; font-family: 'Cascadia Code', Consolas, monospace;"
-            " padding: 2px 10px; border-radius: 10px; }"
+        context_text = (
+            "Custom node" if self._node_instance is not None else "Standalone script"
         )
-        self._id_label.setAlignment(Qt.AlignCenter)
-        tb.addWidget(self._id_label)
+        self._context_label = QLabel(context_text)
+        self._context_label.setObjectName("ScriptContext")
+        self._context_label.setToolTip(self._node_short_id)
+        self._context_label.setSizePolicy(
+            QSizePolicy.Expanding,
+            QSizePolicy.Preferred,
+        )
+        tb.addWidget(self._context_label)
 
-        tb.addSpacing(10)
-        tb.addWidget(self._make_vsep())
-        tb.addSpacing(10)
-
-        # Status pill
+        # Compact validation status
         self._status_label = QLabel("—")
-        self._status_label.setMinimumWidth(90)
-        self._status_label.setAlignment(Qt.AlignCenter)
-        self._status_label.setStyleSheet(
-            "QLabel { background: transparent; color: #555;"
-            " font-size: 11px; padding: 2px 10px; border-radius: 10px; }"
-        )
+        self._status_label.setText("Ready")
+        self._status_label.setObjectName("ScriptStatus")
+        self._status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         tb.addWidget(self._status_label)
 
-        root.addWidget(toolbar)
+        root.addWidget(self._toolbar)
 
         # ── Editor + Console splitter ────────────────────────────────────
-        splitter = QSplitter(Qt.Vertical)
-        splitter.setHandleWidth(6)
-        splitter.setStyleSheet("""
-            QSplitter::handle:vertical {
-                background: #2a2a2a;
-                border-top: 1px solid #3e3e42;
-                border-bottom: 1px solid #3e3e42;
-            }
-            QSplitter::handle:vertical:hover {
-                background: #0e639c;
-            }
-        """)
+        self._splitter = QSplitter(Qt.Vertical)
+        self._splitter.setObjectName("ScriptSplitter")
+        self._splitter.setHandleWidth(3)
+        self._splitter.setChildrenCollapsible(False)
 
         self._editor = _CodeEditor()
         _PythonHighlighter(self._editor.document())
         self._editor.textChanged.connect(self._on_text_changed)
         self._editor.run_requested.connect(self._on_run)
         self._editor.cursor_position_changed.connect(self._update_cursor_label)
-        splitter.addWidget(self._editor)
+        self._splitter.addWidget(self._editor)
 
         self._console = _ScriptingConsole()
-        self._console.setMinimumHeight(72)
-        console_panel = _ConsolePanel(self._console)
-        splitter.addWidget(console_panel)
+        self._console_panel = _ConsolePanel(self._console)
+        self._splitter.addWidget(self._console_panel)
 
-        splitter.setSizes([600, 180])
-        root.addWidget(splitter)
+        self._splitter.setStretchFactor(0, 1)
+        self._splitter.setStretchFactor(1, 0)
+        self._splitter.setSizes([760, 32])
+        root.addWidget(self._splitter)
 
         # ── Bottom status bar ────────────────────────────────────────────
-        status_bar = QWidget()
-        status_bar.setFixedHeight(22)
-        status_bar.setStyleSheet(
-            "QWidget { background: #1e1e1e; border-top: 1px solid #2e2e2e; }"
-        )
-        sb = QHBoxLayout(status_bar)
+        self._status_bar = QWidget()
+        self._status_bar.setObjectName("ScriptStatusBar")
+        self._status_bar.setFixedHeight(22)
+        sb = QHBoxLayout(self._status_bar)
         sb.setContentsMargins(0, 0, 12, 0)
         sb.setSpacing(0)
         sb.addStretch()
 
         self._cursor_label = QLabel("Ln 1, Col 1")
-        self._cursor_label.setStyleSheet(
-            "QLabel { color: #555; font-size: 10px; background: transparent; }"
-        )
+        self._cursor_label.setObjectName("ScriptMeta")
         sb.addWidget(self._cursor_label)
 
         sb.addSpacing(10)
         sep2 = QFrame()
+        sep2.setObjectName("ScriptSeparator")
         sep2.setFrameShape(QFrame.VLine)
-        sep2.setStyleSheet("QFrame { background: #333; border: none; }")
         sep2.setFixedWidth(1)
         sep2.setFixedHeight(12)
         sb.addWidget(sep2)
         sb.addSpacing(10)
 
-        lang_lbl = QLabel("Python")
-        lang_lbl.setStyleSheet(
-            "QLabel { color: #555; font-size: 10px; background: transparent; }"
-        )
-        sb.addWidget(lang_lbl)
+        self._lang_label = QLabel("Python")
+        self._lang_label.setObjectName("ScriptMeta")
+        sb.addWidget(self._lang_label)
 
-        root.addWidget(status_bar)
+        root.addWidget(self._status_bar)
 
         self._console.log_info(
             "Scripting console ready. "
             "Code is auto-parsed after 0.7 s of inactivity. "
             "Press ▶ Run (or Ctrl+Enter) to commit."
         )
+        self._console.clear()
+        self.apply_theme(self._theme_colors)
+
+    def apply_theme(self, colors) -> None:
+        """Apply the active app theme to the scripting workspace."""
+        self._theme_colors = colors
+        self._editor.apply_theme(colors)
+        self._console_panel.apply_theme(colors)
+        self.setStyleSheet(f"""
+            QWidget#ScriptingToolbar {{
+                background: {colors.background_secondary};
+                border-bottom: 1px solid {colors.border_light};
+            }}
+            QPushButton#ScriptRunButton {{
+                background: {colors.button_background};
+                color: {colors.text_inverse};
+                border: none;
+                border-radius: 4px;
+                padding: 0 12px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QPushButton#ScriptRunButton:hover {{
+                background: {colors.button_hover};
+            }}
+            QPushButton#ScriptRunButton:pressed {{
+                background: {colors.button_pressed};
+            }}
+            QPushButton#ScriptSecondaryButton {{
+                background: transparent;
+                color: {colors.text_secondary};
+                border: 1px solid {colors.border_light};
+                border-radius: 4px;
+                padding: 0 10px;
+                font-size: 11px;
+            }}
+            QPushButton#ScriptSecondaryButton:hover {{
+                background: {colors.background_hover};
+                border-color: {colors.border_medium};
+                color: {colors.text_primary};
+            }}
+            QLabel#ScriptContext {{
+                background: transparent;
+                color: {colors.text_disabled};
+                border: none;
+                padding-left: 2px;
+                font-size: 11px;
+            }}
+            QLabel#ScriptStatus {{
+                background: transparent;
+                border: none;
+                padding: 0 2px 0 12px;
+                font-size: 11px;
+                font-weight: 600;
+            }}
+            QWidget#ScriptStatusBar {{
+                background: {colors.background_secondary};
+                border-top: 1px solid {colors.border_light};
+            }}
+            QLabel#ScriptMeta {{
+                background: transparent;
+                color: {colors.text_disabled};
+                border: none;
+                font-size: 10px;
+            }}
+            QFrame#ScriptSeparator {{
+                background: {colors.border_light};
+                border: none;
+            }}
+            QSplitter#ScriptSplitter::handle:vertical {{
+                background: {colors.border_light};
+            }}
+            QSplitter#ScriptSplitter::handle:vertical:hover {{
+                background: {colors.border_focus};
+            }}
+        """)
+        self._run_btn.setIcon(
+            icon("play_arrow", color=colors.text_inverse, size=15)
+        )
+        self._snippet_btn.setIcon(
+            icon("code", color=colors.text_secondary, size=15)
+        )
+        self._set_status(self._status_kind, self._status_text)
 
     @staticmethod
     def _make_vsep() -> QFrame:
         """Return a thin vertical separator for the toolbar."""
         sep = QFrame()
+        sep.setObjectName("ScriptSeparator")
         sep.setFrameShape(QFrame.VLine)
         sep.setFixedWidth(1)
         sep.setFixedHeight(20)
-        sep.setStyleSheet("QFrame { background: #3e3e42; border: none; }")
         return sep
 
     def _build_timer(self):
@@ -682,7 +813,7 @@ class ScriptingTab(QWidget):
 
     def _on_text_changed(self):
         self._modified = True
-        self._set_status("typing", "● Editing…")
+        self._set_status("typing", "Modified")
         self._parse_timer.start(self.PARSE_DELAY_MS)
 
     def _do_parse(self):
@@ -697,10 +828,10 @@ class ScriptingTab(QWidget):
         code = self._editor.toPlainText()
         if not code.strip():
             self._editor.set_error_lines([])
-            self._set_status("idle", "—")
+            self._set_status("idle", "Ready")
             return
 
-        self._set_status("parsing", "● Parsing…")
+        self._set_status("parsing", "Checking")
 
         try:
             from ..core.ml_app.pipeline_api import _PipelineBus
@@ -713,7 +844,7 @@ class ScriptingTab(QWidget):
             result = parse_node_script(code)
         except Exception as exc:
             # Engine error — show in status pill and underline line 1 as fallback
-            self._set_status("error", "✗ Error")
+            self._set_status("error", "Error")
             self._editor.set_error_lines([1])
             self._last_parse_ok = False
             return  # ← no console log
@@ -725,15 +856,14 @@ class ScriptingTab(QWidget):
                 total_nodes = sum(len(bp._nodes) for bp in blueprints)
                 self._last_parse_ok = True
                 self._editor.set_error_lines([])
-                self._set_status("ok", f"✓  {len(blueprints)} pipeline(s)")
-                self._id_label.setText(
-                    f"{self._node_short_id}  ·  Pipeline Builder"
+                pipeline_label = (
+                    "1 pipeline"
+                    if len(blueprints) == 1
+                    else f"{len(blueprints)} pipelines"
                 )
-                # Only log success (not errors) during auto-parse
-                self._console.log_success(
-                    f"Pipeline builder script OK — "
-                    f"{len(blueprints)} pipeline(s), {total_nodes} node(s). "
-                    f"Press ▶ Run to create."
+                self._set_status("ok", "Valid")
+                self._context_label.setText(
+                    f"Pipeline builder · {pipeline_label} · {total_nodes} nodes"
                 )
                 return
         except Exception:
@@ -742,18 +872,14 @@ class ScriptingTab(QWidget):
         if result.success:
             self._last_parse_ok = True
             self._editor.set_error_lines([])  # clear any previous underlines
-            self._set_status("ok", f"✓  {result.node_name}")
+            self._set_status("ok", "Valid")
             if result.node_name:
-                self._id_label.setText(
-                    f"{self._node_short_id}  ·  {result.node_name}"
+                self._context_label.setText(
+                    f"{result.node_name} · {result.category}"
                 )
-            self._console.log_success(
-                f'Parsed: "{result.node_name}" ({result.category}) — '
-                f'{len(result.inputs)} input(s), {len(result.params)} param(s)'
-            )
         else:
             self._last_parse_ok = False
-            self._set_status("error", "✗ Error")
+            self._set_status("error", "Error")
             # Extract line number from error string (e.g. "line 3" or "(line 3,")
             error_lines = []
             if result.error:
@@ -770,6 +896,7 @@ class ScriptingTab(QWidget):
         """Commit code to the node, rebuild its UI, navigate to its pipeline tab."""
         code = self._editor.toPlainText()
         if not code.strip():
+            self._show_output()
             self._console.log_error("Nothing to run — editor is empty.")
             return
 
@@ -783,6 +910,7 @@ class ScriptingTab(QWidget):
             from ..core.custom_node_engine import parse_node_script, apply_to_instance
             result = parse_node_script(code)
         except Exception as exc:
+            self._show_output()
             self._console.log_error(f"Parse failed: {exc}")
             return
 
@@ -796,17 +924,18 @@ class ScriptingTab(QWidget):
                         f'{len(bp._nodes)} node(s), {len(bp._connections)} connection(s). '
                         f'Creating tab…'
                     )
-                self._set_status("ok", f"✓  {len(blueprints)} pipeline(s)")
+                self._set_status("ok", "Created")
                 self.pipeline_blueprint_ready.emit(blueprints)
                 return
         except Exception:
             pass
 
         if not result.success:
+            self._show_output()
             self._console.log_error(
                 f"Cannot run — fix errors first:\n{result.error}"
             )
-            self._set_status("error", "✗ Parse Error")
+            self._set_status("error", "Error")
             return
 
         if self._node_instance is not None:
@@ -827,12 +956,13 @@ class ScriptingTab(QWidget):
 
             self.run_requested.emit(self._node_instance.node_id)
         else:
+            self._show_output()
             self._console.log_run(
                 f'"{result.node_name}" parsed OK. '
                 f'No node linked — drag a Custom Node onto the canvas first.'
             )
 
-        self._set_status("ok", f"✓  {result.node_name}")
+        self._set_status("ok", "Applied")
         self._modified = False
 
     def is_modified(self) -> bool:
@@ -929,10 +1059,8 @@ class ScriptingTab(QWidget):
             menu.close()
         self._selected_color = hex_color
         self._refresh_color_swatch()
-        if hex_color:
-            self._console.log_info(f"Node colour set to {hex_color}. Press ▶ Run to apply.")
-        else:
-            self._console.log_info("Node colour reset to default. Press ▶ Run to apply.")
+        self._modified = True
+        self._set_status("typing", "Modified")
 
     # ------------------------------------------------------------------
     # Snippet insertion
@@ -1181,18 +1309,26 @@ p.submit()   # press ▶ Run to create the tab
     # Helpers
     # ------------------------------------------------------------------
 
+    def _show_output(self) -> None:
+        self._console_panel.set_expanded(True)
+        available = max(320, self._splitter.height())
+        self._splitter.setSizes([max(220, available - 170), 170])
+
     def _set_status(self, kind: str, text: str):
-        styles = {
-            "ok":      "background:#1a3320; color:#4caf50;",
-            "error":   "background:#3a1515; color:#f44747;",
-            "parsing": "background:#2e2500; color:#d4af37;",
-            "typing":  "background:transparent; color:#858585;",
-            "idle":    "background:transparent; color:#444;",
+        self._status_kind = kind
+        self._status_text = text
+        colors = self._theme_colors
+        status_colors = {
+            "ok": colors.status_success,
+            "error": colors.status_error,
+            "parsing": colors.status_running,
+            "typing": colors.text_secondary,
+            "idle": colors.text_disabled,
         }
-        style = styles.get(kind, "background:transparent; color:#555;")
+        color = status_colors.get(kind, colors.text_disabled)
         self._status_label.setStyleSheet(
-            f"QLabel {{ {style} font-size:11px; padding:2px 10px;"
-            f" border-radius:10px; }}"
+            f"QLabel {{ background:transparent; color:{color}; border:none;"
+            f" font-size:11px; font-weight:600; padding:0 2px 0 12px; }}"
         )
         self._status_label.setText(text)
 
@@ -1227,6 +1363,9 @@ def my_node(
     def set_node_instance(self, instance: "NodeInstance"):
         """Attach or re-attach a node instance (used when tab is re-opened)."""
         self._node_instance = instance
+        self._color_btn.setVisible(True)
+        self._context_label.setText("Custom node")
+        self._context_label.setToolTip(instance.node_id)
 
     def node_id(self) -> Optional[str]:
         """Return the linked node id, or None for standalone tabs."""
