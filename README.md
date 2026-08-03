@@ -64,5 +64,13 @@ sensitive information.
 
 - [Installation and checksum verification](docs/INSTALLATION.md)
 - [Beta testing guide](docs/BETA_TESTING.md)
+- [Contribution guide](CONTRIBUTING.md)
+- [Beta invitation email and short group message](docs/BETA_INVITATION_EMAIL.md)
 - [Version 1.0.0 beta release notes](docs/RELEASE_NOTES_1.0.0.md)
 - [Packaging guide for maintainers](PACKAGING.md)
+
+## License
+
+Mielin is open-source software released under the [MIT License](LICENSE).
+You may use, modify, and distribute the project under those terms. Third-party
+libraries and bundled components remain subject to their respective licenses.

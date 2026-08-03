@@ -3,6 +3,15 @@
 This is the first packaged beta of Mielin, a visual machine-learning workflow
 builder for Windows.
 
+Mielin is released under the [MIT License](https://github.com/abhiram-v1/ML_app/blob/main/LICENSE).
+
+## August 3, 2026 hotfixes
+
+- Fixed Data Source date profiling with pandas 3.
+- Restored XGBoost in the packaged app by bundling its native DLL and VERSION
+  resource. The frozen executable now passes an XGBoost import, fit, and
+  prediction self-test.
+
 ## Highlights
 
 - Node-based ML and deep-learning workflow editors.
@@ -29,14 +38,7 @@ Installed size: approximately 1.3 GB
 Platform: 64-bit Windows 10 or Windows 11
 ```
 
-### August 3, 2026 hotfixes
-
-- Fixed Data Source date profiling with pandas 3.
-- Restored XGBoost in the packaged app by bundling its native DLL and VERSION
-  resource. The frozen executable now passes an XGBoost import, fit, and
-  prediction self-test.
-
-See the [installation and verification guide](https://github.com/abhiram-v1/ML_app/blob/beta/docs/INSTALLATION.md)
+See the [installation and verification guide](https://github.com/abhiram-v1/ML_app/blob/main/docs/INSTALLATION.md)
 before running the beta.
 
 ## Known limitations
@@ -52,5 +54,5 @@ before running the beta.
 
 ## Feedback
 
-Please follow the [Beta Testing Guide](https://github.com/abhiram-v1/ML_app/blob/beta/docs/BETA_TESTING.md)
+Please follow the [Beta Testing Guide](https://github.com/abhiram-v1/ML_app/blob/main/docs/BETA_TESTING.md)
 and use the repository's structured bug or feature request forms.
