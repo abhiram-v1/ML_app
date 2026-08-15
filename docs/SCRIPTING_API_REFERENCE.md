@@ -1788,10 +1788,10 @@ Use these `type_name` strings in `p.add_node(type_name, ...)` when building pipe
 | `type_name` | Display Name |
 |-------------|-------------|
 | `data_cleaner` | Data Cleaner |
-| `feature_scaling` | Feature Scaling |
+| `feature_scaling` | Scale Columns |
 | `categorical_encoding` | Categorical Encoding |
 | `categorical_normalize` | Categorical Normalise |
-| `outlier_treatment` | Outlier Treatment |
+| `outlier_treatment` | Handle Outliers |
 | `distribution_transform` | Distribution Transform |
 | `rare_category_consolidation` | Rare Category Consolidation |
 
@@ -1818,14 +1818,14 @@ Use these `type_name` strings in `p.add_node(type_name, ...)` when building pipe
 `derived_expression` node. A connected expression takes priority over the
 node's fallback properties.
 
-Row Filter evaluates the expression once per row. Selected dataframe columns
+Filter Rows evaluates the expression once per row. Selected dataframe columns
 are available by name:
 
 ```python
 age >= 18 and status == "active"
 ```
 
-Column Select accepts either an explicit list:
+Keep Columns accepts either an explicit list:
 
 ```python
 ["age", "income", "country"]
@@ -1840,7 +1840,7 @@ is_numeric and null_ratio < 0.2 and not starts_with(name, "id_")
 Column predicates can use `name`, `dtype`, `position`, `is_numeric`,
 `is_categorical`, `is_text`, `is_boolean`, `is_datetime`, `n_unique`,
 `null_count`, `null_ratio`, and `columns`. The helpers `starts_with`,
-`ends_with`, `contains`, and `matches` are also available. Column Select
+`ends_with`, `contains`, and `matches` are also available. Keep Columns
 continues to preserve the configured target column.
 
 ### Machine Learning Models
@@ -1866,8 +1866,8 @@ continues to preserve the configured target column.
 
 | `type_name` | Display Name |
 |-------------|-------------|
-| `feature_selection` | Feature Selection |
-| `feature_router` | Feature Router |
+| `feature_selection` | Reduce Dimensions |
+| `feature_router` | Route Columns |
 | `shap_explainer` | SHAP Explainer |
 | `grid_search` | Grid Search |
 | `random_search` | Random Search |
@@ -1883,7 +1883,7 @@ continues to preserve the configured target column.
 | `scatter_plot` | Scatter Plot | — |
 | `line_plot` | Line Plot | — |
 | `histogram` | Histogram | — |
-| `feature_distribution` | Feature Distribution | — |
+| `feature_distribution` | Plot Column Distribution | — |
 | `box_plot` | Box Plot | — |
 | `correlation_heatmap` | Correlation Heatmap | — |
 | `roc_curve` | ROC Curve | — |

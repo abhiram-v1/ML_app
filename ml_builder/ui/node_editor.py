@@ -3,10 +3,11 @@ from __future__ import annotations
 import time
 import uuid
 import random
+import math
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, Signal, QTimer, QSize, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen, QIcon
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal, QTimer, QSize, QPropertyAnimation, QEasingCurve
+from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPainterPathStroker, QPen, QIcon, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QDialog,
     QGraphicsBlurEffect,
@@ -23,12 +24,20 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QVBoxLayout,
     QPushButton,
+    QTextEdit,
 )
 from PySide6.QtCore import Qt, Signal
 
 from ..core.nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, PortDirection, PortSpec, NodeStatus
 from ..core.pipeline import GraphModel
-from .constants import DATASET_MIME_TYPE, MODEL_MIME_TYPE, NODE_MIME_TYPE, COLUMN_MIME_TYPE
+from .constants import (
+    CATEGORY_COLORS,
+    COLUMN_MIME_TYPE,
+    DATASET_MIME_TYPE,
+    DEFAULT_CATEGORY_COLOR,
+    MODEL_MIME_TYPE,
+    NODE_MIME_TYPE,
+)
 from .styles import Colors
 from .undo_manager import UndoManager
 
@@ -43,6 +52,8 @@ from PySide6.QtWidgets import QInputDialog, QLineEdit, QComboBox, QCheckBox, QSp
 from PySide6.QtCore import QMimeData
 from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
 from .widgets import PROPERTY_SCHEMAS, PropertyField, ColorPickerWidget
+from .manual_input_dialog import ManualInputDialog
+from .data_input_dialog import DataInputDialog
 from .training_progress_dialog import DeepLearningModeDialog
 from .performance_manager import get_performance_manager
 from ..core.config_manager import get_global_config_manager
@@ -69,9 +80,30 @@ class NodeDropdownButton(QPushButton):
         self._current_data = ""
         self._current_text = "— Select —"
         self._placeholder = "— Select —"
+        self._chevron_visible = False
         
         self.clicked.connect(self._show_popup)
         self._update_display()
+
+    def setChevronVisible(self, visible: bool) -> None:  # noqa: N802 - Qt naming convention
+        self._chevron_visible = visible
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        if not self._chevron_visible:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        center_x = self.width() - 13
+        center_y = self.height() / 2
+        path = QPainterPath()
+        path.moveTo(center_x - 4, center_y - 2)
+        path.lineTo(center_x, center_y + 2)
+        path.lineTo(center_x + 4, center_y - 2)
+        painter.setPen(QPen(QColor("#aeb8bd"), 1.4))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
     
     def _get_global_bottom_left(self) -> QPoint:
         """Get the global position of the button's bottom-left corner, accounting for graphics view transformations."""
@@ -1126,12 +1158,18 @@ class PortItem(QGraphicsEllipseItem):
         if not pm.should_update_hover(self._hover_throttle_key):
             super().hoverEnterEvent(event)
             return
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.request_hover_repaint()
         self._is_hovered = True
         self.setBrush(QBrush(self._hover_color))
         self.update()
         super().hoverEnterEvent(event)
     
     def hoverLeaveEvent(self, event) -> None:
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.request_hover_repaint()
         self._is_hovered = False
         self.setBrush(QBrush(self._base_color))
         # Dark border for Blender-style
@@ -1196,12 +1234,18 @@ class ConnectionItem(QGraphicsPathItem):
         if not pm.should_update_hover(f"conn_{id(self)}"):
             super().hoverEnterEvent(event)
             return
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.request_hover_repaint()
         self._is_hovered = True
         self.setPen(QPen(QColor(Colors.CONNECTION_HOVER), 3))
         self.update()
         super().hoverEnterEvent(event)
     
     def hoverLeaveEvent(self, event) -> None:
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.request_hover_repaint()
         self._is_hovered = False
         self.setPen(QPen(QColor(Colors.CONNECTION_NORMAL), 2.5))
         # Always update on leave to ensure visual state is correct
@@ -1223,6 +1267,9 @@ class ConnectionItem(QGraphicsPathItem):
                 self._save_state_for_undo()
                 
                 # Start dragging the joint
+                scene = self.scene()
+                if isinstance(scene, NodeGraphScene):
+                    scene.begin_connection_geometry_drag()
                 self._dragging_joint_index = clicked_joint
                 self._drag_start_pos = scene_pos
                 self._selected_joint_index = clicked_joint
@@ -1283,6 +1330,9 @@ class ConnectionItem(QGraphicsPathItem):
             # Stop dragging but keep selection (so Delete key can work)
             self._dragging_joint_index = None
             self._drag_start_pos = None
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                scene.end_connection_geometry_drag()
             # Keep focus so Delete key works
             self.setFocus()
             event.accept()
@@ -1642,11 +1692,25 @@ class ConnectionItem(QGraphicsPathItem):
             path.cubicTo(c1, c2, target_point)
             current_point = target_point
         
-        # prepareGeometryChange() MUST be called before setPath() so Qt
-        # invalidates (erases) the old wire region before drawing the new one.
-        # Without this, ghost trail lines appear when nodes are moved.
+        # Record the old stroked area explicitly. QGraphicsPathItem updates its
+        # new geometry, but partial viewport updates can otherwise retain
+        # antialiased pixels from the previous path in the backing store.
+        scene = self.scene()
+        old_scene_rect = (
+            self.sceneBoundingRect().adjusted(-8, -8, 8, 8)
+            if scene is not None
+            else QRectF()
+        )
+
         self.prepareGeometryChange()
         self.setPath(path)
+
+        if scene is not None:
+            new_scene_rect = self.sceneBoundingRect().adjusted(-8, -8, 8, 8)
+            if not old_scene_rect.isEmpty():
+                scene.update(old_scene_rect)
+            if not new_scene_rect.isEmpty():
+                scene.update(new_scene_rect)
     
     def shape(self) -> QPainterPath:
         """Override shape to make path easier to click (wider hit area)."""
@@ -2058,8 +2122,31 @@ class CommentBoxItem(QGraphicsItem):
         
         menu.exec(event.screenPos())
 
+class PythonExpressionEdit(QTextEdit):
+    """Plain-text editor with Python-style indentation for multiline expressions."""
 
+    _INDENT = "    "
 
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setAcceptRichText(False)
+        self.setTabChangesFocus(False)
+        self.setTabStopDistance(4 * self.fontMetrics().horizontalAdvance(" "))
+        self.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Tab:
+            self.insertPlainText(self._INDENT)
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cursor = self.textCursor()
+            line = cursor.block().text()
+            leading = line[: len(line) - len(line.lstrip(" \t"))]
+            extra = self._INDENT if line.rstrip().endswith(("(", "[", "{")) else ""
+            super().keyPressEvent(event)
+            self.insertPlainText(leading.replace("\t", self._INDENT) + extra)
+            return
+        super().keyPressEvent(event)
 
 
 class NodeItem(QGraphicsItem):
@@ -2091,6 +2178,7 @@ class NodeItem(QGraphicsItem):
     LARGE_NODE_WIDTH = 340    # For complex nodes with many properties
     MIN_NODE_HEIGHT = 80
     CORNER_RADIUS = 6         # Subtle rounded corners for modern look
+    SELECTION_BORDER_WIDTH = 2.5
     # Extra margin so boundingRect includes selection glow and custom highlight (prevents ghost trails when moving)
     PAINT_MARGIN = 10
     EDITOR_SECTION_HEIGHT = 8  # Gap between title and editors
@@ -2179,6 +2267,7 @@ class NodeItem(QGraphicsItem):
         self._inline_editors: Dict[str, QGraphicsProxyWidget] = {}  # Store inline property editors (proxy, being phased out)
         self._painted_editors: List[PaintedEditorBase] = []  # Zero-widget painted editors (new, fast)
         self._active_painted_editor: Optional[PaintedEditorBase] = None  # Editor currently handling a drag
+        self._node_drag_repaint_active = False
         self._n_components_slider: Optional[BlenderSliderWidget] = None  # Reference to n_components slider for feature_selection
         self._insights_panel_proxy: Optional[QGraphicsProxyWidget] = None  # Insights panel for dataset nodes
         self._insights_panel: Optional[DatasetInsightsPanel] = None
@@ -2325,6 +2414,14 @@ class NodeItem(QGraphicsItem):
         # Feature Router - special handling with Refresh button (before schema check)
         if self.instance.definition.type_name == "feature_router":
             self._create_feature_router_button()
+            return
+
+        if self.instance.definition.type_name == "manual_input":
+            self._create_manual_input_button()
+            return
+
+        if self.instance.definition.type_name == "data_input":
+            self._create_data_input_controls()
             return
         
         if not schema:
@@ -2518,9 +2615,9 @@ class NodeItem(QGraphicsItem):
                 success, error_msg = tab.refresh_feature_router_ports(self.instance.node_id)
                 if not success:
                     # Use existing status message system
-                    tab.status_message.emit(f"Feature Router: {error_msg}", False)
+                    tab.status_message.emit(f"Route Columns: {error_msg}", False)
                 else:
-                    tab.status_message.emit("Feature Router: Ports updated successfully", True)
+                    tab.status_message.emit("Route Columns: ports updated successfully", True)
         
         refresh_btn.clicked.connect(on_refresh_clicked)
         
@@ -2529,6 +2626,176 @@ class NodeItem(QGraphicsItem):
         proxy.setPos(editor_x + (editor_width - btn_size) / 2, editor_start_y)
         proxy.setZValue(10)
         self._inline_editors["_refresh_btn"] = proxy
+
+    def _create_manual_input_button(self) -> None:
+        """Show the schema-aware row editor as the node's primary control."""
+        self._clear_inline_editors()
+        try:
+            schema = json.loads(self.instance.properties.get("schema", "[]") or "[]")
+            rows = json.loads(self.instance.properties.get("rows", "[]") or "[]")
+            if not isinstance(schema, list) or not isinstance(rows, list):
+                raise ValueError
+        except (json.JSONDecodeError, TypeError, ValueError):
+            schema, rows = [], []
+
+        editor_start_y = -self.height / 2 + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
+        editor_x = -self.width / 2 + self.PADDING_HORIZONTAL
+        editor_width = max(200, self.width - 2 * self.PADDING_HORIZONTAL)
+        row_count = len(rows)
+        field_count = len(schema)
+        label = f"Edit Rows  ·  {row_count} × {field_count}"
+        button = QPushButton(label)
+        button.setFixedSize(editor_width, 34)
+        button.setToolTip("Define input columns and enter one or more rows for inference")
+
+        def open_editor() -> None:
+            try:
+                current_schema = json.loads(self.instance.properties.get("schema", "[]") or "[]")
+                current_rows = json.loads(self.instance.properties.get("rows", "[]") or "[]")
+            except json.JSONDecodeError:
+                QMessageBox.warning(None, "Invalid manual input", "The stored schema or rows are not valid JSON.")
+                return
+            scene = self.scene()
+            parent = scene.views()[0] if scene and scene.views() else None
+            dialog = ManualInputDialog(current_schema, current_rows, parent)
+            if dialog.exec() != QDialog.Accepted:
+                return
+            if isinstance(scene, NodeGraphScene):
+                scene._save_state()
+            self.instance.properties["schema"] = json.dumps(dialog.get_schema())
+            self.instance.properties["rows"] = json.dumps(dialog.get_rows())
+            self._emit_property_changed("rows")
+            QTimer.singleShot(0, self.refresh_inline_editors)
+
+        button.clicked.connect(open_editor)
+        proxy = QGraphicsProxyWidget(self)
+        proxy.setWidget(button)
+        proxy.setPos(editor_x, editor_start_y)
+        proxy.setZValue(10)
+        self._inline_editors["_manual_input_btn"] = proxy
+
+    def _create_data_input_controls(self) -> None:
+        """Show a visible JSON/Python selector and the literal editor action."""
+        from ..core.data_input import (
+            describe_data_value,
+            literal_to_dataframe,
+            migrate_legacy_table_input,
+            parse_data_literal,
+        )
+
+        self._clear_inline_editors()
+        input_format = migrate_legacy_table_input(self.instance.properties)
+        editor_start_y = -self.height / 2 + self.PADDING_TOP + self.TITLE_HEIGHT + self.EDITOR_SECTION_HEIGHT
+        editor_x = -self.width / 2 + self.PADDING_HORIZONTAL
+        editor_width = max(200, self.width - 2 * self.PADDING_HORIZONTAL)
+
+        container = QWidget()
+        container.setFixedSize(editor_width, 88)
+        container.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        format_label = QLabel("Input Format")
+        format_label.setFixedHeight(14)
+        format_label.setStyleSheet(
+            "color: #a0a0a0; font-size: 10px; font-weight: 500; background: transparent;"
+        )
+        layout.addWidget(format_label)
+
+        format_button = NodeDropdownButton()
+        format_button.setAccessibleName("Input Format")
+        format_button.setChevronVisible(True)
+        format_button.setToolTip("Choose JSON or Python Literal")
+        format_button.setFixedHeight(26)
+        format_button.addItem("JSON", "json")
+        format_button.addItem("Python Literal", "python")
+        format_button.setCurrentByData(input_format)
+        format_button.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #2a3a4a;
+                border: 1px solid #3a4a5a;
+                border-radius: 3px;
+                padding: 3px 28px 3px 8px;
+                color: #e0e0e0;
+                font-size: 10px;
+                text-align: left;
+            }
+            QPushButton:hover {
+                background-color: #3a4a5a;
+                border-color: #4a6fa5;
+            }
+            QPushButton:pressed { background-color: #223140; }
+            """
+        )
+        layout.addWidget(format_button)
+
+        try:
+            value = parse_data_literal(self.instance.properties.get("content", "{}"), input_format)
+            frame = literal_to_dataframe(value)
+            summary = (
+                f"Records · {frame.shape[0]} × {frame.shape[1]}"
+                if frame is not None
+                else describe_data_value(value)
+            )
+        except ValueError:
+            summary = "Invalid value"
+
+        edit_button = QPushButton(f"Edit Data  ·  {summary}")
+        edit_button.setFixedHeight(34)
+        edit_button.setToolTip("Enter JSON, safe Python literals, or table rows")
+        layout.addWidget(edit_button)
+
+        def save_before_edit() -> None:
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                scene._save_state()
+
+        def on_format_changed(new_format: str) -> None:
+            import pprint
+
+            save_before_edit()
+            old_format = (self.instance.properties.get("format") or "json").lower()
+            current_content = self.instance.properties.get("content", "{}")
+            try:
+                value = parse_data_literal(current_content, old_format)
+            except ValueError:
+                value = None
+            if value is not None:
+                self.instance.properties["content"] = (
+                    json.dumps(value, indent=2, ensure_ascii=False)
+                    if new_format == "json"
+                    else pprint.pformat(value, width=100, sort_dicts=False)
+                )
+            self.instance.properties["format"] = new_format
+            self._emit_property_changed("format")
+            QTimer.singleShot(0, self.refresh_inline_editors)
+
+        def open_editor() -> None:
+            scene = self.scene()
+            parent = scene.views()[0] if scene and scene.views() else None
+            current_format = (self.instance.properties.get("format") or "json").lower()
+            dialog = DataInputDialog(
+                current_format,
+                self.instance.properties.get("content", "{}"),
+                parent,
+            )
+            if dialog.exec() != QDialog.Accepted:
+                return
+            save_before_edit()
+            self.instance.properties["content"] = dialog.content()
+            self._emit_property_changed("content")
+            QTimer.singleShot(0, self.refresh_inline_editors)
+
+        format_button.valueChanged.connect(on_format_changed)
+        edit_button.clicked.connect(open_editor)
+
+        proxy = QGraphicsProxyWidget(self)
+        proxy.setWidget(container)
+        proxy.setPos(editor_x, editor_start_y)
+        proxy.setZValue(10)
+        self._inline_editors["_data_input_controls"] = proxy
     
     def _get_python_code_dynamic_schema(self) -> Dict[str, PropertyField]:
         """Get dynamic property schema for python_code nodes from parsed parameters."""
@@ -2822,6 +3089,9 @@ class NodeItem(QGraphicsItem):
             # For categorical_encoding, use the special per-column encoding selector (keep as proxy — complex widget)
             if node_type == "categorical_encoding":
                 return self._create_per_column_encoding_selector(prop_key, prop_field, current_value, width)
+            # Scale Columns supports a distinct scaler for every selected column.
+            if node_type == "feature_scaling":
+                return self._create_per_column_scaling_selector(prop_key, prop_field, current_value, width)
             # For rename_columns, use the special per-column renaming selector
             if node_type == "rename_columns":
                 return self._create_per_column_rename_selector(prop_key, prop_field, current_value, width)
@@ -2858,6 +3128,10 @@ class NodeItem(QGraphicsItem):
                 return None
             if prop_key in ("encoding_method", "handle_unknown", "hash_features"):
                 return None
+
+        # The mapping is edited through the column/scaler rows, never as raw JSON.
+        if node_type == "feature_scaling" and prop_key == "column_scalers":
+            return None
         
         # For rename_columns: hide all other properties - only show per-column selector
         if node_type == "rename_columns":
@@ -3237,6 +3511,186 @@ class NodeItem(QGraphicsItem):
         # Initial build
         rebuild_rows()
         
+        return container
+
+    def _create_per_column_scaling_selector(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
+        """Create column rows that allow a different scaling method per column."""
+        import json
+
+        container = QWidget()
+        container.setStyleSheet("background: transparent;")
+        container.setMinimumWidth(width)
+
+        main_layout = QVBoxLayout(container)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(4)
+
+        label = QLabel("Columns & Scaling")
+        label.setStyleSheet("""
+            QLabel {
+                color: #a0a0a0;
+                font-size: 10px;
+                font-weight: 500;
+                background: transparent;
+                padding: 0;
+                margin: 0;
+            }
+        """)
+        label.setFixedHeight(14)
+        main_layout.addWidget(label)
+
+        selector = MultiColumnSelectorButton(self, prop_key)
+        selector.setFixedHeight(22)
+        selector.setStyleSheet("""
+            QPushButton {
+                background-color: #1e1e1e;
+                border: 1px solid #2a2a2a;
+                border-radius: 3px;
+                padding: 2px 8px;
+                color: #e0e0e0;
+                font-size: 10px;
+                text-align: left;
+            }
+            QPushButton:hover {
+                border: 1px solid #4a6fa5;
+                background-color: #252525;
+            }
+            QPushButton:pressed {
+                background-color: #1a1a1a;
+            }
+        """)
+        if current_value:
+            selector.setSelectedColumns(current_value)
+        main_layout.addWidget(selector)
+
+        rows_widget = QWidget()
+        rows_widget.setStyleSheet("background: transparent;")
+        rows_layout = QVBoxLayout(rows_widget)
+        rows_layout.setContentsMargins(0, 8, 0, 0)
+        rows_layout.setSpacing(8)
+        main_layout.addWidget(rows_widget)
+
+        container._row_widgets = []
+        scaling_options = ["standard", "minmax", "robust", "maxabs"]
+        default_scaling = self.instance.properties.get("scaling_method", "standard")
+        node_item = self
+
+        def get_column_scalers() -> dict:
+            raw = node_item.instance.properties.get("column_scalers", "{}")
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (json.JSONDecodeError, TypeError):
+                return {}
+
+        def save_column_scalers(scalers: dict) -> None:
+            node_item.instance.properties["column_scalers"] = json.dumps(scalers)
+            node_item._emit_property_changed("column_scalers")
+
+        def create_scaling_dropdown(col_name: str, current_method: str) -> QPushButton:
+            button = NodeDropdownButton()
+            button.setFixedHeight(20)
+            button.setFixedWidth(width // 2 - 4)
+            button.setStyleSheet("""
+                QPushButton {
+                    background-color: #2a3a4a;
+                    border: 1px solid #3a4a5a;
+                    border-radius: 2px;
+                    padding: 2px 6px;
+                    color: #e0e0e0;
+                    font-size: 10px;
+                    text-align: left;
+                }
+                QPushButton:hover {
+                    background-color: #3a4a5a;
+                    border: 1px solid #4a6fa5;
+                }
+            """)
+            for method in scaling_options:
+                button.addItem(method, method)
+            button.setCurrentByData(current_method)
+
+            def on_scaling_changed(new_method: str) -> None:
+                scalers = get_column_scalers()
+                scalers[col_name] = new_method
+                save_column_scalers(scalers)
+
+            button.valueChanged.connect(on_scaling_changed)
+            return button
+
+        def create_column_row(col_name: str, method: str) -> QWidget:
+            row = QWidget()
+            row.setFixedHeight(28)
+            row.setStyleSheet("background: transparent;")
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(4)
+
+            display_name = col_name if len(col_name) <= 12 else col_name[:10] + "..."
+            col_label = QLabel(display_name)
+            col_label.setFixedWidth(width // 2 - 4)
+            col_label.setFixedHeight(20)
+            col_label.setStyleSheet("""
+                QLabel {
+                    color: #c0c0c0;
+                    font-size: 10px;
+                    background: #1e1e1e;
+                    border: 1px solid #2a2a2a;
+                    border-radius: 2px;
+                    padding: 2px 4px;
+                }
+            """)
+            col_label.setToolTip(col_name)
+            row_layout.addWidget(col_label)
+            row_layout.addWidget(create_scaling_dropdown(col_name, method))
+            return row
+
+        def rebuild_rows() -> None:
+            for row_widget in container._row_widgets:
+                rows_layout.removeWidget(row_widget)
+                row_widget.deleteLater()
+            container._row_widgets.clear()
+
+            columns_str = node_item.instance.properties.get(prop_key, "")
+            columns = [c.strip() for c in columns_str.split(",") if c.strip()]
+            if not columns:
+                container.setFixedHeight(42)
+                node_item.prepareGeometryChange()
+                node_item._update_size()
+                node_item._reposition_inline_editors()
+                node_item._update_ports()
+                node_item.update()
+                return
+
+            scalers = get_column_scalers()
+            selected_scalers = {
+                col: scalers.get(col, default_scaling)
+                for col in columns
+            }
+            if selected_scalers != scalers:
+                save_column_scalers(selected_scalers)
+
+            for col in columns:
+                row = create_column_row(col, selected_scalers[col])
+                rows_layout.addWidget(row)
+                container._row_widgets.append(row)
+
+            container.setFixedHeight(50 + (len(columns) * 36))
+            node_item.prepareGeometryChange()
+            node_item._update_size()
+            node_item._reposition_inline_editors()
+            node_item._update_ports()
+            node_item.update()
+
+        def on_columns_changed(columns_str: str) -> None:
+            node_item.instance.properties[prop_key] = columns_str
+            node_item.instance.properties["columns_user_override"] = "true"
+            node_item.instance.properties.pop("columns_auto_applied", None)
+            node_item._emit_property_changed(prop_key)
+            QTimer.singleShot(10, rebuild_rows)
+
+        selector.columnsChanged.connect(on_columns_changed)
+        rebuild_rows()
         return container
 
     def _create_per_column_rename_selector(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
@@ -3862,13 +4316,13 @@ class NodeItem(QGraphicsItem):
         return container
 
     def _create_derived_expression_editor(self, prop_key: str, prop_field: PropertyField, current_value: str, width: int) -> QWidget:
-        """Editor for Derived Expression: multi-line expression only. Column list uses same multi-column selector as drop_columns."""
-        from PySide6.QtWidgets import QTextEdit
+        """Build the minimal expression editor with live validity feedback."""
         from PySide6.QtGui import QFontDatabase
         from .code_editor import PythonHighlighter
+        from ..core.expression_evaluator import ExpressionEvaluator
 
         container = QWidget()
-        container.setFixedHeight(90)
+        container.setFixedHeight(132)
         container.setFixedWidth(width)
         container.setStyleSheet("background: transparent;")
 
@@ -3876,10 +4330,7 @@ class NodeItem(QGraphicsItem):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
 
-        label_text = prop_field.label
-        if "(" in label_text:
-            label_text = label_text.split("(")[0].strip()
-        label = QLabel(label_text)
+        label = QLabel("Expression")
         label.setStyleSheet(
             """
             QLabel {
@@ -3895,12 +4346,13 @@ class NodeItem(QGraphicsItem):
         label.setFixedHeight(14)
         layout.addWidget(label)
 
-        text_edit = QTextEdit()
+        text_edit = PythonExpressionEdit()
         font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
         font.setPointSize(10)
         text_edit.setFont(font)
         text_edit.setPlainText(str(current_value) if current_value else (prop_field.default or ""))
-        PythonHighlighter(text_edit.document())
+        self._expression_highlighter = PythonHighlighter(text_edit.document())
+        text_edit.setMinimumHeight(78)
         text_edit.setStyleSheet(
             """
             QTextEdit {
@@ -3922,13 +4374,36 @@ class NodeItem(QGraphicsItem):
         )
         layout.addWidget(text_edit, 1)
 
+        validation_label = QLabel()
+        validation_label.setMinimumHeight(14)
+        validation_label.setStyleSheet("font-size: 9px; padding: 1px 2px; background: transparent;")
+        layout.addWidget(validation_label)
+
+        evaluator = ExpressionEvaluator()
+
+        def update_validation(text: str) -> None:
+            if not text.strip():
+                validation_label.setText("Invalid")
+                validation_label.setStyleSheet("color: #8f9aa3; font-size: 9px; padding: 1px 2px; background: transparent;")
+                return
+            valid, message = evaluator.validate(text)
+            if valid:
+                validation_label.setText("Valid")
+                validation_label.setStyleSheet("color: #63c174; font-size: 9px; padding: 1px 2px; background: transparent;")
+            else:
+                validation_label.setText("Invalid")
+                validation_label.setToolTip(message)
+                validation_label.setStyleSheet("color: #ef8b78; font-size: 9px; padding: 1px 2px; background: transparent;")
+
         def on_text_changed() -> None:
             text = text_edit.toPlainText()
             if self.instance:
                 self.instance.properties[prop_key] = text
+            update_validation(text)
             self._emit_property_changed(prop_key)
 
         text_edit.textChanged.connect(on_text_changed)
+        update_validation(text_edit.toPlainText())
 
         return container
     
@@ -5125,6 +5600,7 @@ class NodeItem(QGraphicsItem):
                 "Data":                    "#29b6f6",  # bright sky blue
                 "Processing":              "#9ccc65",  # vivid lime green
                 "Models":                  "#ffca28",  # vivid amber
+                "Model Tuning":            "#ffb74d",  # warm orange
                 "Architecture":            "#ff7043",  # vivid deep orange
                 "Activation":              "#f06292",  # vivid pink
                 "Init & Regularization":   "#ba68c8",  # vivid purple
@@ -5156,7 +5632,7 @@ class NodeItem(QGraphicsItem):
             border_width = 1
             if self.isSelected():
                 border_color = QColor(Colors.NODE_BORDER_SELECTED)
-                border_width = 2
+                border_width = self.SELECTION_BORDER_WIDTH
             if is_paused:
                 border_color = QColor(Colors.TEXT_DISABLED)
                 bg_color = bg_color.darker(120)
@@ -5222,7 +5698,7 @@ class NodeItem(QGraphicsItem):
             border_c = _accent_dim
             border_w = 1
             if self.isSelected():
-                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = 2
+                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = self.SELECTION_BORDER_WIDTH
             if is_paused:
                 border_c = QColor(Colors.TEXT_DISABLED)
             elif self.instance.status == NodeStatus.RUNNING:
@@ -5259,7 +5735,7 @@ class NodeItem(QGraphicsItem):
             # Selection outer ring
             if self.isSelected():
                 glow_c = QColor(Colors.NODE_BORDER_SELECTED); glow_c.setAlpha(80)
-                painter.setPen(QPen(glow_c, 1))
+                painter.setPen(QPen(glow_c, 1.25))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawRoundedRect(rect.adjusted(-2, -2, 2, 2),
                                         self.CORNER_RADIUS + 2, self.CORNER_RADIUS + 2)
@@ -5291,7 +5767,7 @@ class NodeItem(QGraphicsItem):
                 border_c = QColor("#484848"); border_w = 1
 
             if self.isSelected():
-                border_c = border_c.lighter(140); border_w = 2
+                border_c = border_c.lighter(140); border_w = self.SELECTION_BORDER_WIDTH
 
             # Body — neon uses a darker variant of the theme node background
             body_c = QColor(Colors.NODE_BACKGROUND).darker(130)
@@ -5343,7 +5819,7 @@ class NodeItem(QGraphicsItem):
             border_c = _accent_border
             border_w = 1
             if self.isSelected():
-                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = 1.5
+                border_c = QColor(Colors.NODE_BORDER_SELECTED); border_w = self.SELECTION_BORDER_WIDTH
             if is_paused:
                 border_c = QColor(255, 255, 255, 10)
             elif self.instance.status == NodeStatus.RUNNING:
@@ -5585,15 +6061,62 @@ class NodeItem(QGraphicsItem):
             )
             painter.drawText(label_rect, Qt.AlignRight | Qt.AlignVCenter | Qt.TextSingleLine, name)
 
+    def _visual_scene_bounds(self) -> QRectF:
+        """Scene bounds for the node and every embedded proxy/editor child."""
+        local_bounds = self.boundingRect()
+        child_bounds = self.childrenBoundingRect()
+        if not child_bounds.isEmpty():
+            local_bounds = local_bounds.united(child_bounds)
+        return self.mapRectToScene(local_bounds).adjusted(-6, -6, 6, 6)
+
+    def _invalidate_move_regions(self, proposed_position: QPointF) -> None:
+        """Erase both old and future subtree pixels before Qt moves the item."""
+        scene = self.scene()
+        if not isinstance(scene, NodeGraphScene):
+            return
+
+        old_bounds = self._visual_scene_bounds()
+        new_bounds = old_bounds.translated(proposed_position - self.pos())
+
+        # QGraphicsProxyWidget descendants use the viewport backing store. Ask
+        # each view to repaint the mapped rectangles explicitly; this closes a
+        # long-standing Qt partial-update gap that leaves horizontal slices.
+        needs_scene_regions = not scene.views()
+        for view in scene.views():
+            viewport = view.viewport()
+            if viewport is None:
+                continue
+            if (
+                view.viewportUpdateMode()
+                == QGraphicsView.ViewportUpdateMode.FullViewportUpdate
+            ):
+                viewport.update()
+                continue
+            needs_scene_regions = True
+            old_view_rect = view.mapFromScene(old_bounds).boundingRect().adjusted(-2, -2, 2, 2)
+            new_view_rect = view.mapFromScene(new_bounds).boundingRect().adjusted(-2, -2, 2, 2)
+            viewport.update(old_view_rect)
+            viewport.update(new_view_rect)
+        if needs_scene_regions:
+            scene.invalidate(old_bounds, QGraphicsScene.SceneLayer.AllLayers)
+            scene.invalidate(new_bounds, QGraphicsScene.SceneLayer.AllLayers)
+
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionChange:
+            proposed_position = QPointF(value)
             # Snap to grid if the setting is enabled
             cm = get_global_config_manager()
             if cm is not None and cm.get_canvas_snap_to_grid():
                 grid_size = 20
-                x = round(value.x() / grid_size) * grid_size
-                y = round(value.y() / grid_size) * grid_size
-                return QPointF(x, y)
+                proposed_position = QPointF(
+                    round(proposed_position.x() / grid_size) * grid_size,
+                    round(proposed_position.y() / grid_size) * grid_size,
+                )
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                proposed_position = scene.clamp_node_position(self, proposed_position)
+            self._invalidate_move_regions(proposed_position)
+            return proposed_position
         elif change == QGraphicsItem.ItemSceneHasChanged:
             # Item was added to or removed from scene
             if value:  # Added to scene
@@ -5611,6 +6134,7 @@ class NodeItem(QGraphicsItem):
                 scene._update_comment_boxes_for_node(self.instance.node_id)
                 # Single deferred refresh of connections for THIS node only
                 scene._schedule_connection_refresh(self.instance.node_id)
+                scene.navigation_activity.emit()
             # Update insights panel position
             self._update_insights_panel_position()
         elif change == QGraphicsItem.GraphicsItemChange.ItemTransformHasChanged:
@@ -5680,25 +6204,51 @@ class NodeItem(QGraphicsItem):
         # Do NOT call refresh_inline_editors() as that can trigger unnecessary updates
         self.update()
     
+    def _update_painted_editor_hover(self, pos: Optional[QPointF]) -> QRectF:
+        """Update painted-editor hover and repaint only their opaque control area."""
+        dirty_rect = QRectF()
+        for ped in self._painted_editors:
+            hovered = pos is not None and ped.hit_test(pos)
+            if ped.set_hover(hovered):
+                control_rect = getattr(ped, "_ctrl_rect", QRectF())
+                if not control_rect.isEmpty():
+                    dirty_rect = (
+                        QRectF(control_rect)
+                        if dirty_rect.isEmpty()
+                        else dirty_rect.united(control_rect)
+                    )
+        if not dirty_rect.isEmpty():
+            # Hover changes only the inline control. Repainting boundingRect()
+            # here dirties the node's transparent PAINT_MARGIN; on Qt/Windows
+            # MinimalViewportUpdate that exposed the right and bottom edges of
+            # the dirty region as an L-shaped backing-store seam.
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                scene.request_hover_repaint()
+            self.update(dirty_rect.adjusted(-2, -2, 2, 2))
+        return dirty_rect
+
+    def hoverEnterEvent(self, event) -> None:
+        """Paint one complete frame when the cursor crosses the node boundary."""
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            # Request this before the base handler can queue its item-sized
+            # dirty region. Bare node borders do not change editor hover state,
+            # so the editor-only repaint path cannot cover this transition.
+            scene.request_hover_repaint()
+        super().hoverEnterEvent(event)
+
     def hoverMoveEvent(self, event) -> None:
         """Forward hover to painted editors for highlight feedback."""
-        pos = event.pos()
-        needs_update = False
-        for ped in self._painted_editors:
-            if ped.set_hover(ped.hit_test(pos)):
-                needs_update = True
-        if needs_update:
-            self.update()
+        self._update_painted_editor_hover(event.pos())
         super().hoverMoveEvent(event)
 
     def hoverLeaveEvent(self, event) -> None:
         """Clear hover state on all painted editors."""
-        needs_update = False
-        for ped in self._painted_editors:
-            if ped.set_hover(False):
-                needs_update = True
-        if needs_update:
-            self.update()
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.request_hover_repaint()
+        self._update_painted_editor_hover(None)
         super().hoverLeaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
@@ -5773,14 +6323,29 @@ class NodeItem(QGraphicsItem):
                 self.update()
                 event.accept()
                 return
+        if event.buttons() & Qt.LeftButton and not self._node_drag_repaint_active:
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                for view in scene.views():
+                    begin_drag = getattr(view, "begin_interactive_node_drag", None)
+                    if callable(begin_drag):
+                        begin_drag()
+                self._node_drag_repaint_active = True
         super().mouseMoveEvent(event)
+        if self._node_drag_repaint_active:
+            scene = self.scene()
+            if isinstance(scene, NodeGraphScene):
+                for view in scene.views():
+                    view.viewport().update()
 
     def mouseReleaseEvent(self, event) -> None:
         # Finish any active painted editor interaction (slider release)
         if self._active_painted_editor:
             self._active_painted_editor.handle_release(event.pos(), self)
             self._active_painted_editor = None
-            self.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
+            # Nodes can contain QGraphicsProxyWidget controls. Device-coordinate
+            # caching retains stale child-widget strips when the parent moves.
+            self.setCacheMode(QGraphicsItem.NoCache)
             self.update()
 
         super().mouseReleaseEvent(event)
@@ -5788,8 +6353,18 @@ class NodeItem(QGraphicsItem):
         # This time we can update position since movement is complete
         scene = self.scene()
         if isinstance(scene, NodeGraphScene):
-            # Refresh connections one final time after movement completes
-            scene.refresh_connections()
+            # Refresh only wires attached to this node. A full graph refresh on
+            # every release causes avoidable repaint spikes in large pipelines.
+            scene.refresh_connections(dirty_node_ids={self.instance.node_id})
+            for view in scene.views():
+                if self._node_drag_repaint_active:
+                    end_drag = getattr(view, "end_interactive_node_drag", None)
+                    if callable(end_drag):
+                        end_drag()
+                cleanup = getattr(view, "refresh_after_node_drag", None)
+                if callable(cleanup):
+                    cleanup()
+            self._node_drag_repaint_active = False
             
             for comment_box in scene._comment_boxes.values():
                 if self.instance.node_id in comment_box.contained_nodes:
@@ -6197,12 +6772,22 @@ class NodeItem(QGraphicsItem):
 
 
 class NodeGraphScene(QGraphicsScene):
+    CANVAS_WIDTH = 24000.0
+    CANVAS_HEIGHT = 16000.0
+    CANVAS_RECT = QRectF(
+        -CANVAS_WIDTH / 2,
+        -CANVAS_HEIGHT / 2,
+        CANVAS_WIDTH,
+        CANVAS_HEIGHT,
+    )
+
     node_selected = Signal(object)
     connection_created = Signal(object)  # Emits Connection object
     state_changed = Signal()  # Emitted when state changes (for undo/redo)
     generate_pipeline_requested = Signal(str)  # Emits node_id for dataset nodes requesting pipeline generation
     properties_changed = Signal(str, dict)  # Emits (node_id, properties) when node properties change
     generate_graph_requested = Signal(str)  # Emits node_id for visualization nodes requesting graph generation
+    navigation_activity = Signal()  # Node/map geometry changed; reveal the navigator.
 
     def __init__(self, registry: NodeRegistry, dataset_manager=None, data_inspector=None) -> None:
         super().__init__()
@@ -6218,10 +6803,11 @@ class NodeGraphScene(QGraphicsScene):
         self._drag_connection: Optional[ConnectionItem] = None
         self._drag_source_port: Optional[PortItem] = None
         self._undo_manager: Optional[UndoManager] = None
+        self._grid_tile_cache: Dict[Tuple[int, int, int, int], QPixmap] = {}
 
-        # Large scene rect like Unreal Engine Blueprints - effectively infinite workspace
-        # Using a very large rect that expands as needed
-        self.setSceneRect(-50000, -50000, 100000, 100000)
+        # A generous but finite workspace keeps navigation and scrollbar maths
+        # precise and prevents nodes from disappearing into unbounded space.
+        self.setSceneRect(QRectF(self.CANVAS_RECT))
         self.setBackgroundBrush(QBrush(QColor(Colors.BACKGROUND_PRIMARY)))
         self.selectionChanged.connect(self._notify_selection)
         self._selection_toolbar_proxy: Optional[QGraphicsProxyWidget] = None
@@ -6232,6 +6818,27 @@ class NodeGraphScene(QGraphicsScene):
     def set_undo_manager(self, undo_manager: UndoManager) -> None:
         """Set the undo manager for this scene."""
         self._undo_manager = undo_manager
+
+    def request_hover_repaint(self) -> None:
+        """Ask attached views for one complete frame after a hover transition."""
+        for view in self.views():
+            request_frame = getattr(view, "request_hover_repaint", None)
+            if callable(request_frame):
+                request_frame()
+
+    def begin_connection_geometry_drag(self) -> None:
+        """Keep complete frames active while a connection path changes shape."""
+        for view in self.views():
+            begin_drag = getattr(view, "begin_interactive_connection_drag", None)
+            if callable(begin_drag):
+                begin_drag()
+
+    def end_connection_geometry_drag(self) -> None:
+        """Restore optimized painting after connection geometry stops changing."""
+        for view in self.views():
+            end_drag = getattr(view, "end_interactive_connection_drag", None)
+            if callable(end_drag):
+                end_drag()
     
     def _save_state(self) -> None:
         """Save current state for undo/redo."""
@@ -6249,79 +6856,78 @@ class NodeGraphScene(QGraphicsScene):
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
         """Draw modern grid background - supports infinite scrolling like Unreal Blueprints.
 
-        Optimized with batch line drawing for better performance during panning.
+        Uses a cached texture tile instead of rebuilding and alpha-blending
+        hundreds of viewport-spanning vector lines on every partial repaint.
         Respects performance mode to reduce CPU/GPU usage during training.
         """
-        # Fill with the current theme background instead of using the cached brush,
-        # so theme changes are reflected immediately without restarting.
-        painter.fillRect(rect, QBrush(QColor(Colors.BACKGROUND_PRIMARY)))
+        rect = rect.intersected(self.sceneRect())
+        if rect.isEmpty():
+            return
+        background = QColor(Colors.BACKGROUND_PRIMARY)
         
         # Check user setting first - honour the "Show grid lines" toggle
         cm = get_global_config_manager()
         if cm is not None and not cm.get_canvas_show_grid():
+            painter.fillRect(rect, background)
             return
 
         # Check performance mode - skip grid in minimal mode
         pm = get_performance_manager()
         if not pm.limits.enable_grid_lines:
+            painter.fillRect(rect, background)
             return
         
-        # Draw subtle grid pattern that extends infinitely
-        grid_size = 20
-        left = int(rect.left()) - (int(rect.left()) % grid_size)
-        top = int(rect.top()) - (int(rect.top()) % grid_size)
-        
-        right_bound = rect.right()
-        top_bound = rect.top()
-        bottom_bound = rect.bottom()
-        left_bound = rect.left()
-        
-        # In training mode, use larger grid size to reduce line count
-        if pm.is_training:
-            grid_size = 40  # Double the grid size during training
-        
-        # Use QLineF list for batch drawing (much faster than individual drawLine calls)
-        lines: List[QLineF] = []
-        
-        # Vertical lines - draw only what's visible
-        x = left
-        while x < right_bound:
-            lines.append(QLineF(x, top_bound, x, bottom_bound))
-            x += grid_size
-        
-        # Horizontal lines - draw only what's visible
-        y = top
-        while y < bottom_bound:
-            lines.append(QLineF(left_bound, y, right_bound, y))
-            y += grid_size
-        
-        # Draw major grid lines (every 10th line) slightly more visible
-        major_grid_size = grid_size * 5  # Reduced from 10x to 5x for cleaner look
-        major_left = int(rect.left()) - (int(rect.left()) % major_grid_size)
-        major_top = int(rect.top()) - (int(rect.top()) % major_grid_size)
-        
-        major_lines: List[QLineF] = []
-        # Major vertical lines
-        x = major_left
-        while x < right_bound:
-            major_lines.append(QLineF(x, top_bound, x, bottom_bound))
-            x += major_grid_size
-        
-        # Major horizontal lines
-        y = major_top
-        while y < bottom_bound:
-            major_lines.append(QLineF(left_bound, y, right_bound, y))
-            y += major_grid_size
-        
-        # Batch draw minor grid lines (single call for all lines)
-        painter.setPen(QPen(QColor(Colors.BORDER_LIGHT), 1))
-        if lines:
-            painter.drawLines(lines)
-        
-        # Batch draw major grid lines (single call for all lines)
-        painter.setPen(QPen(QColor(Colors.BORDER_LIGHT).lighter(120), 1.5))
-        if major_lines:
-            painter.drawLines(major_lines)
+        # Build the tile in an oversampled pixmap and map it back into scene
+        # coordinates. Pen widths account for view scale so the grid remains
+        # approximately one device pixel wide while zooming.
+        grid_size = 40 if pm.is_training else 20
+        minor_color = QColor(Colors.BORDER_LIGHT)
+        minor_color.setAlpha(72)
+        major_color = QColor(Colors.BORDER_LIGHT).lighter(125)
+        major_color.setAlpha(138)
+
+        raw_scale = max(abs(painter.worldTransform().m11()), 0.05)
+        view_scale = max(round(raw_scale * 20) / 20, 0.05)
+        cache_key = (
+            grid_size,
+            int(round(view_scale * 20)),
+            int(background.rgba()),
+            int(QColor(Colors.BORDER_LIGHT).rgba()),
+        )
+        tile = self._grid_tile_cache.get(cache_key)
+        if tile is None:
+            # Keep the cache bounded during long sessions with many zoom levels.
+            if len(self._grid_tile_cache) >= 24:
+                self._grid_tile_cache.clear()
+
+            oversample = 4
+            major_grid_size = grid_size * 5
+            tile_extent = major_grid_size * oversample
+            tile = QPixmap(tile_extent, tile_extent)
+            tile.fill(background)
+
+            tile_painter = QPainter(tile)
+            tile_painter.setRenderHint(QPainter.Antialiasing, False)
+            minor_pen = QPen(minor_color, oversample / view_scale)
+            tile_painter.setPen(minor_pen)
+            minor_step = grid_size * oversample
+            for offset in range(0, tile_extent, minor_step):
+                tile_painter.drawLine(offset, 0, offset, tile_extent)
+                tile_painter.drawLine(0, offset, tile_extent, offset)
+
+            major_pen = QPen(major_color, 1.25 * oversample / view_scale)
+            tile_painter.setPen(major_pen)
+            tile_painter.drawLine(0, 0, 0, tile_extent)
+            tile_painter.drawLine(0, 0, tile_extent, 0)
+            tile_painter.end()
+            self._grid_tile_cache[cache_key] = tile
+
+        brush = QBrush(tile)
+        brush.setTransform(QTransform.fromScale(0.25, 0.25))
+        painter.save()
+        painter.setBrushOrigin(QPointF(0, 0))
+        painter.fillRect(rect, brush)
+        painter.restore()
 
     def _get_next_spawn_use_order(self, target_val: int) -> str:
         """Find the next available execution order for spawn_use to prevent collisions."""
@@ -6335,6 +6941,23 @@ class NodeGraphScene(QGraphicsScene):
         while target_val in used_orders:
             target_val += 1
         return str(target_val)
+
+    def clamp_node_position(self, item: NodeItem, position: QPointF) -> QPointF:
+        """Keep a node's complete painted bounds inside the fixed canvas."""
+        canvas = self.sceneRect()
+        local_bounds = item.boundingRect()
+        child_bounds = item.childrenBoundingRect()
+        if not child_bounds.isEmpty():
+            local_bounds = local_bounds.united(child_bounds)
+
+        minimum_x = canvas.left() - local_bounds.left()
+        maximum_x = canvas.right() - local_bounds.right()
+        minimum_y = canvas.top() - local_bounds.top()
+        maximum_y = canvas.bottom() - local_bounds.bottom()
+        return QPointF(
+            min(max(position.x(), minimum_x), maximum_x),
+            min(max(position.y(), minimum_y), maximum_y),
+        )
 
     def create_node(self, definition: NodeDefinition, position: QPointF, properties: Optional[Dict[str, str]] = None) -> NodeInstance:
         self._save_state()
@@ -6353,22 +6976,16 @@ class NodeGraphScene(QGraphicsScene):
         )
         self.graph_model.add_node(instance)
         item = NodeItem(instance)
-        item.setPos(position)
         self.addItem(item)
+        position = self.clamp_node_position(item, position)
+        item.setPos(position)
+        instance.position = (position.x(), position.y())
         self._node_items[node_id] = item
+        self.navigation_activity.emit()
         
         # Spawn Use needs editor rebuild after being added to scene (scene is None during __init__)
         if definition.type_name == "spawn_use":
             item.refresh_inline_editors()
-        
-        # Expand scene rect if node is placed outside current bounds (like Unreal Blueprints)
-        node_rect = item.boundingRect()
-        node_scene_rect = node_rect.translated(position)
-        current_scene_rect = self.sceneRect()
-        if not current_scene_rect.contains(node_scene_rect):
-            # Expand scene rect to include the new node with padding
-            expanded_rect = current_scene_rect.united(node_scene_rect.adjusted(-1000, -1000, 1000, 1000))
-            self.setSceneRect(expanded_rect)
         
         return instance
 
@@ -6397,9 +7014,18 @@ class NodeGraphScene(QGraphicsScene):
         if port_item.port_spec.direction == PortDirection.INPUT:
             # allow drag from input if a connection exists to break it later
             return
+        if self._drag_connection is not None:
+            self._clear_drag_connection()
+        self.begin_connection_geometry_drag()
         self._drag_source_port = port_item
-        self._drag_connection = ConnectionItem(port_item)
-        self.addItem(self._drag_connection)
+        try:
+            self._drag_connection = ConnectionItem(port_item)
+            self.addItem(self._drag_connection)
+        except Exception:
+            self._drag_connection = None
+            self._drag_source_port = None
+            self.end_connection_geometry_drag()
+            raise
 
     def handle_port_released(self, port_item: PortItem) -> None:
         if self._drag_connection and self._drag_source_port:
@@ -6431,10 +7057,13 @@ class NodeGraphScene(QGraphicsScene):
         return None
 
     def _clear_drag_connection(self) -> None:
+        had_drag_connection = self._drag_connection is not None
         if self._drag_connection:
             self.removeItem(self._drag_connection)
         self._drag_connection = None
         self._drag_source_port = None
+        if had_drag_connection:
+            self.end_connection_geometry_drag()
 
     def _finalize_connection(self, source_port: PortItem, target_port: PortItem) -> None:
         self._save_state()
@@ -7075,6 +7704,7 @@ class NodeGraphScene(QGraphicsScene):
             if node_id in node_ids:
                 node_ids.remove(node_id)
                 self.graph_model.update_comment_box(comment_id, node_ids=node_ids)
+        self.navigation_activity.emit()
 
     # Number of nodes added per event-loop tick during incremental loading.
     # Lower = more responsive UI; higher = faster total load time.
@@ -7093,6 +7723,7 @@ class NodeGraphScene(QGraphicsScene):
         self._connection_items.clear()
         self._comment_boxes.clear()
         self.graph_model = graph
+        self.navigation_activity.emit()
 
         nodes = list(graph.nodes.values())
         if len(nodes) <= self._RENDER_BATCH_SIZE:
@@ -7470,6 +8101,295 @@ class NavigationSpeedWidget(QWidget):
         self.fade_anim.start()
 
 
+class CanvasNavigator(QWidget):
+    """Transient, interactive overview of the graph and current viewport."""
+
+    FADE_DURATION_MS = 420
+    ASPECT_RATIO = 0.62
+    MAX_REPAINT_FPS = 30
+
+    def __init__(self, view: "NodeGraphView") -> None:
+        # Keep this as view chrome, outside the scrolling viewport and all
+        # scene transforms. It must never share coordinates with graph items.
+        super().__init__(view)
+        self._view = view
+        self._enabled = True
+        self._persistent = False
+        self._hide_delay_ms = 3000
+        self._dragging = False
+        self._last_scene_rect = QRectF()
+        self._last_map_rect = QRectF()
+
+        self.setAccessibleName("Canvas navigator")
+        self.setAccessibleDescription(
+            "Overview of node positions and the currently visible canvas area"
+        )
+        self.setToolTip("Click or drag to move around the canvas")
+        self.setCursor(Qt.OpenHandCursor)
+        self.setMouseTracking(True)
+
+        self._opacity = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self._opacity)
+        self._fade = QPropertyAnimation(self._opacity, b"opacity", self)
+        self._fade.setDuration(self.FADE_DURATION_MS)
+        self._fade.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade.finished.connect(self._finish_fade)
+
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._start_fade)
+
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setSingleShot(True)
+        self._repaint_timer.setInterval(round(1000 / self.MAX_REPAINT_FPS))
+        self._repaint_timer.timeout.connect(self.update)
+
+        self.refresh_preferences(initial=True)
+
+    def request_repaint(self, *_args) -> None:
+        """Coalesce rapid scene changes into at most 30 map paints per second."""
+        if not self._enabled or (self.isHidden() and not self._persistent):
+            return
+        if not self._repaint_timer.isActive():
+            self._repaint_timer.start()
+
+    def refresh_preferences(self, initial: bool = False) -> None:
+        cm = get_global_config_manager()
+        self._enabled = cm.get_canvas_navigator_enabled() if cm is not None else True
+        self._persistent = cm.get_canvas_navigator_persistent() if cm is not None else False
+        width = cm.get_canvas_navigator_width() if cm is not None else 220
+        delay = cm.get_canvas_navigator_hide_delay() if cm is not None else 3
+        self._hide_delay_ms = delay * 1000
+        self.setFixedSize(width, max(100, round(width * self.ASPECT_RATIO)))
+
+        self._idle_timer.stop()
+        self._fade.stop()
+        if not self._enabled:
+            self.hide()
+        elif self._persistent:
+            self._opacity.setOpacity(1.0)
+            self.show()
+            self.raise_()
+        elif initial:
+            self.hide()
+        else:
+            self.reveal()
+        self.request_repaint()
+
+    def reveal(self) -> None:
+        if not self._enabled:
+            return
+        self._fade.stop()
+        self._opacity.setOpacity(1.0)
+        self.show()
+        self.raise_()
+        self.request_repaint()
+        if self._persistent:
+            self._idle_timer.stop()
+        else:
+            self._idle_timer.start(self._hide_delay_ms)
+
+    def _start_fade(self) -> None:
+        if not self._enabled or self._persistent or self._dragging:
+            return
+        self._fade.stop()
+        self._fade.setStartValue(self._opacity.opacity())
+        self._fade.setEndValue(0.0)
+        self._fade.start()
+
+    def _finish_fade(self) -> None:
+        if not self._persistent and self._opacity.opacity() <= 0.01:
+            self.hide()
+
+    def enterEvent(self, event) -> None:
+        if self._enabled:
+            self._idle_timer.stop()
+            self._fade.stop()
+            self._opacity.setOpacity(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._enabled and not self._persistent and not self._dragging:
+            self._idle_timer.start(self._hide_delay_ms)
+        super().leaveEvent(event)
+
+    def _visible_scene_rect(self) -> QRectF:
+        return self._view.mapToScene(self._view.viewport().rect()).boundingRect()
+
+    def _scene_bounds(self) -> QRectF:
+        scene = self._view.scene()
+        bounds = self._visible_scene_rect()
+        if isinstance(scene, NodeGraphScene):
+            for node in scene._node_items.values():
+                bounds = bounds.united(node.sceneBoundingRect())
+
+        width = max(bounds.width(), 320.0)
+        height = max(bounds.height(), 220.0)
+        center = bounds.center()
+        bounds = QRectF(
+            center.x() - width / 2,
+            center.y() - height / 2,
+            width,
+            height,
+        )
+        pad_x = max(40.0, bounds.width() * 0.08)
+        pad_y = max(40.0, bounds.height() * 0.08)
+        return bounds.adjusted(-pad_x, -pad_y, pad_x, pad_y)
+
+    def _mapping_rect(self, scene_rect: QRectF) -> QRectF:
+        available = QRectF(self.rect()).adjusted(10, 10, -10, -10)
+        if scene_rect.width() <= 0 or scene_rect.height() <= 0:
+            return available
+        scale = min(
+            available.width() / scene_rect.width(),
+            available.height() / scene_rect.height(),
+        )
+        width = scene_rect.width() * scale
+        height = scene_rect.height() * scale
+        return QRectF(
+            available.center().x() - width / 2,
+            available.center().y() - height / 2,
+            width,
+            height,
+        )
+
+    @staticmethod
+    def _map_point(point: QPointF, scene_rect: QRectF, map_rect: QRectF) -> QPointF:
+        if scene_rect.width() <= 0 or scene_rect.height() <= 0:
+            return map_rect.center()
+        return QPointF(
+            map_rect.left()
+            + ((point.x() - scene_rect.left()) / scene_rect.width()) * map_rect.width(),
+            map_rect.top()
+            + ((point.y() - scene_rect.top()) / scene_rect.height()) * map_rect.height(),
+        )
+
+    def _map_scene_rect(
+        self, rect: QRectF, scene_rect: QRectF, map_rect: QRectF
+    ) -> QRectF:
+        top_left = self._map_point(rect.topLeft(), scene_rect, map_rect)
+        bottom_right = self._map_point(rect.bottomRight(), scene_rect, map_rect)
+        return QRectF(top_left, bottom_right).normalized()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        panel = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        panel_color = QColor(Colors.BACKGROUND_SECONDARY)
+        panel_color.setAlpha(238)
+        border_color = QColor(Colors.BORDER_MEDIUM)
+        border_color.setAlpha(205)
+        painter.setPen(QPen(border_color, 1))
+        painter.setBrush(panel_color)
+        painter.drawRoundedRect(panel, 7, 7)
+
+        scene = self._view.scene()
+        scene_rect = self._scene_bounds()
+        map_rect = self._mapping_rect(scene_rect)
+        self._last_scene_rect = scene_rect
+        self._last_map_rect = map_rect
+
+        if not isinstance(scene, NodeGraphScene):
+            return
+
+        connection_pen = QPen(QColor(Colors.CONNECTION_NORMAL), 1)
+        connection_pen.setCosmetic(True)
+        connection_color = connection_pen.color()
+        connection_color.setAlpha(105)
+        connection_pen.setColor(connection_color)
+        painter.setPen(connection_pen)
+        for connection in scene.graph_model.connections:
+            source = scene._node_items.get(connection.source_node)
+            target = scene._node_items.get(connection.target_node)
+            if source is None or target is None:
+                continue
+            painter.drawLine(
+                self._map_point(source.sceneBoundingRect().center(), scene_rect, map_rect),
+                self._map_point(target.sceneBoundingRect().center(), scene_rect, map_rect),
+            )
+
+        for node in scene._node_items.values():
+            node_rect = self._map_scene_rect(node.sceneBoundingRect(), scene_rect, map_rect)
+            if node_rect.width() < 5:
+                node_rect.setLeft(node_rect.center().x() - 2.5)
+                node_rect.setRight(node_rect.center().x() + 2.5)
+            if node_rect.height() < 4:
+                node_rect.setTop(node_rect.center().y() - 2)
+                node_rect.setBottom(node_rect.center().y() + 2)
+
+            category = node.instance.definition.category
+            node_color = QColor(CATEGORY_COLORS.get(category, DEFAULT_CATEGORY_COLOR))
+            node_color.setAlpha(220)
+            if node.isSelected():
+                selection_pen = QPen(QColor(Colors.NODE_BORDER_SELECTED), 1.4)
+                selection_pen.setCosmetic(True)
+                painter.setPen(selection_pen)
+            else:
+                painter.setPen(Qt.NoPen)
+            painter.setBrush(node_color)
+            painter.drawRoundedRect(node_rect, 1.5, 1.5)
+
+        viewport_rect = self._map_scene_rect(
+            self._visible_scene_rect(), scene_rect, map_rect
+        ).intersected(map_rect)
+        viewport_fill = QColor(Colors.ACCENT_PRIMARY)
+        viewport_fill.setAlpha(28)
+        viewport_border = QColor(Colors.ACCENT_PRIMARY)
+        viewport_border.setAlpha(230)
+        viewport_pen = QPen(viewport_border, 1.35)
+        viewport_pen.setCosmetic(True)
+        painter.setPen(viewport_pen)
+        painter.setBrush(viewport_fill)
+        painter.drawRoundedRect(viewport_rect, 2.5, 2.5)
+
+        if not scene._node_items:
+            painter.setPen(QColor(Colors.TEXT_DISABLED))
+            empty_font = QFont(self.font())
+            empty_font.setPixelSize(10)
+            painter.setFont(empty_font)
+            painter.drawText(map_rect, Qt.AlignCenter, "No nodes yet")
+
+    def _navigate_to(self, position: QPointF) -> None:
+        if not self._last_map_rect.contains(position):
+            return
+        scene_rect = self._last_scene_rect
+        map_rect = self._last_map_rect
+        x_fraction = (position.x() - map_rect.left()) / max(1.0, map_rect.width())
+        y_fraction = (position.y() - map_rect.top()) / max(1.0, map_rect.height())
+        self._view.centerOn(
+            scene_rect.left() + x_fraction * scene_rect.width(),
+            scene_rect.top() + y_fraction * scene_rect.height(),
+        )
+        self.reveal()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self.setCursor(Qt.ClosedHandCursor)
+            self._navigate_to(event.position())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging and (event.buttons() & Qt.LeftButton):
+            self._navigate_to(event.position())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._dragging:
+            self._dragging = False
+            self.setCursor(Qt.OpenHandCursor)
+            if not self._persistent:
+                self._idle_timer.start(self._hide_delay_ms)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 class NodeGraphView(QGraphicsView):
     node_drop_requested = Signal(str, dict, QPointF)
     right_clicked = Signal(QPointF)  # Emits scene position on right click
@@ -7477,11 +8397,18 @@ class NodeGraphView(QGraphicsView):
 
     def __init__(self, scene: NodeGraphScene) -> None:
         super().__init__(scene)
-        # BoundingRectViewportUpdate: Qt repaints the union of old + new bounding
-        # rects for every dirty item, which correctly erases ghost trails when nodes
-        # or connection wires move. MinimalViewportUpdate only repaints the new rect
-        # and leaves the old painted region stale, causing the artifact lines.
-        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
+        # ConnectionItem explicitly invalidates its old and new stroked paths.
+        # MinimalViewportUpdate therefore repaints small dirty regions instead
+        # of merging distant moving wires into one expensive canvas-sized box.
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.MinimalViewportUpdate)
+        self._interactive_node_drag_depth = 0
+        self._interactive_connection_drag_depth = 0
+        self._interactive_pointer_gesture_depth = 0
+        self._pre_drag_viewport_update_mode = self.viewportUpdateMode()
+        self._pre_connection_drag_viewport_update_mode = self.viewportUpdateMode()
+        self._pre_pointer_viewport_update_mode = self.viewportUpdateMode()
+        self._hover_full_frame_pending = False
+        self._pre_hover_viewport_update_mode = self.viewportUpdateMode()
         # Do NOT use CacheBackground — Qt caches the view's background brush (solid colour)
         # and skips calling NodeGraphScene.drawBackground, so the grid would never render.
         self.setCacheMode(QGraphicsView.CacheModeFlag.CacheNone)
@@ -7524,14 +8451,194 @@ class NodeGraphView(QGraphicsView):
         self._speed_overlay = NavigationSpeedWidget(self)
         self._speed_overlay.hide()  # Ensure hidden initially
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        # Position overlay in top-right corner
+        self._navigator = CanvasNavigator(self)
+        scene.navigation_activity.connect(self._on_navigation_activity)
+        scene.changed.connect(self._navigator.request_repaint)
+        self.horizontalScrollBar().valueChanged.connect(self._on_navigation_activity)
+        self.verticalScrollBar().valueChanged.connect(self._on_navigation_activity)
+        self.horizontalScrollBar().rangeChanged.connect(
+            lambda _minimum, _maximum: self._position_overlays()
+        )
+        self.verticalScrollBar().rangeChanged.connect(
+            lambda _minimum, _maximum: self._position_overlays()
+        )
+        self.refresh_canvas_preferences(initial=True)
+        self._position_overlays()
+
+    def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
+        """Paint the scene background through the active view paint path."""
+        scene = self.scene()
+        if isinstance(scene, NodeGraphScene):
+            scene.drawBackground(painter, rect)
+            return
+        super().drawBackground(painter, rect)
+
+    def refresh_canvas_preferences(self, initial: bool = False) -> None:
+        cm = get_global_config_manager()
+        antialiasing = cm.get_canvas_antialiasing() if cm is not None else True
+        self.setRenderHint(QPainter.Antialiasing, antialiasing)
+        self.setBackgroundBrush(QColor(Colors.BACKGROUND_PRIMARY))
+        if hasattr(self, "_navigator"):
+            self._navigator.refresh_preferences(initial=initial)
+        self._position_overlays()
+        scene = self.scene()
+        if scene is not None:
+            scene.invalidate(scene.sceneRect())
+        self.viewport().update()
+
+    def refresh_after_node_drag(self) -> None:
+        """Perform one final backing-store cleanup after an interactive move."""
+        # Movement uses targeted old/new subtree invalidation for speed. A
+        # single full viewport update on release guarantees that any native
+        # child-widget pixels coalesced by Windows/Qt are removed immediately.
+        self.viewport().update()
+        if hasattr(self, "_navigator"):
+            self._navigator.request_repaint()
+
+    def request_hover_repaint(self) -> None:
+        """Coalesce hover invalidations into one seam-free complete frame."""
+        if (
+            self._interactive_node_drag_depth > 0
+            or self._interactive_connection_drag_depth > 0
+            or self._interactive_pointer_gesture_depth > 0
+        ):
+            # Dragging already uses complete frames.
+            self.viewport().update()
+            return
+        if not self._hover_full_frame_pending:
+            self._pre_hover_viewport_update_mode = self.viewportUpdateMode()
+            self._hover_full_frame_pending = True
+            self.setViewportUpdateMode(
+                QGraphicsView.ViewportUpdateMode.FullViewportUpdate
+            )
+        self.viewport().update()
+
+    def paintEvent(self, event) -> None:
+        """Restore optimized updates after a requested complete hover frame."""
+        super().paintEvent(event)
+        if (
+            self._hover_full_frame_pending
+            and self._interactive_node_drag_depth == 0
+            and self._interactive_connection_drag_depth == 0
+            and self._interactive_pointer_gesture_depth == 0
+        ):
+            self._hover_full_frame_pending = False
+            self.setViewportUpdateMode(self._pre_hover_viewport_update_mode)
+
+    def begin_interactive_node_drag(self) -> None:
+        """Use complete frames while a node is actively following the pointer."""
+        if self._interactive_node_drag_depth == 0:
+            if self._hover_full_frame_pending:
+                self._hover_full_frame_pending = False
+                self.setViewportUpdateMode(self._pre_hover_viewport_update_mode)
+            self._pre_drag_viewport_update_mode = self.viewportUpdateMode()
+            self.setViewportUpdateMode(
+                QGraphicsView.ViewportUpdateMode.FullViewportUpdate
+            )
+        self._interactive_node_drag_depth += 1
+        self.viewport().update()
+
+    def end_interactive_node_drag(self) -> None:
+        """Restore optimized partial updates after the live drag transition."""
+        if self._interactive_node_drag_depth <= 0:
+            return
+        self._interactive_node_drag_depth -= 1
+        if self._interactive_node_drag_depth == 0:
+            self.setViewportUpdateMode(self._pre_drag_viewport_update_mode)
+            self.viewport().update()
+
+    def begin_interactive_connection_drag(self) -> None:
+        """Use complete frames while a temporary path or joint follows the pointer."""
+        if self._interactive_connection_drag_depth == 0:
+            if self._hover_full_frame_pending:
+                self._hover_full_frame_pending = False
+                self.setViewportUpdateMode(self._pre_hover_viewport_update_mode)
+            self._pre_connection_drag_viewport_update_mode = self.viewportUpdateMode()
+            self.setViewportUpdateMode(
+                QGraphicsView.ViewportUpdateMode.FullViewportUpdate
+            )
+        self._interactive_connection_drag_depth += 1
+        self.viewport().update()
+
+    def end_interactive_connection_drag(self) -> None:
+        """Restore partial updates after live connection geometry stops changing."""
+        if self._interactive_connection_drag_depth <= 0:
+            return
+        self._interactive_connection_drag_depth -= 1
+        if self._interactive_connection_drag_depth == 0:
+            self.setViewportUpdateMode(
+                self._pre_connection_drag_viewport_update_mode
+            )
+            # A complete cleanup removes the temporary path on release/cancel.
+            self.viewport().update()
+
+    def begin_interactive_pointer_gesture(self) -> None:
+        """Use complete frames for any canvas gesture from press through release."""
+        if self._interactive_pointer_gesture_depth > 0:
+            self.viewport().update()
+            return
+        if self._hover_full_frame_pending:
+            self._hover_full_frame_pending = False
+            self.setViewportUpdateMode(self._pre_hover_viewport_update_mode)
+        self._pre_pointer_viewport_update_mode = self.viewportUpdateMode()
+        self.setViewportUpdateMode(
+            QGraphicsView.ViewportUpdateMode.FullViewportUpdate
+        )
+        self._interactive_pointer_gesture_depth = 1
+        self.viewport().update()
+
+    def end_interactive_pointer_gesture(self) -> None:
+        """Restore optimized updates after all pressed-button geometry is settled."""
+        if self._interactive_pointer_gesture_depth <= 0:
+            return
+        self._interactive_pointer_gesture_depth -= 1
+        if self._interactive_pointer_gesture_depth == 0:
+            self.setViewportUpdateMode(self._pre_pointer_viewport_update_mode)
+            self.viewport().update()
+
+    def viewportEvent(self, event) -> bool:
+        """Wrap mouse-driven scene changes in a seam-free repaint lifecycle."""
+        event_type = event.type()
+        starts_gesture = event_type in (
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.MouseButtonDblClick,
+        ) and event.button() in (Qt.LeftButton, Qt.RightButton)
+        ends_gesture = event_type == QEvent.Type.MouseButtonRelease and event.button() in (
+            Qt.LeftButton,
+            Qt.RightButton,
+        )
+
+        if starts_gesture:
+            self.begin_interactive_pointer_gesture()
+        try:
+            return super().viewportEvent(event)
+        finally:
+            # Run this after QGraphicsView has removed its native rubber band or
+            # our scene has removed the custom selector/temporary connection.
+            if ends_gesture:
+                self.end_interactive_pointer_gesture()
+
+    def _on_navigation_activity(self, *_args) -> None:
+        if hasattr(self, "_navigator"):
+            self._navigator.reveal()
+
+    def _position_overlays(self) -> None:
         if hasattr(self, "_speed_overlay"):
             margin = 20
             x = self.width() - self._speed_overlay.width() - margin
-            y = margin
-            self._speed_overlay.move(x, y)
+            self._speed_overlay.move(x, margin)
+        if hasattr(self, "_navigator"):
+            margin = 18
+            x = self.width() - self._navigator.width() - margin
+            y = self.height() - self._navigator.height() - margin
+            self._navigator.move(max(margin, x), max(margin, y))
+            self._navigator.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_overlays()
+        if hasattr(self, "_navigator"):
+            self._navigator.request_repaint()
 
     def wheelEvent(self, event) -> None:
         # Check if MMB is pressed (panning active) or if modifying speed
@@ -7594,6 +8701,8 @@ class NodeGraphView(QGraphicsView):
                 if current_zoom > MIN_ZOOM:
                     factor = MIN_ZOOM / current_zoom
                     self.scale(factor, factor)
+
+        self._on_navigation_activity()
 
     # Drag and drop ------------------------------------------------------
     def dragEnterEvent(self, event) -> None:

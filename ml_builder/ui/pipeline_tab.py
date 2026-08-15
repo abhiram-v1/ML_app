@@ -881,7 +881,7 @@ class PipelineTab(QWidget):
                 if not extraction_mode:
                     target_col = node.properties.get("target_column", "")
                     if not target_col or str(target_col).strip() == "":
-                        errors.append(f"{node.definition.display_name}: Target Column is required in Selection mode. Assign target or switch to Feature Extraction mode.")
+                        errors.append(f"{node.definition.display_name}: Target Column is required in selection mode. Assign a target or switch to component extraction mode.")
             
             if node.definition.type_name == "data_balancer":
                 method = (node.properties.get("method") or "none").lower()
@@ -971,6 +971,14 @@ class PipelineTab(QWidget):
         # Handle console/profiler outputs
         node = self.node_scene.graph_model.nodes.get(node_id)
         if node and success:
+            # Enter Data may receive and cache a schema during execution (for
+            # example when an older graph is opened with its connections
+            # already in place). Reflect the seeded fields without requiring
+            # the user to disconnect or reopen the pipeline.
+            if node.definition.type_name == "data_input" and item:
+                item.refresh_inline_editors()
+                self.node_scene.properties_changed.emit(node_id, dict(node.properties))
+
             console_tab = None
             
             # Check for console output in executor's current values
@@ -1179,6 +1187,20 @@ class PipelineTab(QWidget):
         target_node = self.node_scene.graph_model.nodes.get(connection.target_node)
         if not target_node:
             return
+
+        schema_input_nodes = {"manual_input", "data_input"}
+        if target_node.definition.type_name in schema_input_nodes and connection.target_port == "schema":
+            self._auto_config_manual_input(connection, target_node)
+        elif target_node.definition.type_name == "extract":
+            # The user may wire Extract -> Manual Input before attaching the
+            # saved model. Revisit existing downstream schema connections so
+            # either connection order produces the same immediate editor setup.
+            for downstream in self.node_scene.graph_model.connections:
+                if downstream.source_node != target_node.node_id or downstream.source_port != "metadata":
+                    continue
+                input_node = self.node_scene.graph_model.nodes.get(downstream.target_node)
+                if input_node and input_node.definition.type_name in schema_input_nodes and downstream.target_port == "schema":
+                    self._auto_config_manual_input(downstream, input_node)
         
         # Handle hyperparameter_tuner (existing logic)
         if target_node.definition.type_name == "hyperparameter_tuner":
@@ -1187,6 +1209,85 @@ class PipelineTab(QWidget):
         
         # Handle auto-config for preprocessing nodes
         self._auto_config_on_connect(connection, target_node)
+
+    def _auto_config_manual_input(self, connection, target_node) -> None:
+        """Populate schema-aware input fields from cached metadata or a saved model chain."""
+        from ..core.data_input import cache_schema_and_seed_input
+        from ..core.manual_input import normalise_manual_schema
+
+        schema_source = None
+        cached = getattr(self.executor, "_current_port_values", {}) or {}
+        schema_source = cached.get((connection.source_node, connection.source_port))
+
+        source_node = self.node_scene.graph_model.nodes.get(connection.source_node)
+        model_node = source_node if source_node and source_node.definition.type_name == "saved_model_ref" else None
+        if source_node and source_node.definition.type_name == "extract":
+            for upstream in self.node_scene.graph_model.connections:
+                if upstream.target_node != source_node.node_id or upstream.target_port != "input":
+                    continue
+                candidate = self.node_scene.graph_model.nodes.get(upstream.source_node)
+                if candidate and candidate.definition.type_name == "saved_model_ref":
+                    model_node = candidate
+                    break
+
+        if schema_source is None and model_node is not None:
+            model_id = model_node.properties.get("model_id")
+            if model_id:
+                try:
+                    meta = self.model_store.load_metadata(model_id)
+                    feature_schema = [
+                        {
+                            "name": spec.name,
+                            "kind": spec.kind,
+                            "dtype": spec.dtype,
+                            "options": spec.options,
+                        }
+                        for spec in meta.feature_schema
+                    ]
+                    # Imported/legacy models may predate persisted feature
+                    # schemas. sklearn estimators often still retain their
+                    # original column names, which are safe to use as a basic
+                    # editor schema.
+                    if not feature_schema:
+                        bundle = self.model_store.load_model_bundle(model_id)
+                        estimator = bundle.get("estimator")
+                        names = getattr(estimator, "feature_names_in_", None)
+                        if names is not None:
+                            feature_schema = [
+                                {"name": str(name), "kind": "string", "dtype": "object", "options": []}
+                                for name in names
+                            ]
+                    target_column = None
+                    if meta.dataset_id:
+                        dataset_ref = self.dataset_manager.get_dataset(meta.dataset_id)
+                        if dataset_ref:
+                            target_column = dataset_ref.target_column
+                    schema_source = {
+                        "feature_schema": feature_schema,
+                        "target_column": target_column,
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Could not prefill manual input schema: %s", exc)
+
+        if schema_source is None:
+            return
+        try:
+            schema = normalise_manual_schema(schema_source)
+        except ValueError as exc:
+            logger.debug("Connected manual input schema was not usable: %s", exc)
+            return
+        if not schema:
+            return
+        if target_node.definition.type_name == "data_input":
+            cache_schema_and_seed_input(target_node.properties, schema)
+        else:
+            import json
+
+            target_node.properties["schema"] = json.dumps(schema)
+        node_item = self.node_scene._node_items.get(target_node.node_id)
+        if node_item:
+            node_item.refresh_inline_editors()
+        self.node_scene.state_changed.emit()
     
     def _auto_config_on_connect(self, connection, target_node) -> None:
         """Auto-populate column selection for preprocessing nodes on connection.
@@ -1283,7 +1384,7 @@ class PipelineTab(QWidget):
         
         # Check for missing connections
         if not has_dataframe_connection and not has_insights_connection:
-            return False, "No connections found. Connect the Feature Router to a Data Profiler or Dataset node."
+            return False, "No connections found. Connect Route Columns to Profile Dataset or Load Dataset."
         
         if not has_dataframe_connection:
             return False, "Missing dataframe connection. Connect a Data Profiler's 'dataframe' output or a Dataset node."

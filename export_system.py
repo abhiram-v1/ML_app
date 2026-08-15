@@ -11,7 +11,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 APP_NAME = "Mielin"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DIST_DIR = PROJECT_ROOT / "dist" / APP_NAME
 APP_EXE = DIST_DIR / f"{APP_NAME}.exe"
 INSTALLER_EXE = PROJECT_ROOT / "release" / f"{APP_NAME}-Setup-{APP_VERSION}.exe"

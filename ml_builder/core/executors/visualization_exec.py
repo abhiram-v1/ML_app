@@ -305,7 +305,7 @@ class VisualizationExecMixin:
             )
         if y_true is None or y_pred is None:
             raise ValueError(
-                "Confusion Matrix needs y_true and y_pred. Connect a trained model and test_data (e.g. test output of Train/Test Split)."
+                "Plot Confusion Matrix needs y_true and y_pred. Connect a trained model and test data, such as the test output of Split Dataset."
             )
         y_true = np.asarray(y_true)
         y_pred = np.asarray(y_pred)
@@ -605,7 +605,7 @@ class VisualizationExecMixin:
         import json as _json
         payload = inputs.get("dataframe")
         if payload is None:
-            raise ValueError("Feature Distribution requires dataframe input")
+            raise ValueError("Plot Column Distribution requires a dataframe input")
         df: pd.DataFrame = payload["data"]
         features_raw = instance.properties.get("features", "") or "[]"
         try:
@@ -622,7 +622,7 @@ class VisualizationExecMixin:
                 column = col
                 break
         if not column:
-            raise ValueError("Feature Distribution requires at least one valid numeric column in Features")
+            raise ValueError("Plot Column Distribution requires at least one valid numeric column")
         plot_type = (instance.properties.get("plot_type") or "histogram").strip().lower()
         if plot_type not in ("histogram", "box", "violin"):
             plot_type = "histogram"

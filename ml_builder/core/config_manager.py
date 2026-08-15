@@ -301,6 +301,46 @@ class ConfigManager:
         self._config["canvas_antialiasing"] = bool(value)
         self._save_config()
 
+    def get_canvas_navigator_enabled(self) -> bool:
+        """Whether the canvas navigator is available (default: True)."""
+        return self._config.get("canvas_navigator_enabled", True)
+
+    def set_canvas_navigator_enabled(self, value: bool) -> None:
+        self._config["canvas_navigator_enabled"] = bool(value)
+        self._save_config()
+
+    def get_canvas_navigator_persistent(self) -> bool:
+        """Whether the navigator remains visible when the canvas is idle."""
+        return self._config.get("canvas_navigator_persistent", False)
+
+    def set_canvas_navigator_persistent(self, value: bool) -> None:
+        self._config["canvas_navigator_persistent"] = bool(value)
+        self._save_config()
+
+    def get_canvas_navigator_width(self) -> int:
+        """Navigator width in device-independent pixels."""
+        value = self._config.get("canvas_navigator_width", 220)
+        try:
+            return max(160, min(360, int(value)))
+        except (TypeError, ValueError):
+            return 220
+
+    def set_canvas_navigator_width(self, value: int) -> None:
+        self._config["canvas_navigator_width"] = max(160, min(360, int(value)))
+        self._save_config()
+
+    def get_canvas_navigator_hide_delay(self) -> int:
+        """Idle delay in seconds before the navigator fades (default: 3)."""
+        value = self._config.get("canvas_navigator_hide_delay", 3)
+        try:
+            return max(1, min(10, int(value)))
+        except (TypeError, ValueError):
+            return 3
+
+    def set_canvas_navigator_hide_delay(self, value: int) -> None:
+        self._config["canvas_navigator_hide_delay"] = max(1, min(10, int(value)))
+        self._save_config()
+
     def get_connection_style(self) -> str:
         """Connection line style: 'bezier', 'straight', or 'step' (default: 'bezier')."""
         v = self._config.get("connection_style", "bezier")

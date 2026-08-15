@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, List, Optional, TYPE_CHECKING
 
 from PySide6.QtCore import Qt, Signal, QSize
-from PySide6.QtGui import QKeyEvent, QPainter, QColor, QBrush, QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QKeyEvent, QPainter, QColor, QBrush, QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -42,6 +42,17 @@ DOT_RADIUS = 5
 DOT_SPACING = 10
 ACTIVE_OPACITY = 1.0
 INACTIVE_OPACITY = 0.45
+
+
+def _get_nav_icon(direction: str) -> QIcon:
+    svg_path = Path(__file__).parent / "icons" / f"chevron_{direction}.svg"
+    if svg_path.exists():
+        return QIcon(str(svg_path))
+    try:
+        from .material_icons import icon as mat_icon
+        return mat_icon(f"chevron_{direction}", color="#e0e0e0", size=16)
+    except Exception:
+        return QIcon()
 
 
 class DotButton(QPushButton):
@@ -149,9 +160,11 @@ class ChartRendererTab(QWidget):
 
         toolbar.addStretch()
 
-        self._prev_btn = QPushButton("\u2190")
+        self._prev_btn = QPushButton()
+        self._prev_btn.setIcon(_get_nav_icon("left"))
+        self._prev_btn.setIconSize(QSize(16, 16))
         self._prev_btn.setToolTip("Previous chart (Left Arrow)")
-        self._prev_btn.setFixedWidth(36)
+        self._prev_btn.setFixedSize(32, 28)
         self._prev_btn.setCursor(Qt.PointingHandCursor)
         self._prev_btn.clicked.connect(self._go_prev)
         toolbar.addWidget(self._prev_btn)
@@ -162,9 +175,11 @@ class ChartRendererTab(QWidget):
         self._dots_layout.setSpacing(DOT_SPACING)
         toolbar.addWidget(self._dots_container)
 
-        self._next_btn = QPushButton("\u2192")
+        self._next_btn = QPushButton()
+        self._next_btn.setIcon(_get_nav_icon("right"))
+        self._next_btn.setIconSize(QSize(16, 16))
         self._next_btn.setToolTip("Next chart (Right Arrow)")
-        self._next_btn.setFixedWidth(36)
+        self._next_btn.setFixedSize(32, 28)
         self._next_btn.setCursor(Qt.PointingHandCursor)
         self._next_btn.clicked.connect(self._go_next)
         toolbar.addWidget(self._next_btn)

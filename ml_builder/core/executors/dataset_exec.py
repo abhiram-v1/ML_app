@@ -91,13 +91,13 @@ class DatasetExecMixin:
         dataset_id = instance.properties.get("dataset_id")
         if not dataset_id:
             raise ValueError(
-                "Evaluation Dataset: no dataset selected. "
+                "Load Evaluation Dataset: no dataset selected. "
                 "Pick a dataset in the node properties."
             )
         ref = self.datasets.get_dataset(dataset_id)
         if ref is None:
             raise ValueError(
-                f"Evaluation Dataset: dataset '{dataset_id}' not found. "
+                f"Load Evaluation Dataset: dataset '{dataset_id}' not found. "
                 "Make sure the dataset is still loaded in the Dataset panel."
             )
         target_column = instance.properties.get("target_column") or None
@@ -113,6 +113,58 @@ class DatasetExecMixin:
                 }
             }
         )
+
+    def _exec_manual_input(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Build an inference dataframe from user-entered rows and an optional schema input."""
+        import json
+
+        from ..manual_input import normalise_manual_schema, parse_manual_rows, rows_to_dataframe
+
+        connected_schema = inputs.get("schema")
+        stored_schema = instance.properties.get("schema", "[]")
+        schema = normalise_manual_schema(connected_schema if connected_schema is not None else stored_schema)
+
+        # Cache a schema received from Metadata Extract. This lets the row editor
+        # open with real field names after the graph has been run once.
+        instance.properties["schema"] = json.dumps(schema)
+
+        rows = parse_manual_rows(instance.properties.get("rows", "[]"))
+        df = rows_to_dataframe(rows, schema)
+        problem_type = connected_schema.get("problem_type") if isinstance(connected_schema, dict) else None
+        payload = {
+            "data": df,
+            "target": None,
+            "problem_type": problem_type,
+            "dataset_id": "",
+            "dataset_name": "Manual inference input",
+            "raw_schema": schema,
+            "preprocessors": [],
+        }
+        return NodeExecutionResult(outputs={"test_data": payload, "dataframe": payload})
+
+    def _exec_data_input(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Parse user-entered literal data and expose a dataframe when it is tabular."""
+        from ..data_input import (
+            build_dataframe_payload,
+            cache_schema_and_seed_input,
+            literal_to_dataframe,
+            migrate_legacy_table_input,
+            parse_data_literal,
+        )
+
+        input_format = migrate_legacy_table_input(instance.properties)
+        connected_schema = inputs.get("schema")
+        stored_schema = instance.properties.get("schema", "[]")
+        schema_source = connected_schema if connected_schema is not None else stored_schema
+        schema = cache_schema_and_seed_input(instance.properties, schema_source)
+
+        value = parse_data_literal(instance.properties.get("content", ""), input_format)
+        frame = literal_to_dataframe(value, schema)
+
+        outputs: Dict[str, Any] = {"data": value}
+        if frame is not None:
+            outputs["dataframe"] = build_dataframe_payload(frame, connected_schema or schema)
+        return NodeExecutionResult(outputs=outputs)
 
     def _exec_builtin_dataset(self, instance: NodeInstance) -> NodeExecutionResult:
         """Load a preloaded (built-in) dataset. ML: tabular only. DL (builtin_dataset_dl): tabular + MNIST."""
@@ -224,7 +276,7 @@ class DatasetExecMixin:
     def _exec_split(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         payload = inputs.get("dataframe")
         if payload is None:
-            raise ValueError("Train/Test Split requires dataframe input")
+            raise ValueError("Split Dataset requires a dataframe input")
         df: pd.DataFrame = payload["data"]
         target_column = payload.get("target")
         problem_type = payload.get("problem_type")
@@ -517,39 +569,25 @@ class DatasetExecMixin:
         return NodeExecutionResult(outputs={"output": output_payload})
 
     def _exec_spawn(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Spawn node (Sender): Stores input data in the spawn store by its auto-generated ID."""
-        # Use first 6 chars of node ID as channel
+        """Store a value under this Spawn node's stable, automatic channel."""
         channel = instance.node_id[:6]
-        
-        input_data = inputs.get("input")
-        if input_data is None:
-            raise ValueError(
-                f"Spawn #{channel}: No input data received. "
-                f"Connect a node to the input port."
-            )
-        
-        # Store in spawn store for later retrieval by Spawn Use nodes
-        self._spawn_store[channel] = input_data
-        
-        # Pass through the data so downstream nodes can still use it
-        return NodeExecutionResult(outputs={"passthrough": input_data})
+        value = inputs.get("input")
+        if value is None:
+            raise ValueError(f"Spawn #{channel} needs an input connection")
+        self._spawn_store[channel] = value
+        return NodeExecutionResult(outputs={"passthrough": value})
 
     def _exec_spawn_use(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Spawn Use node (Receiver): Retrieves data from the spawn store by selected channel ID."""
+        """Retrieve the value selected from an existing Spawn node."""
         channel = instance.properties.get("spawn_channel", "").strip()
-        
         if not channel:
-            raise ValueError("Spawn Use node requires a selected Source Channel.")
-            
+            raise ValueError("Use Spawn needs a Spawn Source selected")
         if channel not in self._spawn_store:
             raise ValueError(
-                f"Spawn Use #{channel}: No data found for channel '{channel}'. "
-                f"Make sure the corresponding Spawn node was executed first. "
-                f"Available channels: {list(self._spawn_store.keys()) or 'none'}"
+                f"Use Spawn could not find Spawn #{channel}. "
+                "Check that the selected Spawn is still present in this pipeline."
             )
-        
-        stored_data = self._spawn_store[channel]
-        return NodeExecutionResult(outputs={"output": stored_data})
+        return NodeExecutionResult(outputs={"output": self._spawn_store[channel]})
 
     def _exec_balancer(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Balance classes in a dataset.
@@ -853,7 +891,7 @@ class DatasetExecMixin:
         """
         payload = inputs.get("dataframe")
         if payload is None:
-            raise ValueError("Feature Router requires dataframe input")
+            raise ValueError("Route Columns requires a dataframe input")
         
         df: pd.DataFrame = payload["data"]
         target_col = payload.get("target")

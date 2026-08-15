@@ -300,45 +300,296 @@ class IoExecMixin:
         })
 
     def _exec_validate(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute Validate node - validates data against rules."""
+        """Validate data and route exactly one of the success/error outputs.
+
+        ``validation_rules`` is a JSON object.  Generic rules are ``required``,
+        ``non_empty`` and ``type``.  DataFrame payloads additionally support
+        ``min_rows``, ``max_rows``, ``required_columns``, ``not_null_columns``,
+        ``unique_columns``, ``column_types``, ``ranges``, ``allowed_values`` and
+        ``max_null_fraction``.  Unknown or malformed rules are rejected instead
+        of being silently ignored.
+        """
         data = inputs.get("data")
-        validation_rules = instance.properties.get("validation_rules", "")
-        
-        if not validation_rules:
-            # No rules specified, pass through
-            return NodeExecutionResult(
-                outputs={
-                    "valid_data": data,
-                    "error": None,
-                }
-            )
+        rules_raw = instance.properties.get("validation_rules", "")
         
         try:
-            # Basic validation - check if data is not None/empty
-            if data is None:
-                raise ValueError("Data is None")
-            
-            # Check if DataFrame
-            if isinstance(data, dict) and "data" in data:
-                df = data["data"]
-                if df is None or (hasattr(df, "empty") and df.empty):
-                    raise ValueError("DataFrame is empty")
-            
-            # Additional validation can be added based on rules
-            # For now, basic checks pass
-            return NodeExecutionResult(
-                outputs={
-                    "valid_data": data,
-                    "error": None,
+            rules = json.loads(rules_raw) if rules_raw else {}
+        except (json.JSONDecodeError, TypeError) as exc:
+            message = exc.msg if isinstance(exc, json.JSONDecodeError) else str(exc)
+            return NodeExecutionResult(outputs={"error": {
+                "message": f"Validation rules must be valid JSON: {message}",
+                "violations": [{"rule": "rules_json", "message": message}],
+            }})
+
+        if not isinstance(rules, dict):
+            message = "Validation rules must be a JSON object"
+            return NodeExecutionResult(outputs={"error": {
+                "message": message,
+                "violations": [{"rule": "rules_type", "message": message}],
+            }})
+
+        allowed_rule_names = {
+            "required", "non_empty", "type", "min_rows", "max_rows",
+            "required_columns", "not_null_columns", "unique_columns",
+            "column_types", "ranges", "allowed_values", "max_null_fraction",
+        }
+        unknown_rules = sorted(set(rules) - allowed_rule_names)
+        if unknown_rules:
+            message = f"Unknown validation rule(s): {', '.join(unknown_rules)}"
+            return NodeExecutionResult(outputs={"error": {
+                "message": message,
+                "violations": [{"rule": "unknown_rules", "message": message}],
+            }})
+
+        violations: List[Dict[str, Any]] = []
+
+        def add_violation(rule: str, message: str, **details: Any) -> None:
+            violations.append({"rule": rule, "message": message, **details})
+
+        def expect_bool(rule: str, default: bool) -> bool:
+            value = rules.get(rule, default)
+            if not isinstance(value, bool):
+                raise ValueError(f"Rule '{rule}' must be true or false")
+            return value
+
+        try:
+            required = expect_bool("required", True)
+            non_empty = expect_bool("non_empty", True)
+        except ValueError as exc:
+            return NodeExecutionResult(outputs={"error": {
+                "message": str(exc),
+                "violations": [{"rule": "rule_schema", "message": str(exc)}],
+            }})
+
+        if data is None:
+            if required:
+                add_violation("required", "Data is required but no input was received")
+        else:
+            value = data.get("data") if isinstance(data, dict) and "data" in data else data
+            expected_type = rules.get("type")
+            type_checks = {
+                "dataframe": lambda value: isinstance(value, pd.DataFrame),
+                "dict": lambda value: isinstance(value, dict),
+                "list": lambda value: isinstance(value, list),
+                "string": lambda value: isinstance(value, str),
+                "number": lambda value: isinstance(value, (int, float, np.number)) and not isinstance(value, bool),
+                "boolean": lambda value: isinstance(value, (bool, np.bool_)),
+            }
+            if expected_type is not None:
+                if expected_type not in type_checks:
+                    add_violation("type", f"Unsupported expected type '{expected_type}'")
+                elif not type_checks[expected_type](value):
+                    add_violation(
+                        "type",
+                        f"Expected {expected_type}, received {type(value).__name__}",
+                        expected=expected_type,
+                        actual=type(value).__name__,
+                    )
+
+            if non_empty:
+                is_empty = bool(
+                    value is None
+                    or (hasattr(value, "empty") and value.empty)
+                    or (isinstance(value, (str, list, tuple, dict, set)) and len(value) == 0)
+                )
+                if is_empty:
+                    add_violation("non_empty", "Data is empty")
+
+            dataframe_rule_names = {
+                "min_rows", "max_rows", "required_columns", "not_null_columns",
+                "unique_columns", "column_types", "ranges", "allowed_values",
+                "max_null_fraction",
+            }
+            requested_dataframe_rules = dataframe_rule_names.intersection(rules)
+            if requested_dataframe_rules and not isinstance(value, pd.DataFrame):
+                add_violation(
+                    "dataframe_rules",
+                    "DataFrame-specific rules require a DataFrame or a payload containing one",
+                    rules=sorted(requested_dataframe_rules),
+                )
+            elif isinstance(value, pd.DataFrame):
+                df = value
+
+                for rule in ("min_rows", "max_rows"):
+                    if rule not in rules:
+                        continue
+                    limit = rules[rule]
+                    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+                        add_violation(rule, f"Rule '{rule}' must be a non-negative integer")
+                    elif rule == "min_rows" and len(df) < limit:
+                        add_violation(rule, f"Expected at least {limit} rows, received {len(df)}", expected=limit, actual=len(df))
+                    elif rule == "max_rows" and len(df) > limit:
+                        add_violation(rule, f"Expected at most {limit} rows, received {len(df)}", expected=limit, actual=len(df))
+
+                list_rules: Dict[str, Any] = {
+                    "required_columns": rules.get("required_columns", []),
+                    "not_null_columns": rules.get("not_null_columns", []),
+                    "unique_columns": rules.get("unique_columns", []),
                 }
-            )
-        except Exception as e:
-            return NodeExecutionResult(
-                outputs={
-                    "valid_data": None,
-                    "error": str(e),
+                for rule, columns in list_rules.items():
+                    if not isinstance(columns, list) or any(not isinstance(col, str) for col in columns):
+                        add_violation(rule, f"Rule '{rule}' must be an array of column names")
+                        list_rules[rule] = []
+
+                required_columns = list_rules["required_columns"]
+                missing_columns = [column for column in required_columns if column not in df.columns]
+                if missing_columns:
+                    add_violation(
+                        "required_columns",
+                        f"Missing required column(s): {', '.join(missing_columns)}",
+                        columns=missing_columns,
+                    )
+
+                for column in list_rules["not_null_columns"]:
+                    if column not in df.columns:
+                        add_violation("not_null_columns", f"Column '{column}' does not exist", column=column)
+                        continue
+                    null_count = int(df[column].isna().sum())
+                    if null_count:
+                        add_violation(
+                            "not_null_columns",
+                            f"Column '{column}' contains {null_count} null value(s)",
+                            column=column,
+                            count=null_count,
+                        )
+
+                for column in list_rules["unique_columns"]:
+                    if column not in df.columns:
+                        add_violation("unique_columns", f"Column '{column}' does not exist", column=column)
+                        continue
+                    duplicate_count = int(df[column].duplicated(keep=False).sum())
+                    if duplicate_count:
+                        add_violation(
+                            "unique_columns",
+                            f"Column '{column}' contains {duplicate_count} row(s) with duplicate values",
+                            column=column,
+                            count=duplicate_count,
+                        )
+
+                max_null_fraction = rules.get("max_null_fraction")
+                if max_null_fraction is not None:
+                    if (
+                        not isinstance(max_null_fraction, (int, float))
+                        or isinstance(max_null_fraction, bool)
+                        or not 0 <= float(max_null_fraction) <= 1
+                    ):
+                        add_violation("max_null_fraction", "Rule 'max_null_fraction' must be between 0 and 1")
+                    elif len(df):
+                        null_fractions = df.isna().mean()
+                        for column, fraction in null_fractions[null_fractions > float(max_null_fraction)].items():
+                            add_violation(
+                                "max_null_fraction",
+                                f"Column '{column}' null fraction {fraction:.3f} exceeds {float(max_null_fraction):.3f}",
+                                column=str(column),
+                                actual=float(fraction),
+                                expected=float(max_null_fraction),
+                            )
+
+                column_types = rules.get("column_types", {})
+                if not isinstance(column_types, dict):
+                    add_violation("column_types", "Rule 'column_types' must be an object")
+                    column_types = {}
+                type_predicates = {
+                    "numeric": pd.api.types.is_numeric_dtype,
+                    "integer": pd.api.types.is_integer_dtype,
+                    "float": pd.api.types.is_float_dtype,
+                    "string": pd.api.types.is_string_dtype,
+                    "boolean": pd.api.types.is_bool_dtype,
+                    "datetime": pd.api.types.is_datetime64_any_dtype,
+                    "categorical": pd.api.types.is_categorical_dtype,
+                    "object": pd.api.types.is_object_dtype,
                 }
-            )
+                for column, expected in column_types.items():
+                    if column not in df.columns:
+                        add_violation("column_types", f"Column '{column}' does not exist", column=column)
+                        continue
+                    if not isinstance(expected, str):
+                        add_violation("column_types", f"Expected type for '{column}' must be a string", column=column)
+                        continue
+                    predicate = type_predicates.get(expected.lower())
+                    matches = predicate(df[column].dtype) if predicate else str(df[column].dtype) == expected
+                    if not matches:
+                        add_violation(
+                            "column_types",
+                            f"Column '{column}' expected {expected}, received {df[column].dtype}",
+                            column=column,
+                            expected=expected,
+                            actual=str(df[column].dtype),
+                        )
+
+                ranges = rules.get("ranges", {})
+                if not isinstance(ranges, dict):
+                    add_violation("ranges", "Rule 'ranges' must be an object")
+                    ranges = {}
+                for column, bounds in ranges.items():
+                    if column not in df.columns:
+                        add_violation("ranges", f"Column '{column}' does not exist", column=column)
+                        continue
+                    if not isinstance(bounds, dict) or set(bounds) - {"min", "max"}:
+                        add_violation("ranges", f"Range for '{column}' must contain only 'min' and/or 'max'", column=column)
+                        continue
+                    invalid_bound = next(
+                        (
+                            name
+                            for name in ("min", "max")
+                            if name in bounds
+                            and (
+                                not isinstance(bounds[name], (int, float, np.number))
+                                or isinstance(bounds[name], (bool, np.bool_))
+                            )
+                        ),
+                        None,
+                    )
+                    if invalid_bound is not None:
+                        add_violation(
+                            "ranges",
+                            f"Range '{invalid_bound}' for '{column}' must be numeric",
+                            column=column,
+                        )
+                        continue
+                    numeric = pd.to_numeric(df[column], errors="coerce")
+                    invalid_numeric = int((numeric.isna() & df[column].notna()).sum())
+                    if invalid_numeric:
+                        add_violation("ranges", f"Column '{column}' contains {invalid_numeric} non-numeric value(s)", column=column, count=invalid_numeric)
+                        continue
+                    if "min" in bounds:
+                        count = int((numeric.dropna() < bounds["min"]).sum())
+                        if count:
+                            add_violation("ranges", f"Column '{column}' has {count} value(s) below {bounds['min']}", column=column, count=count)
+                    if "max" in bounds:
+                        count = int((numeric.dropna() > bounds["max"]).sum())
+                        if count:
+                            add_violation("ranges", f"Column '{column}' has {count} value(s) above {bounds['max']}", column=column, count=count)
+
+                allowed_values = rules.get("allowed_values", {})
+                if not isinstance(allowed_values, dict):
+                    add_violation("allowed_values", "Rule 'allowed_values' must be an object")
+                    allowed_values = {}
+                for column, allowed in allowed_values.items():
+                    if column not in df.columns:
+                        add_violation("allowed_values", f"Column '{column}' does not exist", column=column)
+                        continue
+                    if not isinstance(allowed, list):
+                        add_violation("allowed_values", f"Allowed values for '{column}' must be an array", column=column)
+                        continue
+                    invalid = df.loc[df[column].notna() & ~df[column].isin(allowed), column]
+                    if len(invalid):
+                        sample = [str(value) for value in invalid.drop_duplicates().head(5).tolist()]
+                        add_violation(
+                            "allowed_values",
+                            f"Column '{column}' contains {len(invalid)} disallowed value(s)",
+                            column=column,
+                            count=int(len(invalid)),
+                            sample=sample,
+                        )
+
+        if violations:
+            return NodeExecutionResult(outputs={"error": {
+                "message": f"Data validation failed with {len(violations)} violation(s)",
+                "violations": violations,
+            }})
+
+        return NodeExecutionResult(outputs={"valid_data": data})
 
     def _exec_statistics(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Execute Statistics node - calculates comprehensive statistical measures for selected columns."""
@@ -575,6 +826,11 @@ class IoExecMixin:
         
         # Collect all inputs and build outputs - pass through everything
         outputs = {}
+
+        def is_dataframe_value(value: Any) -> bool:
+            return isinstance(value, pd.DataFrame) or (
+                isinstance(value, dict) and isinstance(value.get("data"), pd.DataFrame)
+            )
         
         # Handle numbered ports (input_1 -> output_1, etc.)
         for i in range(num_ports):
@@ -584,7 +840,7 @@ class IoExecMixin:
             if value is not None:
                 outputs[output_key] = value
                 # For the first port, also output on 'dataframe' for compatibility
-                if i == 0 and isinstance(value, pd.DataFrame):
+                if i == 0 and is_dataframe_value(value):
                     outputs["dataframe"] = value
         
         # Also pass through any non-numbered inputs for backward compatibility
@@ -594,7 +850,7 @@ class IoExecMixin:
                     outputs["output"] = value
                     if "output_1" not in outputs:
                         outputs["output_1"] = value
-                    if isinstance(value, pd.DataFrame) and "dataframe" not in outputs:
+                    if is_dataframe_value(value) and "dataframe" not in outputs:
                         outputs["dataframe"] = value
                 elif key == "dataframe":
                     outputs["dataframe"] = value

@@ -5,13 +5,13 @@ import data, connect processing and model nodes on a canvas, run experiments,
 inspect statistics and charts, and save projects and trained models without
 having to assemble every workflow in code.
 
-> **Beta software:** Mielin 1.0.0 is an early public test build. Use copies of
+> **Beta software:** Mielin 1.0.1 is an early public test build. Use copies of
 > important datasets and report anything confusing or broken.
 
 ## Download
 
 Download the latest Windows installer from
-[the Mielin 1.0.0 beta release](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.0-beta).
+[the Mielin 1.0.1 beta release](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.1-beta).
 
 Mielin currently supports 64-bit Windows 10 and Windows 11. The installer is
 about 361 MB and the installed application uses approximately 1.3 GB.
@@ -66,7 +66,7 @@ sensitive information.
 - [Beta testing guide](docs/BETA_TESTING.md)
 - [Contribution guide](CONTRIBUTING.md)
 - [Beta invitation email and short group message](docs/BETA_INVITATION_EMAIL.md)
-- [Version 1.0.0 beta release notes](docs/RELEASE_NOTES_1.0.0.md)
+- [Version 1.0.1 beta release notes](docs/RELEASE_NOTES_1.0.1.md)
 - [Packaging guide for maintainers](PACKAGING.md)
 
 ## License

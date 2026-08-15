@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 APP_NAME = "Mielin"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 WINDOWS_APP_ID = "Mielin.Desktop.App"
 PACKAGING_SELF_TEST = "--packaging-self-test=xgboost"
 

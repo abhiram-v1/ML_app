@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import pandas as pd
 from ..nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, NodeStatus, PortDirection
+from ..expression_evaluator import ExpressionEvaluator
 import json
 import re
 import numpy as np
@@ -164,11 +165,11 @@ class DataframeOpsExecMixin:
             missing_columns = [col for col in columns if col not in df.columns]
             if missing_columns:
                 raise ValueError(
-                    "Column Select expression returned columns that do not exist: "
+                    "Keep Columns expression returned columns that do not exist: "
                     + ", ".join(map(str, missing_columns))
                 )
             if not columns:
-                raise ValueError("Column Select expression did not match any columns")
+                raise ValueError("Keep Columns expression did not match any columns")
         else:
             # Parse the legacy property as JSON or a comma-separated list.
             columns = []
@@ -224,14 +225,14 @@ class DataframeOpsExecMixin:
 
         expression = str(expression_value).strip()
         if not expression:
-            raise ValueError("Column Select received an empty expression")
+            raise ValueError("Keep Columns received an empty expression")
 
         import ast
 
         try:
             tree = ast.parse(expression, mode="eval")
         except SyntaxError as exc:
-            raise ValueError(f"Invalid Column Select expression: {exc}") from exc
+            raise ValueError(f"Invalid Keep Columns expression: {exc}") from exc
 
         names = {
             node.id
@@ -278,7 +279,7 @@ class DataframeOpsExecMixin:
                 keep = self.expression_evaluator.evaluate(expression, context)
             except Exception as exc:
                 raise ValueError(
-                    f"Column Select expression failed for column "
+                    f"Keep Columns expression failed for column "
                     f"{column_name!r}: {exc}"
                 ) from exc
             if bool(keep):
@@ -308,7 +309,7 @@ class DataframeOpsExecMixin:
                 ]
             return values
         raise ValueError(
-            "Column Select expression must return a column name, a list of "
+            "Keep Columns expression must return a column name, a list of "
             "column names, a boolean mask, or a boolean metadata predicate"
         )
 
@@ -576,37 +577,10 @@ class DataframeOpsExecMixin:
         if not expression or not str(expression).strip():
             raise ValueError("Derived Expression requires a non-empty expression")
 
-        columns_str = instance.properties.get("columns", "").strip()
-        columns = []
-        if columns_str:
-            if columns_str.startswith("["):
-                try:
-                    columns = json.loads(columns_str)
-                except json.JSONDecodeError:
-                    pass
-            if not columns:
-                columns = [col.strip() for col in columns_str.split(",") if col.strip()]
-
-        import ast
-        try:
-            tree = ast.parse(expression, mode='eval')
-        except SyntaxError as e:
-            raise ValueError(f"Syntax error in expression: {e}")
-
-        used_variables = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                used_variables.add(node.id)
-
-        from ..expression_evaluator import ExpressionEvaluator
-        allowed_names = set(columns)
-        allowed_names.update(ExpressionEvaluator.SAFE_BUILTINS.keys())
-        allowed_names.update(ExpressionEvaluator.ALLOWED_ROW_FUNCTIONS)
-        allowed_names.update(ExpressionEvaluator.COLUMN_CONTEXT_NAMES)
-
-        invalid_vars = used_variables - allowed_names
-        if invalid_vars:
-            raise ValueError(f"Expression references unselected columns or undefined variables: {', '.join(invalid_vars)}. Please select them in the columns dropdown.")
+        evaluator = ExpressionEvaluator(self.variable_store)
+        is_valid, validation_message = evaluator.validate(expression)
+        if not is_valid:
+            raise ValueError(validation_message)
 
         return NodeExecutionResult(outputs={"expression": str(expression)})
 

@@ -142,7 +142,7 @@ def _assert_successful_outcome(outcome: ExecutionOutcome, graph: GraphModel, tes
 
 def smoke_preprocessing_pipeline() -> SmokeTestResult:
     """
-    Pipeline 1: Dataset -> Missing Value Strategy -> Statistics
+    Pipeline 1: Load Dataset -> Handle Missing Values -> Calculate Statistics
 
     Verifies:
     - Basic graph execution
@@ -231,7 +231,7 @@ def smoke_preprocessing_pipeline() -> SmokeTestResult:
 
 def smoke_model_training_pipeline() -> SmokeTestResult:
     """
-    Pipeline 2: Dataset -> Train/Test Split -> Random Forest -> Metrics
+    Pipeline 2: Load Dataset -> Split Dataset -> Random Forest -> Metrics
 
     Verifies:
     - Model nodes execute without crashing
@@ -352,7 +352,7 @@ def smoke_model_training_pipeline() -> SmokeTestResult:
 
 
 def smoke_expression_filtering_pipeline() -> SmokeTestResult:
-    """Verify Expression inputs for Row Filter and Column Select."""
+    """Verify expression inputs for Filter Rows and Keep Columns."""
     name = "expression_filtering_pipeline"
     try:
         datasets, _ = _create_in_memory_dataset_manager()
@@ -411,7 +411,7 @@ def smoke_expression_filtering_pipeline() -> SmokeTestResult:
             {"dataframe": payload, "expression": row_expression},
         ).outputs["dataframe"]["data"]
         if filtered["age"].tolist() != [34, 52, 41]:
-            raise AssertionError("Connected Row Filter expression returned wrong rows")
+            raise AssertionError("Connected Filter Rows expression returned wrong rows")
 
         select_expression_node = NodeInstance(
             node_id="expr_columns",
@@ -457,7 +457,7 @@ def smoke_expression_filtering_pipeline() -> SmokeTestResult:
             {"dataframe": payload},
         ).outputs["dataframe"]["data"]
         if legacy["age"].tolist() != [52, 41]:
-            raise AssertionError("Legacy Row Filter controls no longer work")
+            raise AssertionError("Legacy Filter Rows controls no longer work")
 
         return SmokeTestResult(name=name, success=True)
     except Exception as exc:  # noqa: BLE001

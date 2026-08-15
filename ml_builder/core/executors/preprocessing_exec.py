@@ -53,7 +53,7 @@ class PreprocessingExecMixin:
 
         payload = inputs.get("dataframe")
         if payload is None:
-            raise ValueError("Missing Values requires dataframe input or train and test inputs")
+            raise ValueError("Handle Missing Values requires a dataframe input or both train and test inputs")
         df: pd.DataFrame = payload["data"].copy()
         strategy = (instance.properties.get("strategy") or "auto").lower()
         fill_value = instance.properties.get("fill_value", "")
@@ -92,9 +92,9 @@ class PreprocessingExecMixin:
                 raise ValueError(f"Unknown cleaning strategy: {strategy}")
 
         logging.getLogger(__name__).warning(
-            "Missing Values received a single dataframe. Imputation (mean/median/mode) is learned from it. "
+            "Handle Missing Values received a single dataframe. Imputation (mean/median/mode) is learned from it. "
             "If this data is later split into train/test, that causes data leakage. "
-            "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+            "For leakage-free pipelines: connect Split Dataset outputs to this node's train and test inputs."
         )
         return NodeExecutionResult(
             outputs={
@@ -171,11 +171,11 @@ class PreprocessingExecMixin:
             return self._exec_outlier_treatment_train_test(train_payload, test_payload, instance)
         if payload is not None:
             logging.getLogger(__name__).warning(
-                "Outlier Treatment received a single dataframe. Thresholds (IQR/percentiles/mean/std) are learned from it. "
-                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+                "Handle Outliers received a single dataframe. Thresholds (IQR/percentiles/mean/std) are learned from it. "
+                "For leakage-free pipelines: connect Split Dataset outputs to this node's train and test inputs."
             )
             return self._exec_outlier_treatment_single(payload, instance)
-        raise ValueError("Outlier Treatment requires either a single dataframe or both train and test inputs.")
+        raise ValueError("Handle Outliers requires either a single dataframe or both train and test inputs.")
 
     def _exec_outlier_treatment_single(self, payload: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
         """Outlier treatment on a single dataframe (fit and apply on same data)."""
@@ -251,7 +251,7 @@ class PreprocessingExecMixin:
         if payload is not None:
             logging.getLogger(__name__).warning(
                 "Distribution Transformation received a single dataframe. Parameters are learned from it. "
-                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+                "For leakage-free pipelines: connect Split Dataset outputs to this node's train and test inputs."
             )
             return self._exec_distribution_transform_single(payload, instance)
         raise ValueError("Distribution Transformation requires either a single dataframe or both train and test inputs.")
@@ -492,7 +492,7 @@ class PreprocessingExecMixin:
         logging.getLogger(__name__).warning(
             "Rare Category Consolidation received a single dataframe. Frequency thresholds are learned from it. "
             "If this data is later split into train/test, that causes data leakage. "
-            "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+            "For leakage-free pipelines: connect Split Dataset outputs to this node's train and test inputs."
         )
         return NodeExecutionResult(
             outputs={
@@ -568,7 +568,7 @@ class PreprocessingExecMixin:
         if payload is not None:
             logging.getLogger(__name__).warning(
                 "Categorical Encoding received a single dataframe. Encoders (vocabulary/frequency/target means) are learned from it. "
-                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+                "For leakage-free pipelines: connect Split Dataset outputs to this node's train and test inputs."
             )
             return self._exec_categorical_encoding_single(payload, instance)
         raise ValueError("Categorical Encoding requires either a single dataframe or both train and test inputs.")
@@ -825,18 +825,25 @@ class PreprocessingExecMixin:
         if payload is not None:
             # Single dataframe path: fit_transform on full data (log leakage warning)
             logging.getLogger(__name__).warning(
-                "Feature Scaling received a single dataframe. Statistics (mean/std/min/max) are learned from it. "
+                "Scale Columns received a single dataframe. Statistics (mean/std/min/max) are learned from it. "
                 "If this data is later split into train/test, that causes data leakage. "
-                "For leakage-free pipelines: connect Train/Test Split outputs to this node's train and test inputs."
+                "For leakage-free pipelines: connect Split Dataset outputs to this node's train and test inputs."
             )
             return self._exec_feature_scaling_single(payload, instance)
-        raise ValueError("Feature Scaling requires either a single dataframe input or both train and test inputs.")
+        raise ValueError("Scale Columns requires either a single dataframe input or both train and test inputs.")
 
     def _exec_feature_scaling_single(self, payload: Dict[str, Any], instance: NodeInstance) -> NodeExecutionResult:
         """Scale a single dataframe (fit_transform). Use when no train/test split available."""
         df: pd.DataFrame = payload["data"].copy()
-        scaling_method = (instance.properties.get("scaling_method") or "standard").lower()
+        default_scaling = (instance.properties.get("scaling_method") or "standard").lower()
         columns_str = instance.properties.get("columns", "").strip()
+
+        try:
+            column_scalers = json.loads(instance.properties.get("column_scalers", "{}"))
+            if not isinstance(column_scalers, dict):
+                column_scalers = {}
+        except (json.JSONDecodeError, TypeError):
+            column_scalers = {}
         
         numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
         target_col = payload.get("target")
@@ -853,21 +860,31 @@ class PreprocessingExecMixin:
         if not numeric_cols:
             return NodeExecutionResult(outputs={"dataframe": payload})
         
+        scaling_groups: Dict[str, List[str]] = {}
+        for col in numeric_cols:
+            method = column_scalers.get(col, default_scaling).lower() if columns_str else default_scaling
+            scaling_groups.setdefault(method, []).append(col)
+
         df_processed = df.copy()
-        if scaling_method == "standard":
-            scaler = StandardScaler()
-            df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        elif scaling_method == "minmax":
-            scaler = MinMaxScaler()
-            df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        elif scaling_method == "robust":
-            scaler = RobustScaler()
-            df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        elif scaling_method == "maxabs":
-            scaler = MaxAbsScaler()
-            df_processed[numeric_cols] = scaler.fit_transform(df_processed[numeric_cols])
-        else:
-            raise ValueError(f"Unknown scaling method: {scaling_method}")
+        preprocessors = list(payload.get("preprocessors", []))
+        for method, cols in scaling_groups.items():
+            if method == "standard":
+                scaler = StandardScaler()
+            elif method == "minmax":
+                scaler = MinMaxScaler()
+            elif method == "robust":
+                scaler = RobustScaler()
+            elif method == "maxabs":
+                scaler = MaxAbsScaler()
+            else:
+                raise ValueError(f"Unknown scaling method for columns {cols}: {method}")
+            df_processed[cols] = scaler.fit_transform(df_processed[cols])
+            preprocessors.append({
+                "type": "feature_scaling",
+                "method": method,
+                "columns": list(cols),
+                "object": scaler,
+            })
         
         return NodeExecutionResult(
             outputs={
@@ -878,7 +895,7 @@ class PreprocessingExecMixin:
                     "dataset_id": payload.get("dataset_id"),
                     "dataset_name": payload.get("dataset_name"),
                     "raw_schema": payload.get("raw_schema"),
-                    "preprocessors": payload.get("preprocessors", []),
+                    "preprocessors": preprocessors,
                 }
             }
         )
@@ -887,8 +904,15 @@ class PreprocessingExecMixin:
         self, train_payload: Dict[str, Any], test_payload: Dict[str, Any], instance: NodeInstance
     ) -> NodeExecutionResult:
         """Scale train and test: fit on train only, transform both (no leakage)."""
-        scaling_method = (instance.properties.get("scaling_method") or "standard").lower()
+        default_scaling = (instance.properties.get("scaling_method") or "standard").lower()
         columns_str = instance.properties.get("columns", "").strip()
+
+        try:
+            column_scalers = json.loads(instance.properties.get("column_scalers", "{}"))
+            if not isinstance(column_scalers, dict):
+                column_scalers = {}
+        except (json.JSONDecodeError, TypeError):
+            column_scalers = {}
         
         X_train = train_payload["X"]
         X_test = test_payload["X"]
@@ -909,25 +933,35 @@ class PreprocessingExecMixin:
         if not numeric_cols:
             return NodeExecutionResult(outputs={"train": train_payload, "test": test_payload})
         
-        if scaling_method == "standard":
-            scaler = StandardScaler()
-        elif scaling_method == "minmax":
-            scaler = MinMaxScaler()
-        elif scaling_method == "robust":
-            scaler = RobustScaler()
-        elif scaling_method == "maxabs":
-            scaler = MaxAbsScaler()
-        else:
-            raise ValueError(f"Unknown scaling method: {scaling_method}")
-        
         X_train_scaled = X_train.copy()
         X_test_scaled = X_test.copy()
-        X_train_scaled[numeric_cols] = scaler.fit_transform(X_train[numeric_cols])
-        X_test_scaled[numeric_cols] = scaler.transform(X_test[numeric_cols])
-        
         encoded_columns = train_payload.get("encoded_columns") or list(X_train.columns)
         preprocessors = list(train_payload.get("preprocessors", []))
-        preprocessors.append({"type": "feature_scaling", "method": scaling_method, "object": scaler})
+
+        scaling_groups: Dict[str, List[str]] = {}
+        for col in numeric_cols:
+            method = column_scalers.get(col, default_scaling).lower() if columns_str else default_scaling
+            scaling_groups.setdefault(method, []).append(col)
+
+        for method, cols in scaling_groups.items():
+            if method == "standard":
+                scaler = StandardScaler()
+            elif method == "minmax":
+                scaler = MinMaxScaler()
+            elif method == "robust":
+                scaler = RobustScaler()
+            elif method == "maxabs":
+                scaler = MaxAbsScaler()
+            else:
+                raise ValueError(f"Unknown scaling method for columns {cols}: {method}")
+            X_train_scaled[cols] = scaler.fit_transform(X_train[cols])
+            X_test_scaled[cols] = scaler.transform(X_test[cols])
+            preprocessors.append({
+                "type": "feature_scaling",
+                "method": method,
+                "columns": list(cols),
+                "object": scaler,
+            })
         
         return NodeExecutionResult(
             outputs={

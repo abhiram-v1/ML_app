@@ -3,7 +3,7 @@
 The distributable installer is built in two stages:
 
 1. PyInstaller creates the self-contained desktop bundle in `dist/Mielin`.
-2. Inno Setup packages that bundle as `release/Mielin-Setup-1.0.0.exe`.
+2. Inno Setup packages that bundle as `release/Mielin-Setup-1.0.1.exe`.
 
 ## Build requirements
 

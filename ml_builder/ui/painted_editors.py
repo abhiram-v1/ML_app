@@ -665,7 +665,7 @@ class PaintedColumnSelector(PaintedEditorBase):
         layout.setSpacing(4)
 
         # Title
-        title_label = QLabel("Select Target Feature:")
+        title_label = QLabel("Select Target Column:")
         title_label.setStyleSheet(
             "color: #e0e0e0; font-size: 11px; font-weight: bold; border: none;"
         )

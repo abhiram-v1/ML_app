@@ -36,6 +36,7 @@ class GraphManager:
         self._is_widget: Dict[str, bool] = {}  # Track if stored item is widget or JSON
         self._widget_data: Dict[str, Dict[str, Any]] = {}  # Store data for lazy widget creation
         self._last_render_graph_ids: Dict[str, List[str]] = {}  # {render_node_id: [graph_ids]} from last pipeline run
+        self.last_load_warnings: List[str] = []
 
     def add_graph(
         self,
@@ -413,6 +414,7 @@ class GraphManager:
             data = json.load(f)
             
         graph = GraphModel()
+        self.last_load_warnings = []
         
         # Restore nodes
         for node_data in data["nodes"]:
@@ -426,6 +428,16 @@ class GraphManager:
                     status=NodeStatus.IDLE
                 )
                 graph.add_node(instance)
+            elif node_data["type_name"] in {"random_search", "hyperparameter_tuner"}:
+                self.last_load_warnings.append(
+                    "Removed old parameter-tuning nodes. Rebuild that section with "
+                    "Model Setup, Enter Data (connected to Search Space), Validation Settings, and Tune Model."
+                )
+            elif node_data["type_name"] in {"get_variable", "set_variable", "increment_variable"}:
+                self.last_load_warnings.append(
+                    "Removed Read Variable, Write Variable, and Increment Variable. "
+                    "Use Spawn and Use Spawn for sharing values between pipeline sections."
+                )
                 
         # Restore connections
         for conn_data in data["connections"]:
@@ -454,5 +466,6 @@ class GraphManager:
                 if valid_node_ids and comment_id:
                     graph.add_comment_box(comment_id, name, color, position, valid_node_ids)
                 
+        self.last_load_warnings = list(dict.fromkeys(self.last_load_warnings))
         return graph
 

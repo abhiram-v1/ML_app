@@ -10,11 +10,15 @@ if TYPE_CHECKING:
     pass  # Add type-only imports here if needed
 
 import json
+import difflib
+import random
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from sklearn.model_selection import (
     train_test_split,
     GridSearchCV,
     RandomizedSearchCV,
+    ParameterGrid,
     KFold,
     StratifiedKFold,
     cross_val_score,
@@ -60,7 +64,9 @@ from sklearn.metrics import (
     auc,
     precision_recall_curve,
     average_precision_score,
+    get_scorer,
 )
+from sklearn.base import clone
 
 # Optional dependencies (copied from pipeline.py)
 try:
@@ -78,161 +84,409 @@ except ImportError:
 
 
 
+_SCORING_ALIASES = {
+    "mse": "neg_mean_squared_error",
+    "mae": "neg_mean_absolute_error",
+    "rmse": "neg_root_mean_squared_error",
+    "precision": "precision_weighted",
+    "recall": "recall_weighted",
+    "f1": "f1_weighted",
+}
+
+
+def _resolve_scoring(scoring: str, problem_type: str) -> str:
+    """Return a valid sklearn scorer name for a user-facing metric label."""
+    requested = (scoring or "").strip().lower()
+    if not requested:
+        requested = "accuracy" if problem_type == "classification" else "r2"
+
+    classification_only = {"accuracy", "precision", "recall", "f1"}
+    regression_only = {"mse", "mae", "rmse", "r2"}
+    if problem_type == "regression" and requested in classification_only:
+        raise ValueError(f"Scoring metric '{requested}' is only valid for classification")
+    if problem_type == "classification" and requested in regression_only:
+        raise ValueError(f"Scoring metric '{requested}' is only valid for regression")
+
+    resolved = _SCORING_ALIASES.get(requested, requested)
+    try:
+        get_scorer(resolved)
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"Unknown scoring metric '{scoring}'") from exc
+    return resolved
+
+
+def _scores_for_display(scores: Any, resolved_scoring: str) -> np.ndarray:
+    """Convert sklearn's negative loss convention to positive UI values."""
+    values = np.asarray(scores, dtype=float)
+    return -values if resolved_scoring.startswith("neg_") else values
+
+
+def _validate_cv_folds(
+    y: Any,
+    folds: int,
+    problem_type: str,
+    *,
+    require_class_coverage: bool = False,
+) -> int:
+    if folds < 2:
+        raise ValueError("Cross-validation folds must be at least 2")
+    sample_count = len(y)
+    if folds > sample_count:
+        raise ValueError(
+            f"Cross-validation folds ({folds}) cannot exceed the training sample count ({sample_count})"
+        )
+    if problem_type == "classification" and require_class_coverage:
+        class_counts = pd.Series(y).value_counts(dropna=False)
+        smallest_class = int(class_counts.min()) if len(class_counts) else 0
+        if smallest_class < folds:
+            raise ValueError(
+                f"Cross-validation folds ({folds}) exceed the smallest class size ({smallest_class})"
+            )
+    return folds
+
+
 class AdvancedMlExecMixin:
     """Mixin providing advanced ml exec executor methods for PipelineExecutor."""
 
-    def _exec_random_search(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Perform random search hyperparameter tuning."""
-        train_payload = inputs.get("train")
-        test_payload = inputs.get("test")
-        if train_payload is None or test_payload is None:
-            raise ValueError("Random Search requires train/test data")
-        
-        # Get model type and parameter distributions
-        model_type = instance.properties.get("model_type", "random_forest")
-        param_distributions_json = instance.properties.get("param_distributions", "{}")
-        n_iter = int(instance.properties.get("n_iter", "10"))
-        cv_folds = int(instance.properties.get("cv_folds", "5"))
-        scoring = instance.properties.get("scoring", "accuracy")
-        random_state = int(instance.properties.get("random_state", "42"))
-        
-        try:
-            param_distributions = json.loads(param_distributions_json)
-        except json.JSONDecodeError:
-            raise ValueError("Random Search: 'param_distributions' must be a valid JSON object")
-        
-        if not isinstance(param_distributions, dict):
-            raise ValueError("param_distributions must be a dictionary")
-        
-        problem_type = train_payload.get("problem_type") or test_payload.get("problem_type") or "classification"
-        
-        # Get base model
-        base_model = self._create_base_model(model_type, problem_type, {})
-        
-        # Perform random search
-        try:
-            random_search = RandomizedSearchCV(
-                base_model,
-                param_distributions,
-                n_iter=n_iter,
-                cv=cv_folds,
-                scoring=scoring,
-                random_state=random_state,
-                n_jobs=effective_n_jobs(),
-                verbose=0
-            )
-            
-            X_train = train_payload["X"]
-            y_train = train_payload["y"]
-            
-            random_search.fit(X_train, y_train)
-            
-            # Get best model and parameters
-            best_model = random_search.best_estimator_
-            best_params = random_search.best_params_
-            best_score = random_search.best_score_
-            
-            # Predict on test set
-            X_test = test_payload["X"]
-            y_test = test_payload["y"]
-            predictions = best_model.predict(X_test)
-            
-        except Exception as e:
-            raise ValueError(f"Random Search failed: {e}")
-        
-        model_payload = {
-            "estimator": best_model,
-            "X_test": X_test,
-            "y_true": y_test,
-            "y_pred": predictions,
-            "problem_type": problem_type,
-            "dataset_id": train_payload.get("dataset_id") or test_payload.get("dataset_id"),
-            "dataset_name": train_payload.get("dataset_name") or test_payload.get("dataset_name"),
-            "raw_schema": train_payload.get("raw_schema"),
-            "encoded_columns": train_payload.get("encoded_columns", []),
-            "preprocessors": train_payload.get("preprocessors", []),
-            "algorithm": f"RandomSearch_{model_type}",
-            "best_params": best_params,
-            "best_cv_score": float(best_score),
+    def _exec_model_setup(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Create an explicit, reusable description of the model being tuned."""
+        algorithm = (instance.properties.get("algorithm") or "random_forest").strip().lower()
+        supported = {
+            "random_forest", "svm", "logistic_regression", "linear_regression",
+            "gradient_boosting", "adaboost", "knn", "naive_bayes",
+            "xgboost", "lightgbm", "catboost",
         }
-        return NodeExecutionResult(outputs={"model": model_payload})
+        if algorithm not in supported:
+            raise ValueError(f"Model Setup does not support '{algorithm}'")
+        try:
+            random_seed = int(instance.properties.get("random_seed", "42"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Model Setup random seed must be a whole number") from exc
+        return NodeExecutionResult(outputs={"model_setup": {
+            "algorithm": algorithm,
+            "random_seed": random_seed,
+        }})
 
-    def _exec_hyperparameter_tuner(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
-        """Execute hyperparameter tuner node. Requires Target Feature and Base Model (properties)."""
-        train_input = inputs.get("train", {})
-        test_input = inputs.get("test", {})
-        if not isinstance(train_input, dict) or "X" not in train_input:
-            raise ValueError("Hyperparameter Tuner requires train input")
-        
-        target_column = instance.properties.get("target_column") or instance.properties.get("target_feature") or ""
-        if not target_column or not isinstance(target_column, str):
+    def _exec_parameter_ranges(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Validate the range rows collected by the Parameter Ranges editor."""
+        raw_ranges = instance.properties.get("ranges", "[]")
+        try:
+            ranges = json.loads(raw_ranges)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("Parameter Ranges contains invalid saved settings") from exc
+        if not isinstance(ranges, list):
+            raise ValueError("Parameter Ranges must contain a list of range rows")
+
+        normalized: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in ranges:
+            if not isinstance(row, dict):
+                raise ValueError("Each parameter range must be a row")
+            name = str(row.get("name") or "").strip()
+            kind = str(row.get("kind") or "choice").strip().lower()
+            start = str(row.get("start") or "").strip()
+            end = str(row.get("end") or "").strip()
+            spacing = str(row.get("spacing") or "linear").strip().lower()
+            if not name:
+                raise ValueError("Each parameter range needs a parameter name")
+            if name in seen:
+                raise ValueError(f"Parameter '{name}' is listed more than once")
+            if kind not in {"integer", "number", "choice"}:
+                raise ValueError(f"Parameter '{name}' has an unsupported range type")
+            if spacing not in {"linear", "log"}:
+                raise ValueError(f"Parameter '{name}' has an unsupported spacing")
+            if kind == "choice":
+                values = [value.strip() for value in end.split(",") if value.strip()]
+                if not values:
+                    raise ValueError(f"Parameter '{name}' needs one or more choices")
+                normalized.append({"name": name, "kind": kind, "values": values, "spacing": spacing})
+            else:
+                try:
+                    low, high = float(start), float(end)
+                except ValueError as exc:
+                    raise ValueError(f"Parameter '{name}' needs numeric From and To values") from exc
+                if low > high:
+                    raise ValueError(f"Parameter '{name}' has a From value above its To value")
+                if spacing == "log" and low <= 0:
+                    raise ValueError(f"Parameter '{name}' needs a positive From value for log spacing")
+                normalized.append({
+                    "name": name, "kind": kind, "low": low, "high": high, "spacing": spacing,
+                })
+            seen.add(name)
+        return NodeExecutionResult(outputs={"parameter_ranges": {"ranges": normalized}})
+
+    def _exec_validation_settings(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Describe how candidate models are checked using training data only."""
+        method = (instance.properties.get("method") or "auto").strip().lower()
+        if method not in {"auto", "stratified", "kfold"}:
+            raise ValueError("Validation Settings method must be Auto, Stratified, or K-Fold")
+        try:
+            folds = int(instance.properties.get("folds", "5"))
+            random_seed = int(instance.properties.get("random_seed", "42"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Validation Settings folds and random seed must be whole numbers") from exc
+        if folds < 2:
+            raise ValueError("Validation Settings needs at least 2 folds")
+        metric = (instance.properties.get("metric") or "auto").strip().lower()
+        return NodeExecutionResult(outputs={"validation_settings": {
+            "method": method, "folds": folds, "metric": metric, "random_seed": random_seed,
+        }})
+
+    @staticmethod
+    def _coerce_choice(value: str) -> Any:
+        lowered = value.lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+        if lowered in {"none", "null"}:
+            return None
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                return float(value)
+            except ValueError:
+                return value
+
+    def _range_values(self, ranges: list[dict[str, Any]], algorithm: str, problem_type: str) -> Dict[str, list[Any]]:
+        """Turn UI range rows into a bounded, reproducible candidate space."""
+        if not ranges:
+            return self._get_default_param_grid(algorithm, problem_type)
+        values: Dict[str, list[Any]] = {}
+        for row in ranges:
+            name, kind = row["name"], row["kind"]
+            if kind == "choice":
+                values[name] = [self._coerce_choice(item) for item in row["values"]]
+                continue
+            low, high = row["low"], row["high"]
+            if kind == "integer":
+                if int(low) != low or int(high) != high:
+                    raise ValueError(f"Integer parameter '{name}' needs whole-number bounds")
+                count = min(12, int(high - low) + 1)
+                values[name] = sorted(set(int(round(item)) for item in np.linspace(low, high, count)))
+            elif row["spacing"] == "log":
+                values[name] = [float(item) for item in np.geomspace(low, high, 8)]
+            else:
+                values[name] = [float(item) for item in np.linspace(low, high, 8)]
+        return values
+
+    def _resolve_search_space(
+        self,
+        raw_value: Any,
+        algorithm: str,
+        problem_type: str,
+        random_seed: int,
+    ) -> Dict[str, list[Any]]:
+        """Accept legacy range rows or a direct sklearn-style parameter mapping."""
+        if not isinstance(raw_value, dict):
             raise ValueError(
-                "Hyperparameter Tuner requires a Target Feature. "
-                "Select the target column in the node's Target Feature dropdown."
+                "Tune Model search space must be an object such as "
+                "{'max_depth': [3, 6, 9]}"
             )
 
-        X_train = train_input["X"]
-        y_train = train_input.get("y")
-        payload_target = train_input.get("target") or train_input.get("target_column")
-        if y_train is None and target_column in getattr(X_train, "columns", []):
-            y_train = X_train[target_column]
-            X_train = X_train.drop(columns=[target_column])
-        elif y_train is None and payload_target and getattr(X_train, "columns", None) and payload_target in X_train.columns:
-            y_train = X_train[payload_target]
-            X_train = X_train.drop(columns=[payload_target])
-        elif y_train is None:
-            raise ValueError(
-                f"Target feature '{target_column}' not found in train data. "
-                "Ensure the selected target column exists in the training data."
-            )
+        legacy_ranges = raw_value.get("ranges")
+        if (
+            set(raw_value) == {"ranges"}
+            and isinstance(legacy_ranges, list)
+            and all(isinstance(row, dict) and "name" in row for row in legacy_ranges)
+        ):
+            return self._range_values(legacy_ranges, algorithm, problem_type)
 
-        X_test = test_input.get("X", X_train.iloc[:0].copy()) if isinstance(test_input, dict) else X_train.iloc[:0].copy()
-        # Ensure test features match train: drop target if present so predict() sees same columns as fit()
-        if hasattr(X_test, "columns") and target_column in X_test.columns:
-            X_test = X_test.drop(columns=[target_column])
-        y_test = None
-        if isinstance(test_input, dict):
-            y_test = test_input.get("y_true") or test_input.get("y")
-        if y_test is None and hasattr(y_train, "iloc"):
-            y_test = y_train.iloc[:0] if hasattr(y_train, "iloc") else []
-        problem_type = train_input.get("problem_type", "classification")
-        
-        model_type = instance.properties.get("base_model", "random_forest")
-        tuning_method = instance.properties.get("tuning_method", "grid_search")
-        cv_folds = int(instance.properties.get("cv_folds", "5"))
-        scoring = instance.properties.get("scoring", "accuracy" if problem_type == "classification" else "r2")
-        
-        model = self._create_base_model(model_type, problem_type, {})
-        param_grid = self._get_default_param_grid(model_type, problem_type)
-        
-        if tuning_method == "grid_search":
-            search = GridSearchCV(model, param_grid, cv=cv_folds, scoring=scoring, n_jobs=effective_n_jobs())
-        elif tuning_method == "random_search":
-            n_iter = int(instance.properties.get("n_iter", "20"))
-            search = RandomizedSearchCV(model, param_grid, n_iter=n_iter, cv=cv_folds, scoring=scoring, n_jobs=effective_n_jobs(), random_state=42)
-        else:
-            raise ValueError(f"Unknown tuning method: {tuning_method}")
-        
-        search.fit(X_train, y_train)
-        best_model = search.best_estimator_
-        predictions = best_model.predict(X_test)
-        best_params = search.best_params_
-        
-        return NodeExecutionResult(
-            outputs={
-                "model": {
-                    "estimator": best_model,
-                    "X_test": X_test,
-                    "y_true": y_test,
-                    "predictions": predictions,
-                    "problem_type": problem_type,
-                    "algorithm": f"{model_type}_tuned",
-                    "best_params": best_params,
-                },
-                "best_params": best_params,
-                "parameters": best_params,
-            }
+        estimator = self._create_base_model(
+            algorithm,
+            problem_type,
+            {"random_state": random_seed},
         )
+        supported = set(estimator.get_params(deep=True)) if hasattr(estimator, "get_params") else set()
+        unknown = [str(name) for name in raw_value if supported and str(name) not in supported]
+        if unknown:
+            details = []
+            for name in unknown:
+                suggestions = difflib.get_close_matches(name, sorted(supported), n=3, cutoff=0.45)
+                if suggestions:
+                    details.append(f"{name!r} (did you mean {', '.join(repr(item) for item in suggestions)}?)")
+                else:
+                    details.append(repr(name))
+            raise ValueError(
+                f"Tune Model: unknown sklearn parameter{'s' if len(unknown) != 1 else ''} "
+                f"for {algorithm}: {', '.join(details)}. "
+                "Use the exact parameter names accepted by the estimator."
+            )
+
+        search_space: Dict[str, list[Any]] = {}
+        for raw_name, raw_candidates in raw_value.items():
+            name = str(raw_name)
+            if isinstance(raw_candidates, (list, tuple, set, frozenset, np.ndarray, pd.Series)):
+                candidates = list(raw_candidates)
+            else:
+                candidates = [raw_candidates]
+            if not candidates:
+                raise ValueError(f"Tune Model: parameter {name!r} has no candidate values")
+            search_space[name] = candidates
+        return search_space
+
+    def _make_tuning_chart(self, instance: NodeInstance, results: pd.DataFrame, metric: str) -> dict[str, Any]:
+        from ..plot_spec import make_spec
+        completed = results.loc[results["status"] == "completed"].copy()
+        if completed.empty:
+            x_values: list[int] = []
+            y_values: list[float] = []
+        else:
+            completed["best_score"] = completed["score"].cummax()
+            x_values = completed["attempt"].astype(int).tolist()
+            y_values = completed["best_score"].astype(float).tolist()
+        return make_spec(
+            plot_type="line",
+            title=f"Best validation {metric.upper()} by attempt",
+            node_id=instance.node_id,
+            x_column="attempt",
+            y_column="best_score",
+            x_label="Attempt",
+            y_label=f"Best validation {metric.upper()}",
+            x=x_values,
+            y=y_values,
+            line_color="#36c2b4",
+            line_width=2,
+        )
+
+    def _exec_tune_model(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Tune candidates against cross-validation folds; the test set stays untouched."""
+        train = inputs.get("train")
+        setup = inputs.get("model_setup")
+        ranges_input = inputs.get("search_space", inputs.get("parameter_ranges"))
+        validation = inputs.get("validation_settings")
+        if not isinstance(train, dict) or "X" not in train or "y" not in train:
+            raise ValueError("Tune Model needs the training output from Train/Test Split")
+        if not isinstance(setup, dict):
+            raise ValueError("Tune Model needs a Model Setup connection")
+        if not isinstance(ranges_input, dict):
+            raise ValueError("Tune Model needs a search-space object from Enter Data")
+        if not isinstance(validation, dict):
+            raise ValueError("Tune Model needs a Validation Settings connection")
+
+        X, y = train["X"], train["y"]
+        problem_type = train.get("problem_type") or "classification"
+        algorithm = setup["algorithm"]
+        metric = validation.get("metric", "auto")
+        if metric == "auto":
+            metric = "accuracy" if problem_type == "classification" else "r2"
+        resolved_scoring = _resolve_scoring(metric, problem_type)
+        folds = _validate_cv_folds(
+            y, int(validation["folds"]), problem_type,
+            require_class_coverage=(problem_type == "classification"),
+        )
+        method = validation["method"]
+        if method == "auto":
+            method = "stratified" if problem_type == "classification" else "kfold"
+        if method == "stratified" and problem_type != "classification":
+            raise ValueError("Stratified validation is only available for classification")
+        splitter = (
+            StratifiedKFold(n_splits=folds, shuffle=True, random_state=validation["random_seed"])
+            if method == "stratified"
+            else KFold(n_splits=folds, shuffle=True, random_state=validation["random_seed"])
+        )
+
+        value_map = self._resolve_search_space(
+            ranges_input,
+            algorithm,
+            problem_type,
+            int(setup["random_seed"]),
+        )
+        candidates = list(ParameterGrid(value_map))
+        if not candidates:
+            candidates = [{}]
+        search_method = (instance.properties.get("search_method") or "random").strip().lower()
+        if search_method not in {"random", "grid"}:
+            raise ValueError("Tune Model search method must be Random or Grid")
+        try:
+            max_attempts = max(1, int(instance.properties.get("max_attempts", "30")))
+            max_minutes = max(0.0, float(instance.properties.get("max_minutes", "0")))
+            workers = max(1, int(instance.properties.get("workers", str(effective_n_jobs()))))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Tune Model limits must be valid numbers") from exc
+        if search_method == "grid" and len(candidates) > max_attempts:
+            raise ValueError(
+                f"Grid search creates {len(candidates)} attempts, above the {max_attempts} safety limit. "
+                "Narrow the ranges or increase Max Attempts."
+            )
+        if search_method == "random":
+            rng = random.Random(setup["random_seed"])
+            rng.shuffle(candidates)
+        candidates = candidates[:max_attempts]
+
+        started = time.monotonic()
+        rows: list[dict[str, Any]] = []
+        best_params: dict[str, Any] | None = None
+        best_score = float("-inf")
+        for attempt, params in enumerate(candidates, start=1):
+            if max_minutes and time.monotonic() - started >= max_minutes * 60:
+                break
+            attempt_started = time.monotonic()
+            row: dict[str, Any] = {"attempt": attempt, "status": "completed", **{f"param_{k}": v for k, v in params.items()}}
+            try:
+                estimator = self._create_base_model(
+                    algorithm, problem_type, {"random_state": setup["random_seed"], **params},
+                )
+                scores = cross_val_score(
+                    clone(estimator), X, y, cv=splitter, scoring=resolved_scoring, n_jobs=workers,
+                    error_score="raise",
+                )
+                display_scores = _scores_for_display(scores, resolved_scoring)
+                row["score"] = float(np.mean(display_scores))
+                row["score_std"] = float(np.std(display_scores))
+                if row["score"] > best_score:
+                    best_score, best_params = row["score"], dict(params)
+            except Exception as exc:
+                row.update({"status": "failed", "score": np.nan, "score_std": np.nan, "message": str(exc)})
+            row["duration_seconds"] = round(time.monotonic() - attempt_started, 3)
+            rows.append(row)
+        if best_params is None:
+            details = next((row.get("message") for row in rows if row.get("message")), "no attempts completed")
+            raise ValueError(f"Tune Model could not evaluate a candidate: {details}")
+
+        final_estimator = self._create_base_model(
+            algorithm, problem_type, {"random_state": setup["random_seed"], **best_params},
+        )
+        final_estimator.fit(X, y)
+        results = pd.DataFrame(rows)
+        model_payload = {
+            "estimator": final_estimator,
+            "problem_type": problem_type,
+            "dataset_id": train.get("dataset_id"),
+            "dataset_name": train.get("dataset_name"),
+            "raw_schema": train.get("raw_schema"),
+            "encoded_columns": list(X.columns) if hasattr(X, "columns") else [],
+            "preprocessors": train.get("preprocessors", []),
+            "algorithm": f"{algorithm}_tuned",
+            "best_params": best_params,
+            "best_cv_score": best_score,
+            "scoring": metric,
+        }
+        tuning_run = {
+            "algorithm": algorithm, "problem_type": problem_type, "metric": metric,
+            "validation_method": method, "folds": folds, "best_parameters": best_params,
+            "best_score": best_score, "results": results,
+        }
+        return NodeExecutionResult(outputs={
+            "model": model_payload,
+            "best_parameters": best_params,
+            "tuning_results": {"data": results, "dataset_name": "Tuning Results"},
+            "tuning_run": tuning_run,
+            "graph_output": self._make_tuning_chart(instance, results, metric),
+        })
+
+    def _exec_tuning_results(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
+        """Expose an earlier tuning run as a table plus its progress chart."""
+        run = inputs.get("tuning_run")
+        if not isinstance(run, dict) or not isinstance(run.get("results"), pd.DataFrame):
+            raise ValueError("Tuning Results needs the Tuning Run output from Tune Model")
+        results = run["results"]
+        metric = str(run.get("metric") or "score")
+        return NodeExecutionResult(outputs={
+            "dataframe": {"data": results.copy(), "dataset_name": "Tuning Results"},
+            "graph_output": self._make_tuning_chart(instance, results, metric),
+        })
 
     def _exec_cross_validation(self, instance: NodeInstance, inputs: Dict[str, Any]) -> NodeExecutionResult:
         """Perform K-Fold cross validation."""
@@ -247,17 +501,20 @@ class AdvancedMlExecMixin:
         random_state = int(instance.properties.get("random_state", "42"))
         
         problem_type = train_payload.get("problem_type") or test_payload.get("problem_type") or "classification"
+        resolved_scoring = _resolve_scoring(scoring, problem_type)
         
         # Create model with default parameters
         model = self._create_base_model(model_type, problem_type, {})
         
         X_train = train_payload["X"]
         y_train = train_payload["y"]
+        k_folds = _validate_cv_folds(y_train, k_folds, problem_type)
         
         # Perform cross validation
         try:
             kfold = KFold(n_splits=k_folds, shuffle=True, random_state=random_state)
-            cv_scores = cross_val_score(model, X_train, y_train, cv=kfold, scoring=scoring, n_jobs=effective_n_jobs())
+            cv_scores = cross_val_score(model, X_train, y_train, cv=kfold, scoring=resolved_scoring, n_jobs=effective_n_jobs())
+            display_scores = _scores_for_display(cv_scores, resolved_scoring)
             
             # Train final model on all training data
             model.fit(X_train, y_train)
@@ -282,9 +539,10 @@ class AdvancedMlExecMixin:
             "encoded_columns": train_payload.get("encoded_columns", []),
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": f"CV_{model_type}",
-            "cv_scores": [float(score) for score in cv_scores],
-            "cv_mean": float(cv_scores.mean()),
-            "cv_std": float(cv_scores.std()),
+            "cv_scores": [float(score) for score in display_scores],
+            "cv_mean": float(display_scores.mean()),
+            "cv_std": float(display_scores.std()),
+            "scoring": scoring,
         }
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -304,17 +562,25 @@ class AdvancedMlExecMixin:
         
         if problem_type != "classification":
             raise ValueError("Stratified CV is only for classification problems")
+        resolved_scoring = _resolve_scoring(scoring, problem_type)
         
         # Create model with default parameters
         model = self._create_base_model(model_type, problem_type, {})
         
         X_train = train_payload["X"]
         y_train = train_payload["y"]
+        k_folds = _validate_cv_folds(
+            y_train,
+            k_folds,
+            problem_type,
+            require_class_coverage=True,
+        )
         
         # Perform stratified cross validation
         try:
             skfold = StratifiedKFold(n_splits=k_folds, shuffle=True, random_state=random_state)
-            cv_scores = cross_val_score(model, X_train, y_train, cv=skfold, scoring=scoring, n_jobs=effective_n_jobs())
+            cv_scores = cross_val_score(model, X_train, y_train, cv=skfold, scoring=resolved_scoring, n_jobs=effective_n_jobs())
+            display_scores = _scores_for_display(cv_scores, resolved_scoring)
             
             # Train final model on all training data
             model.fit(X_train, y_train)
@@ -339,9 +605,10 @@ class AdvancedMlExecMixin:
             "encoded_columns": train_payload.get("encoded_columns", []),
             "preprocessors": train_payload.get("preprocessors", []),
             "algorithm": f"StratifiedCV_{model_type}",
-            "cv_scores": [float(score) for score in cv_scores],
-            "cv_mean": float(cv_scores.mean()),
-            "cv_std": float(cv_scores.std()),
+            "cv_scores": [float(score) for score in display_scores],
+            "cv_mean": float(display_scores.mean()),
+            "cv_std": float(display_scores.std()),
+            "scoring": scoring,
         }
         return NodeExecutionResult(outputs={"model": model_payload})
 
@@ -363,6 +630,13 @@ class AdvancedMlExecMixin:
         cv_method = instance.properties.get("cv_method", "kfold")
         n_folds = int(instance.properties.get("n_folds", "5"))
         scoring = instance.properties.get("scoring", "accuracy" if problem_type == "classification" else "r2")
+        resolved_scoring = _resolve_scoring(scoring, problem_type)
+        n_folds = _validate_cv_folds(
+            y_train,
+            n_folds,
+            problem_type,
+            require_class_coverage=(cv_method == "stratified"),
+        )
         
         if cv_method == "kfold":
             cv = KFold(n_splits=n_folds, shuffle=True, random_state=42)
@@ -374,14 +648,16 @@ class AdvancedMlExecMixin:
         else:
             cv = KFold(n_splits=n_folds, shuffle=True, random_state=42)
         
-        scores = cross_val_score(model, X_train, y_train, cv=cv, scoring=scoring, n_jobs=effective_n_jobs())
+        scores = cross_val_score(model, X_train, y_train, cv=cv, scoring=resolved_scoring, n_jobs=effective_n_jobs())
+        display_scores = _scores_for_display(scores, resolved_scoring)
         
         return NodeExecutionResult(
             outputs={
                 "cv_scores": {
-                    "mean": float(scores.mean()),
-                    "std": float(scores.std()),
-                    "scores": scores.tolist(),
+                    "mean": float(display_scores.mean()),
+                    "std": float(display_scores.std()),
+                    "scores": display_scores.tolist(),
+                    "scoring": scoring,
                 }
             }
         )
@@ -468,14 +744,14 @@ class AdvancedMlExecMixin:
         train_payload = inputs.get("train")
         test_payload = inputs.get("test")
         if train_payload is None or test_payload is None:
-            raise ValueError("Feature Selection/Extraction requires train and test inputs. Connect nodes that provide 'train' and 'test' (e.g. Train/Test Split or pre-defined train/test datasets).")
+            raise ValueError("Reduce Dimensions requires train and test inputs. Connect Split Dataset or other nodes that provide both ports.")
         
         def _normalize_payload(name: str, payload: dict, is_extraction: bool) -> tuple:
             """Normalize payload to (X, y). Accepts X/y (Train/Test Split) or data/target (pre-defined sets).
             In extraction mode, target is ignored: only features (X or data) are used.
             """
             if not isinstance(payload, dict):
-                raise ValueError(f"Feature Selection: '{name}' input must be a dict. Got {type(payload).__name__}.")
+                raise ValueError(f"Reduce Dimensions: '{name}' input must be a data payload. Got {type(payload).__name__}.")
             keys = list(payload.keys())
             # Format 1: X and optional y (from Train/Test Split)
             if "X" in payload:
@@ -488,7 +764,7 @@ class AdvancedMlExecMixin:
                 if not isinstance(data, pd.DataFrame):
                     data = pd.DataFrame(data) if data is not None else None
                 if data is None or data.empty:
-                    raise ValueError(f"Feature Selection: '{name}' payload 'data' is empty or invalid.")
+                    raise ValueError(f"Reduce Dimensions: '{name}' payload 'data' is empty or invalid.")
                 # Extraction: use features only; strip target if present to avoid leakage
                 if is_extraction:
                     target_col = payload.get("target")
@@ -501,7 +777,7 @@ class AdvancedMlExecMixin:
                     return data, None
                 if isinstance(target, str):
                     if target not in data.columns:
-                        raise ValueError(f"Feature Selection (selection mode): '{name}' target column '{target}' not found in data.")
+                        raise ValueError(f"Reduce Dimensions: target column '{target}' was not found in the '{name}' data.")
                     y = data[target]
                     X = data.drop(columns=[target])
                 else:
@@ -513,7 +789,7 @@ class AdvancedMlExecMixin:
                         X = data
                 return X, y
             raise ValueError(
-                f"Feature Selection: '{name}' payload must contain 'X' (features) or 'data' (dataframe). Got keys: {keys}."
+                f"Reduce Dimensions: '{name}' payload must contain 'X' or 'data'. Got keys: {keys}."
             )
         
         X_train, y_train = _normalize_payload("train", train_payload, extraction_mode)
@@ -523,7 +799,7 @@ class AdvancedMlExecMixin:
         if not extraction_mode:
             if y_train is None or y_test is None:
                 raise ValueError(
-                    "Feature Selection (selection mode) requires a target. "
+                    "Select Predictive Columns requires a target. "
                     "Assign Target Column on this node and ensure train/test include the target (e.g. 'y' or 'target')."
                 )
         
@@ -561,7 +837,7 @@ class AdvancedMlExecMixin:
                 dropped.append("test")
             if dropped:
                 logger.warning(
-                    "Feature Selection/Extraction: removed target column '%s' from X (%s) to prevent data leakage. "
+                    "Reduce Dimensions: removed target column '%s' from X (%s) to prevent data leakage. "
                     "Target must not be used as a feature.",
                     target_name, ", ".join(dropped)
                 )
@@ -569,7 +845,7 @@ class AdvancedMlExecMixin:
         n_features = X_train.shape[1]
         if n_features < 1:
             raise ValueError(
-                "Feature Selection/Extraction: no feature columns left after removing target. "
+                    "Reduce Dimensions: no input columns remain after removing the target. "
                 "Ensure input has at least one non-target column."
             )
         
@@ -661,7 +937,7 @@ class AdvancedMlExecMixin:
                     X_test_result = X_test_selected
                 
             except Exception as e:
-                raise ValueError(f"Feature Selection failed: {e}")
+                raise ValueError(f"Select Predictive Columns failed: {e}")
         
         return NodeExecutionResult(
             outputs={
@@ -694,7 +970,7 @@ class AdvancedMlExecMixin:
         test_input = inputs.get("test", {})
         
         if not isinstance(train_input, dict) or "X" not in train_input:
-            raise ValueError("Feature Selector requires train input with X")
+            raise ValueError("Select Predictive Columns requires a train input containing X")
         
         X_train = train_input["X"]
         y_train = train_input["y"]
@@ -1243,6 +1519,10 @@ class AdvancedMlExecMixin:
                 X = X.drop(columns=[target_col])
         explainer_type = instance.properties.get("explainer_type", "tree")
         sample_size = int(instance.properties.get("sample_size", "100"))
+        if sample_size < 1:
+            raise ValueError("SHAP sample size must be at least 1")
+        if not isinstance(X, pd.DataFrame):
+            raise ValueError("SHAP Explainer requires tabular data with named columns")
         
         # Sample data if too large
         if len(X) > sample_size:
@@ -1267,14 +1547,31 @@ class AdvancedMlExecMixin:
             if isinstance(shap_values, np.ndarray) and shap_values.ndim == 3:
                 shap_values = np.mean(np.abs(shap_values), axis=2)
             elif isinstance(shap_values, list):
+                if not shap_values:
+                    raise ValueError("SHAP returned no explanation values")
                 if len(shap_values) == 2:
                     shap_values = shap_values[1]  # binary: use positive class
                 else:
                     shap_values = np.mean(np.abs(np.array(shap_values)), axis=0)  # multiclass
 
+            shap_values = np.asarray(shap_values)
+            if shap_values.ndim == 1 and len(X_sample) == 1:
+                shap_values = shap_values.reshape(1, -1)
+            if shap_values.ndim != 2:
+                raise ValueError(
+                    f"Unsupported SHAP output shape {shap_values.shape}; expected samples x features"
+                )
+            if shap_values.shape[0] != len(X_sample) and shap_values.shape[1] == len(X_sample):
+                shap_values = shap_values.T
+
             algorithm = model_input.get("algorithm", "Model")
             problem_type = model_input.get("problem_type", "classification")
             feature_names = list(X_sample.columns)
+            if shap_values.shape != (len(X_sample), len(feature_names)):
+                raise ValueError(
+                    "SHAP output does not match the sampled data: "
+                    f"received {shap_values.shape}, expected {(len(X_sample), len(feature_names))}"
+                )
             mean_abs_shap = np.abs(shap_values).mean(axis=0)
             ranked = sorted(zip(feature_names, mean_abs_shap), key=lambda x: x[1], reverse=True)
 

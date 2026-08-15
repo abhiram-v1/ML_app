@@ -240,7 +240,22 @@ class ExpressionEvaluator:
             return True, ""
             
         except SyntaxError as e:
-            return False, f"Syntax error: {e}"
+            first_token = expression.lstrip().split(None, 1)[0] if expression.strip() else ""
+            block_keywords = {
+                "if", "elif", "else", "for", "while", "try", "except", "with",
+                "def", "class", "return", "del", "import", "from", "match",
+            }
+            if first_token.rstrip(":") in block_keywords:
+                return False, (
+                    "This node accepts one Python expression, not an indented code block. "
+                    'For a condition use: age == 25 and sex == "male". '
+                    "For a value use: value_if_true if condition else value_if_false. "
+                    "Use Branch for separate if/else paths."
+                )
+            line = e.lineno or 1
+            column = e.offset or 1
+            detail = e.msg or "invalid syntax"
+            return False, f"Python syntax error at line {line}, column {column}: {detail}"
         except ValueError as e:
             return False, str(e)
         except Exception as e:

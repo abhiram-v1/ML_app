@@ -586,15 +586,15 @@ class ClassicMlExecMixin:
                     f"Data contains missing values (NaN) in {len(missing_cols)} column(s): "
                     f"{missing_cols[:5]}{'...' if len(missing_cols) > 5 else ''}. "
                     f"Neural Networks cannot train on data with missing values.\n\n"
-                    f"💡 Suggested fix: Add a 'Missing Values' node before Train/Test Split to handle missing values. "
-                    f"The Missing Values can fill missing values with mean, median, mode, or drop rows with NaN."
+                    f"💡 Suggested fix: Add Handle Missing Values before Split Dataset. "
+                    f"It can fill missing values with mean, median, mode, or remove affected rows."
                 )
         elif hasattr(X_train, 'isna'):
             if X_train.isna().any():
                 raise ValueError(
                     f"Training data contains missing values (NaN). "
                     f"Neural Networks cannot train on data with missing values.\n\n"
-                    f"💡 Suggested fix: Add a 'Missing Values' node before Train/Test Split to handle missing values."
+                    f"💡 Suggested fix: Add Handle Missing Values before Split Dataset."
                 )
         
         # Also check target for missing values
@@ -603,7 +603,7 @@ class ClassicMlExecMixin:
             raise ValueError(
                 f"Target column '{target_col}' contains {n_missing} missing value(s). "
                 f"Cannot train with missing target values.\n\n"
-                f"💡 Suggested fix: Add a 'Missing Values' node before Train/Test Split to drop rows with missing target values."
+                f"💡 Suggested fix: Add Handle Missing Values before Split Dataset to remove rows with missing target values."
             )
         
         # Get parameters - use problem_type from node properties first, then from data
@@ -982,6 +982,20 @@ class ClassicMlExecMixin:
                 proc = step.get("object") if isinstance(step, dict) else None
                 if proc is None:
                     continue
+                # New scaling steps remember their own columns so mixed
+                # per-column methods can be replayed during inference. Older
+                # saved models have no column list and retain legacy behavior.
+                step_type = step.get("type") if isinstance(step, dict) else None
+                step_columns = step.get("columns") if isinstance(step, dict) else None
+                if step_type == "feature_scaling" and isinstance(data, pd.DataFrame) and step_columns:
+                    missing_step_columns = [col for col in step_columns if col not in data.columns]
+                    if missing_step_columns:
+                        raise ValueError(
+                            "Run Inference: scaling requires missing columns: "
+                            f"{missing_step_columns}"
+                        )
+                    data.loc[:, step_columns] = proc.transform(data[step_columns])
+                    continue
                 transformed = proc.transform(data.values if isinstance(data, pd.DataFrame) else data)
                 if isinstance(data, pd.DataFrame) and hasattr(transformed, "shape"):
                     if transformed.ndim == 2:
@@ -998,7 +1012,7 @@ class ClassicMlExecMixin:
                 missing = [c for c in feature_names if c not in df.columns]
                 if missing:
                     raise ValueError(
-                        f"Predict: test data is missing feature columns: {missing}. "
+                        f"Run Inference: input data is missing required columns: {missing}. "
                         f"Model expects: {feature_names}"
                     )
                 X = df[feature_names]
@@ -1006,7 +1020,7 @@ class ClassicMlExecMixin:
             else:
                 numeric = df.select_dtypes(include=[np.number])
                 if numeric.empty:
-                    raise ValueError("Predict: no numeric columns in test data and model has no feature list")
+                    raise ValueError("Run Inference: input data has no numeric columns and the model has no saved input-column list")
                 X = numeric
                 current_column_order = list(numeric.columns)
             if hasattr(X, "values"):
@@ -1027,7 +1041,7 @@ class ClassicMlExecMixin:
                             indices.append(col_list.index(c))
                         else:
                             raise ValueError(
-                                f"Predict: model expects feature {c!r} not in prepared data. "
+                                f"Run Inference: model expects column {c!r}, but it is not in the prepared data. "
                                 f"Prepared columns: {col_list!r}"
                             )
                     X = X[:, indices]

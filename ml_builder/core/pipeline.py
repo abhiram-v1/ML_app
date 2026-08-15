@@ -71,6 +71,7 @@ from .config_manager import get_global_config_manager
 from .dataset_manager import DatasetManager
 from .graph_manager import GraphManager
 from .gpu_utils import is_cuml_available
+from .cpu_utils import effective_n_jobs
 from .nodes import Connection, NodeDefinition, NodeInstance, NodeRegistry, NodeStatus, PortDirection
 from .variable_store import VariableStore
 from .expression_evaluator import ExpressionEvaluator
@@ -239,11 +240,19 @@ class GraphModel:
             if src not in valid_ids or tgt not in valid_ids:
                 pruned += 1
                 continue
+            target_port = conn_data["target_port"]
+            target_instance = model.nodes.get(tgt)
+            if (
+                target_instance is not None
+                and target_instance.definition.type_name == "tune_model"
+                and target_port == "parameter_ranges"
+            ):
+                target_port = "search_space"
             conn = Connection(
                 source_node=src,
                 source_port=conn_data["source_port"],
                 target_node=tgt,
-                target_port=conn_data["target_port"],
+                target_port=target_port,
                 joints=conn_data.get("joints", []),
             )
             model.add_connection(conn)
@@ -308,7 +317,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         self._resume_requested = False
         # Cancellation state (used for long-running training loops)
         self._cancel_requested = False
-        # Spawn store: maps channel_id -> payload for wireless data passing
+        # In-memory channels used by Spawn / Use Spawn for one pipeline run.
         self._spawn_store: Dict[str, Any] = {}
         # Executor dispatch map: type_name -> callable(instance, inputs, graph)
         # This replaces the large if-chain in _execute_node with an O(1) lookup
@@ -335,6 +344,8 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         execs["builtin_dataset"] = lambda inst, inputs, graph: self._exec_builtin_dataset(inst)
         execs["builtin_dataset_dl"] = lambda inst, inputs, graph: self._exec_builtin_dataset(inst)
         execs["test_dataset"] = lambda inst, inputs, graph: self._exec_test_dataset(inst)
+        execs["manual_input"] = lambda inst, inputs, graph: self._exec_manual_input(inst, inputs)
+        execs["data_input"] = lambda inst, inputs, graph: self._exec_data_input(inst, inputs)
         execs["saved_model_ref"] = lambda inst, inputs, graph: self._exec_saved_model_ref(inst, inputs)
         execs["predict"] = lambda inst, inputs, graph: self._exec_predict(inputs, inst)
         execs["prediction_results"] = lambda inst, inputs, graph: self._exec_prediction_results(inputs, inst, graph)
@@ -407,9 +418,6 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         execs["prediction_vs_actual"] = lambda inst, inputs, graph: self._exec_prediction_vs_actual(inst, inputs)
 
         # Variables / logic
-        execs["get_variable"] = lambda inst, inputs, graph: self._exec_get_variable(inst, inputs)
-        execs["set_variable"] = lambda inst, inputs, graph: self._exec_set_variable(inst, inputs)
-        execs["increment_variable"] = lambda inst, inputs, graph: self._exec_increment_variable(inst, inputs)
         execs["python_code"] = lambda inst, inputs, graph: self._exec_python_code(inst, inputs)
         execs["filter_rows"] = lambda inst, inputs, graph: self._exec_filter_rows(inst, inputs)
         execs["branch"] = lambda inst, inputs, graph: self._exec_branch(inst, inputs)
@@ -425,8 +433,12 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         execs["join_merge"] = lambda inst, inputs, graph: self._exec_join_merge(inst, inputs)
         execs["pivot"] = lambda inst, inputs, graph: self._exec_pivot(inst, inputs)
 
-        # Hyperparameter search / CV
-        execs["random_search"] = lambda inst, inputs, graph: self._exec_random_search(inst, inputs)
+        # Model tuning / CV
+        execs["model_setup"] = lambda inst, inputs, graph: self._exec_model_setup(inst, inputs)
+        execs["parameter_ranges"] = lambda inst, inputs, graph: self._exec_parameter_ranges(inst, inputs)
+        execs["validation_settings"] = lambda inst, inputs, graph: self._exec_validation_settings(inst, inputs)
+        execs["tune_model"] = lambda inst, inputs, graph: self._exec_tune_model(inst, inputs)
+        execs["tuning_results"] = lambda inst, inputs, graph: self._exec_tuning_results(inst, inputs)
         execs["cross_validation"] = lambda inst, inputs, graph: self._exec_cross_validation(inst, inputs)
         execs["stratified_cv"] = lambda inst, inputs, graph: self._exec_stratified_cv(inst, inputs)
         execs["ensemble"] = lambda inst, inputs, graph: self._exec_ensemble(inst, inputs)
@@ -434,7 +446,6 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         # Advanced / proposed nodes
         execs["feature_encoder"] = lambda inst, inputs, graph: self._exec_feature_encoder(inst, inputs)
         execs["feature_selector"] = lambda inst, inputs, graph: self._exec_feature_selector(inst, inputs)
-        execs["hyperparameter_tuner"] = lambda inst, inputs, graph: self._exec_hyperparameter_tuner(inst, inputs)
         execs["cross_validator"] = lambda inst, inputs, graph: self._exec_cross_validator(inst, inputs)
         execs["xgboost"] = lambda inst, inputs, graph: self._exec_xgboost(inst, inputs)
         execs["lightgbm"] = lambda inst, inputs, graph: self._exec_lightgbm(inst, inputs)
@@ -827,7 +838,9 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         for node_id in ordered_nodes:
             instance = graph.nodes[node_id]
             if instance.definition.type_name == "prediction_results":
-                pred_payload = port_values.get((node_id, "predictions"))
+                # Inference Results is a sink, so its prediction payload lives on
+                # the connected input rather than on a node output port.
+                pred_payload = self._collect_inputs(graph, port_values, node_id).get("predictions")
                 if pred_payload and isinstance(pred_payload, dict):
                     # Create a unique key for this prediction result
                     model_node_id = pred_payload.get("node_id", node_id)
@@ -1045,24 +1058,23 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         return values
 
     def _topological_sort(self, graph: GraphModel) -> List[str]:
-        # Build virtual edges to force 'spawn' to run before 'spawn_use'
-        virtual_edges = []
-        spawn_nodes = {nid: n for nid, n in graph.nodes.items() if n.definition.type_name == "spawn"}
-        
-        for nid, node in graph.nodes.items():
-            if node.definition.type_name == "spawn_use":
-                ch = node.properties.get("spawn_channel", "").strip()
-                if ch:
-                    # Find matching spawn by prefix 
-                    spawn_id = next((snid for snid in spawn_nodes if snid.startswith(ch)), None)
-                    if spawn_id:
-                        virtual_edges.append((spawn_id, nid))
-                        
+        # Spawn links are intentionally wireless, so add their ordering edge
+        # during scheduling while keeping the canvas uncluttered.
+        virtual_edges: List[Tuple[str, str]] = []
+        spawn_nodes = {nid for nid, node in graph.nodes.items() if node.definition.type_name == "spawn"}
+        for target_id, node in graph.nodes.items():
+            if node.definition.type_name != "spawn_use":
+                continue
+            channel = node.properties.get("spawn_channel", "").strip()
+            source_id = next((nid for nid in spawn_nodes if channel and nid.startswith(channel)), None)
+            if source_id:
+                virtual_edges.append((source_id, target_id))
+
         incoming_count: Dict[str, int] = {node_id: 0 for node_id in graph.nodes}
         for connection in graph.connections:
             incoming_count[connection.target_node] = incoming_count.get(connection.target_node, 0) + 1
-        for src, tgt in virtual_edges:
-            incoming_count[tgt] = incoming_count.get(tgt, 0) + 1
+        for _source_id, target_id in virtual_edges:
+            incoming_count[target_id] = incoming_count.get(target_id, 0) + 1
 
         ordered: List[str] = []
 
@@ -1071,14 +1083,10 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
             inst = graph.nodes.get(nid)
             if not inst:
                 return 1
-            t_name = inst.definition.type_name
-            if t_name == "spawn":
+            if inst.definition.type_name == "spawn":
                 return 0
-            if t_name == "spawn_use":
-                try:
-                    return int(inst.properties.get("exec_order", "2"))
-                except ValueError:
-                    return 2
+            if inst.definition.type_name == "spawn_use":
+                return 2
             return 1
 
         # Build outgoing-edge map once (O(E)) so the while loop is O(E) total
@@ -1086,9 +1094,8 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         adj: Dict[str, List[str]] = {}
         for conn in graph.connections:
             adj.setdefault(conn.source_node, []).append(conn.target_node)
-        for src, tgt in virtual_edges:
-            adj.setdefault(src, []).append(tgt)
-
+        for source_id, target_id in virtual_edges:
+            adj.setdefault(source_id, []).append(target_id)
         # Min-heap keyed by priority so we never sort inside the loop.
         ready_heap: List[Tuple[int, str]] = [
             (get_priority(nid), nid)
@@ -1662,7 +1669,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 if not target_col or target_col.strip() == "":
                     node_name = instance.definition.display_name
                     raise ValueError(
-                        f"Target feature must be explicitly selected in the '{node_name}' node properties. "
+                        f"Target column must be explicitly selected in the '{node_name}' node properties. "
                         f"Please select a target column from the dropdown menu in the node settings."
                     )
             else:
@@ -1711,7 +1718,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
                 node_name = instance.definition.display_name
                 if not target_col:
                     raise ValueError(
-                        f"Target feature must be explicitly selected in the '{node_name}' node properties. "
+                        f"Target column must be explicitly selected in the '{node_name}' node properties. "
                         f"Please select a target column from the dropdown menu in the node settings."
                     )
                 else:
@@ -2125,23 +2132,25 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         
         if n_features:
             metadata["n_features"] = n_features
-            lines.append(f">>> Features: {n_features}")
+            lines.append(f">>> Input Columns: {n_features}")
         
         if feature_names and detail_level in ("standard", "verbose"):
             metadata["feature_names"] = list(feature_names)
             if len(feature_names) <= 10 or detail_level == "verbose":
-                lines.append(f">>> Feature Names:")
+                lines.append(f">>> Input Column Names:")
                 for i, name in enumerate(feature_names[:20]):
                     lines.append(f"    {name}")
                 if len(feature_names) > 20:
                     lines.append(f"    ... and {len(feature_names) - 20} more")
             else:
-                lines.append(f">>> Feature Names: {', '.join(feature_names[:5])}...")
+                lines.append(f">>> Input Column Names: {', '.join(feature_names[:5])}...")
         
         # Feature schema details (from saved model)
-        feature_schema = data.get("feature_schema", [])
+        feature_schema = data.get("feature_schema") or data.get("raw_schema", [])
+        if feature_schema:
+            metadata["feature_schema"] = feature_schema
         if feature_schema and detail_level == "verbose":
-            lines.append(">>> Feature Schema:")
+            lines.append(">>> Input Column Schema:")
             for spec in feature_schema[:15]:
                 if isinstance(spec, dict):
                     name = spec.get("name", "?")
@@ -2170,7 +2179,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
             metadata["feature_importances"] = dict(sorted_imp)
             
             if detail_level in ("standard", "verbose"):
-                lines.append(">>> Feature Importances (top 10):")
+                lines.append(">>> Column Importance (top 10):")
                 for name, imp in sorted_imp[:10]:
                     lines.append(f"    {name}: {imp:.4f}")
                 if len(sorted_imp) > 10:
@@ -2668,7 +2677,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         }
         
         lines = [
-            f"[{timestamp}] Extract: Feature Selection Results",
+            f"[{timestamp}] Extract: Dimension Reduction Results",
             "=" * 60,
         ]
         
@@ -2681,7 +2690,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
             if hasattr(X_train, 'shape'):
                 n_selected = X_train.shape[1]
                 metadata["n_selected_features"] = n_selected
-                lines.append(f">>> Selected Features: {n_selected}")
+                lines.append(f">>> Selected Columns: {n_selected}")
             
             # Get feature names
             feature_names = train_data.get("encoded_columns", [])
@@ -2690,7 +2699,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
             
             if feature_names:
                 metadata["selected_features"] = feature_names
-                lines.append(">>> Feature Names:")
+                lines.append(">>> Column Names:")
                 for i, name in enumerate(feature_names[:15]):
                     lines.append(f"    {i+1}. {name}")
                 if len(feature_names) > 15:
@@ -2701,7 +2710,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
             selected = data["selected_features"]
             metadata["selected_features"] = selected
             metadata["n_selected_features"] = len(selected)
-            lines.append(f">>> Selected Features: {len(selected)}")
+            lines.append(f">>> Selected Columns: {len(selected)}")
             if detail_level in ("standard", "verbose"):
                 for i, name in enumerate(selected[:15]):
                     lines.append(f"    {i+1}. {name}")
@@ -2710,7 +2719,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
         if "feature_scores" in data:
             scores = data["feature_scores"]
             metadata["feature_scores"] = scores
-            lines.append(">>> Feature Scores:")
+            lines.append(">>> Column Scores:")
             if isinstance(scores, dict):
                 sorted_scores = sorted(scores.items(), key=lambda x: x[1], reverse=True)
                 for name, score in sorted_scores[:10]:
@@ -2754,7 +2763,7 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
             metadata["feature_attributions"] = feature_attributions
             sorted_attr = sorted(feature_attributions.items(), key=lambda x: abs(x[1]), reverse=True)
             
-            lines.append(">>> Top Feature Attributions:")
+            lines.append(">>> Top Column Contributions:")
             for name, attr in sorted_attr[:10]:
                 lines.append(f"    {name}: {attr:.4f}")
             if len(sorted_attr) > 10:
@@ -3168,68 +3177,87 @@ class PipelineExecutor(DatasetExecMixin, PreprocessingExecMixin, ClassicMlExecMi
     
 
     def _create_base_model(self, model_type: str, problem_type: str, params: Dict[str, Any]) -> Any:
-        """Helper method to create a base model instance."""
+        """Create a supported estimator and reject settings it cannot use."""
         model_type_lower = model_type.lower().replace(" ", "_").replace("-", "_")
-        
-        default_params = {
-            "random_state": int(params.get("random_state", 42)),
-        }
-        default_params.update(params)
-        
+        random_state = int(params.get("random_state", 42))
+
         if model_type_lower in ("random_forest", "rf"):
             if problem_type == "regression":
                 from sklearn.ensemble import RandomForestRegressor
-                return RandomForestRegressor(**{k: v for k, v in default_params.items() if k != "random_state"}, random_state=default_params["random_state"])
-            return RandomForestClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "random_state"]})
+                estimator = RandomForestRegressor(random_state=random_state, n_jobs=effective_n_jobs())
+            else:
+                estimator = RandomForestClassifier(random_state=random_state, n_jobs=effective_n_jobs())
         elif model_type_lower in ("svm", "support_vector_machine"):
             if problem_type == "regression":
                 from sklearn.svm import SVR
-                return SVR(**{k: v for k, v in default_params.items() if k in ["kernel", "C", "gamma"]})
-            from sklearn.svm import SVC
-            return SVC(**{k: v for k, v in default_params.items() if k in ["kernel", "C", "gamma", "random_state"]})
+                estimator = SVR()
+            else:
+                from sklearn.svm import SVC
+                estimator = SVC(random_state=random_state)
         elif model_type_lower in ("logistic_regression", "log_reg"):
-            return LogisticRegression(**{k: v for k, v in default_params.items() if k in ["C", "max_iter", "random_state"]})
+            if problem_type != "classification":
+                raise ValueError("Logistic Regression is only available for classification")
+            estimator = LogisticRegression(random_state=random_state)
         elif model_type_lower in ("linear_regression", "lin_reg"):
-            return LinearRegression(**{k: v for k, v in default_params.items() if k in ["fit_intercept"]})
+            estimator = LinearRegression()
         elif model_type_lower in ("gradient_boosting", "gb"):
             if problem_type == "regression":
-                return GradientBoostingRegressor(**{k: v for k, v in default_params.items() if k in ["n_estimators", "learning_rate", "max_depth", "random_state"]})
-            return GradientBoostingClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "learning_rate", "max_depth", "random_state"]})
+                estimator = GradientBoostingRegressor(random_state=random_state)
+            else:
+                estimator = GradientBoostingClassifier(random_state=random_state)
         elif model_type_lower == "adaboost":
-            return AdaBoostClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "learning_rate", "random_state"]})
+            if problem_type == "regression":
+                from sklearn.ensemble import AdaBoostRegressor
+                estimator = AdaBoostRegressor(random_state=random_state)
+            else:
+                estimator = AdaBoostClassifier(random_state=random_state)
         elif model_type_lower == "knn":
             if problem_type == "regression":
-                return KNeighborsRegressor(**{k: v for k, v in default_params.items() if k in ["n_neighbors", "weights"]})
-            return KNeighborsClassifier(**{k: v for k, v in default_params.items() if k in ["n_neighbors", "weights"]})
+                estimator = KNeighborsRegressor()
+            else:
+                estimator = KNeighborsClassifier()
         elif model_type_lower in ("naive_bayes", "nb"):
-            return GaussianNB(**{k: v for k, v in default_params.items() if k == "var_smoothing"})
+            if problem_type != "classification":
+                raise ValueError("Naive Bayes is only available for classification")
+            estimator = GaussianNB()
         elif model_type_lower == "xgboost":
             try:
                 import xgboost as xgb
             except ImportError:
-                raise ValueError("Hyperparameter Tuner with XGBoost requires xgboost. Install with: pip install xgboost")
+                raise ValueError("Model Tuning with XGBoost requires xgboost. Install with: pip install xgboost")
             if problem_type == "regression":
-                return xgb.XGBRegressor(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]})
-            return xgb.XGBClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]})
+                estimator = xgb.XGBRegressor(random_state=random_state, n_jobs=effective_n_jobs(), verbosity=0)
+            else:
+                estimator = xgb.XGBClassifier(random_state=random_state, n_jobs=effective_n_jobs(), verbosity=0)
         elif model_type_lower == "lightgbm":
             try:
                 import lightgbm as lgb
             except ImportError:
-                raise ValueError("Hyperparameter Tuner with LightGBM requires lightgbm. Install with: pip install lightgbm")
+                raise ValueError("Model Tuning with LightGBM requires lightgbm. Install with: pip install lightgbm")
             if problem_type == "regression":
-                return lgb.LGBMRegressor(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]}, verbose=-1)
-            return lgb.LGBMClassifier(**{k: v for k, v in default_params.items() if k in ["n_estimators", "max_depth", "learning_rate", "random_state"]}, verbose=-1)
+                estimator = lgb.LGBMRegressor(random_state=random_state, verbosity=-1, n_jobs=effective_n_jobs())
+            else:
+                estimator = lgb.LGBMClassifier(random_state=random_state, verbosity=-1, n_jobs=effective_n_jobs())
         elif model_type_lower == "catboost":
             try:
                 from catboost import CatBoostClassifier, CatBoostRegressor
             except ImportError:
-                raise ValueError("Hyperparameter Tuner with CatBoost requires catboost. Install with: pip install catboost")
+                raise ValueError("Model Tuning with CatBoost requires catboost. Install with: pip install catboost")
             if problem_type == "regression":
-                return CatBoostRegressor(**{k: v for k, v in default_params.items() if k in ["iterations", "depth", "learning_rate", "random_seed"]}, verbose=False)
-            return CatBoostClassifier(**{k: v for k, v in default_params.items() if k in ["iterations", "depth", "learning_rate", "random_seed"]}, verbose=False)
+                estimator = CatBoostRegressor(random_seed=random_state, verbose=False)
+            else:
+                estimator = CatBoostClassifier(random_seed=random_state, verbose=False)
         else:
-            # Default to Random Forest
-            if problem_type == "regression":
-                from sklearn.ensemble import RandomForestRegressor
-                return RandomForestRegressor(random_state=42)
-            return RandomForestClassifier(random_state=42)
+            raise ValueError(f"Unsupported model type '{model_type}'")
+
+        supplied = dict(params)
+        supplied.pop("random_state", None)
+        valid = estimator.get_params(deep=True)
+        unknown = sorted(set(supplied) - set(valid))
+        if unknown:
+            raise ValueError(
+                f"{model_type.replace('_', ' ').title()} does not support: {', '.join(unknown)}"
+            )
+        if supplied:
+            estimator.set_params(**supplied)
+        return estimator

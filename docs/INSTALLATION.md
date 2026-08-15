@@ -1,4 +1,4 @@
-# Installing Mielin 1.0.0 Beta
+# Installing Mielin 1.0.1 Beta
 
 ## Requirements
 
@@ -9,8 +9,8 @@
 
 ## Download and verify
 
-Download `Mielin-Setup-1.0.0.exe` only from the project's
-[GitHub release](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.0-beta).
+Download `Mielin-Setup-1.0.1.exe` only from the project's
+[GitHub release](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.1-beta).
 
 The expected SHA-256 checksum is:
 
@@ -21,14 +21,14 @@ D31AA69101DBCE34EEA83A60FA2D3DD0C393BA96E219126C3B63354958665C19
 To verify it, open PowerShell in the folder containing the installer and run:
 
 ```powershell
-Get-FileHash .\Mielin-Setup-1.0.0.exe -Algorithm SHA256
+Get-FileHash .\Mielin-Setup-1.0.1.exe -Algorithm SHA256
 ```
 
 Do not run the installer if the checksum does not match exactly.
 
 ## Install
 
-1. Run `Mielin-Setup-1.0.0.exe`.
+1. Run `Mielin-Setup-1.0.1.exe`.
 2. Review and choose the installation folder.
 3. Choose whether to create Start Menu and desktop shortcuts.
 4. Review the summary and select **Install**.

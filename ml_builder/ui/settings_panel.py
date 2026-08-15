@@ -43,7 +43,7 @@ from ..core.config_manager import ConfigManager
 from .themes import THEMES
 from ..core.live_training import get_global_live_training_controller
 
-_APP_VERSION = "1.0.0"
+_APP_VERSION = "1.0.1"
 
 
 # ── Shared helpers ─────────────────────────────────────────────────────────────
@@ -270,6 +270,45 @@ class SettingsPanel(QWidget):
         self.aa_cb.setChecked(self.config_manager.get_canvas_antialiasing())
         self.aa_cb.toggled.connect(self._on_canvas_aa_toggled)
         card.add_widget(self.aa_cb)
+
+        self.navigator_cb = QCheckBox("Show canvas navigator")
+        self.navigator_cb.setChecked(self.config_manager.get_canvas_navigator_enabled())
+        self.navigator_cb.toggled.connect(self._on_canvas_navigator_toggled)
+        card.add_widget(self.navigator_cb)
+
+        self.navigator_persistent_cb = QCheckBox("Keep navigator visible")
+        self.navigator_persistent_cb.setChecked(
+            self.config_manager.get_canvas_navigator_persistent()
+        )
+        self.navigator_persistent_cb.toggled.connect(
+            self._on_canvas_navigator_persistent_toggled
+        )
+        card.add_widget(self.navigator_persistent_cb)
+
+        self.navigator_width_spinbox = QSpinBox()
+        self.navigator_width_spinbox.setRange(160, 360)
+        self.navigator_width_spinbox.setSingleStep(20)
+        self.navigator_width_spinbox.setSuffix(" px")
+        self.navigator_width_spinbox.setValue(
+            self.config_manager.get_canvas_navigator_width()
+        )
+        self.navigator_width_spinbox.valueChanged.connect(
+            self._on_canvas_navigator_width_changed
+        )
+        card.add_row("Navigator width:", self.navigator_width_spinbox)
+
+        self.navigator_delay_spinbox = QSpinBox()
+        self.navigator_delay_spinbox.setRange(1, 10)
+        self.navigator_delay_spinbox.setSuffix(" s")
+        self.navigator_delay_spinbox.setValue(
+            self.config_manager.get_canvas_navigator_hide_delay()
+        )
+        self.navigator_delay_spinbox.valueChanged.connect(
+            self._on_canvas_navigator_delay_changed
+        )
+        card.add_row("Fade after:", self.navigator_delay_spinbox)
+
+        self._sync_navigator_controls()
 
         self.conn_style_combo = QComboBox()
         self.conn_style_combo.addItem("Bézier Curve", "bezier")
@@ -709,6 +748,31 @@ class SettingsPanel(QWidget):
         self.config_manager.set_canvas_antialiasing(checked)
         self.settings_changed.emit()
 
+    def _on_canvas_navigator_toggled(self, checked: bool) -> None:
+        self.config_manager.set_canvas_navigator_enabled(checked)
+        self._sync_navigator_controls()
+        self.settings_changed.emit()
+
+    def _on_canvas_navigator_persistent_toggled(self, checked: bool) -> None:
+        self.config_manager.set_canvas_navigator_persistent(checked)
+        self._sync_navigator_controls()
+        self.settings_changed.emit()
+
+    def _on_canvas_navigator_width_changed(self, value: int) -> None:
+        self.config_manager.set_canvas_navigator_width(value)
+        self.settings_changed.emit()
+
+    def _on_canvas_navigator_delay_changed(self, value: int) -> None:
+        self.config_manager.set_canvas_navigator_hide_delay(value)
+        self.settings_changed.emit()
+
+    def _sync_navigator_controls(self) -> None:
+        enabled = self.navigator_cb.isChecked()
+        persistent = self.navigator_persistent_cb.isChecked()
+        self.navigator_persistent_cb.setEnabled(enabled)
+        self.navigator_width_spinbox.setEnabled(enabled)
+        self.navigator_delay_spinbox.setEnabled(enabled and not persistent)
+
     def _on_connection_style_changed(self, index: int) -> None:
         style = self.conn_style_combo.itemData(index)
         if style:
@@ -796,6 +860,11 @@ class SettingsPanel(QWidget):
         self.grid_cb.setChecked(           cm.get_canvas_show_grid())
         self.snap_cb.setChecked(           cm.get_canvas_snap_to_grid())
         self.aa_cb.setChecked(             cm.get_canvas_antialiasing())
+        self.navigator_cb.setChecked(      cm.get_canvas_navigator_enabled())
+        self.navigator_persistent_cb.setChecked(cm.get_canvas_navigator_persistent())
+        self.navigator_width_spinbox.setValue(cm.get_canvas_navigator_width())
+        self.navigator_delay_spinbox.setValue(cm.get_canvas_navigator_hide_delay())
+        self._sync_navigator_controls()
         _set_combo(self.conn_style_combo,  cm.get_connection_style())
 
         self.use_gpu_cb.setChecked(        cm.get_use_gpu())

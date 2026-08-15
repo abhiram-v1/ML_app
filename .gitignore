@@ -58,6 +58,7 @@ build_log.txt
 *.tmp
 *.bak
 *.cache
+.codex_tmp/
 
 # PyInstaller
 *.spec.bak

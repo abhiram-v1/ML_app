@@ -3,7 +3,7 @@
 ; supplies the familiar Welcome, folder, shortcuts, ready, progress, and finish pages.
 
 #define AppName "Mielin"
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.1"
 #define AppPublisher "Mielin"
 #define AppExeName "Mielin.exe"
 #define AppUserModelId "Mielin.Desktop.App"

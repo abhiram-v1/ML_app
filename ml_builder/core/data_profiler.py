@@ -237,7 +237,7 @@ class IDColumnDetector(BaseDetector):
                         "total_count": len(col_data)
                     },
                     recommended_actions=[
-                        "Exclude from feature set",
+                        "Exclude from model input columns",
                         "Use as index only",
                         "Remove before modeling"
                     ],
@@ -320,10 +320,10 @@ class ConstantColumnDetector(BaseDetector):
                             "std": round(col_data.std(), 6)
                         },
                         recommended_actions=[
-                            "Consider feature scaling",
+                            "Consider scaling numeric columns",
                             "Evaluate if column is needed"
                         ],
-                        suggested_nodes=["Feature Scaler"]
+                        suggested_nodes=["Scale Columns"]
                     ))
         
         return findings
@@ -369,7 +369,7 @@ class InvalidRangeDetector(BaseDetector):
                                 "Verify if negatives are valid",
                                 "Apply clipping if needed"
                             ],
-                            suggested_nodes=["Outlier Treatment"]
+                            suggested_nodes=["Handle Outliers"]
                         ))
                     
                     if np.isinf(col_data).any():
@@ -386,7 +386,7 @@ class InvalidRangeDetector(BaseDetector):
                                 "Remove or replace infinite values",
                                 "Check data source"
                             ],
-                            suggested_nodes=["Missing Values", "Outlier Treatment"]
+                            suggested_nodes=["Handle Missing Values", "Handle Outliers"]
                         ))
                 continue
             
@@ -422,7 +422,7 @@ class InvalidRangeDetector(BaseDetector):
                                 "Remove rows with invalid values",
                                 "Manual correction"
                             ],
-                            suggested_nodes=["Outlier Treatment", "Row Filter"]
+                            suggested_nodes=["Handle Outliers", "Filter Rows"]
                         ))
         
         return findings
@@ -458,7 +458,7 @@ class DuplicateRowDetector(BaseDetector):
                     "Remove duplicate rows",
                     "Investigate source of duplicates"
                 ],
-                suggested_nodes=["Missing Values"]
+                suggested_nodes=["Handle Missing Values"]
             ))
         
         return findings
@@ -767,9 +767,9 @@ class DataLeakageDetector(BaseDetector):
                     "target_column": target_column
                 },
                 recommended_actions=[
-                    f"Remove column '{col}' from feature set",
+                    f"Remove column '{col}' from model inputs",
                     "Review data collection process to identify why leakage exists",
-                    "Ensure features are available at prediction time"
+                    "Ensure input columns are available at prediction time"
                 ],
                 suggested_nodes=["Drop Columns", "Select Columns"]
             ))

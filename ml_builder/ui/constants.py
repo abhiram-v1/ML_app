@@ -12,6 +12,7 @@ CATEGORY_COLORS = {
     "Data":                  "#29b6f6",
     "Processing":            "#9ccc65",
     "Models":                "#ffca28",
+    "Model Tuning":          "#ffb74d",
     "Architecture":          "#ff7043",
     "Activation":            "#f06292",
     "Init & Regularization": "#ba68c8",

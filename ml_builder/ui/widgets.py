@@ -862,7 +862,7 @@ class TargetDropWidget(QFrame):
         self.setFrameShadow(QFrame.Plain)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
-        self.title = QLabel("Target Feature")
+        self.title = QLabel("Target Column")
         self.title.setStyleSheet("font-weight: 600;")
         self.target_label = QLabel("Drop a column here")
         self.target_label.setWordWrap(True)
@@ -2146,24 +2146,6 @@ class DataInspector(QWidget):
         pass
 
 
-def _port_signature(defn) -> str:
-    """Compact 'inputs → outputs' summary derived from a NodeDefinition."""
-    def names(ports) -> str:
-        ns = [p.name for p in ports[:3]]
-        if len(ports) > 3:
-            ns.append("…")
-        return ", ".join(ns)
-
-    ins, outs = names(defn.inputs), names(defn.outputs)
-    if not ins and not outs:
-        return ""
-    if not ins:
-        return f"→ {outs}"
-    if not outs:
-        return f"{ins} →"
-    return f"{ins} → {outs}"
-
-
 def _fuzzy_match(query: str, text: str) -> tuple[bool, int, list[int]]:
     """Match query against text. Returns (matched, score, matched char indices).
 
@@ -2198,21 +2180,19 @@ def _fuzzy_match(query: str, text: str) -> tuple[bool, int, list[int]]:
 class _NodeItem(QWidget):
     """A single draggable, clickable node row in the palette.
 
-    Custom-painted: category accent tick, name (with fuzzy-match highlight)
-    and a muted right-aligned port signature when there is room.
+    Custom-painted with a category marker and a full-width node name.
     """
 
     activated = Signal(str)
 
-    HEIGHT = 26
-    _TEXT_X = 22
+    HEIGHT = 36
+    _TEXT_X = 32
     _HIGHLIGHT = "#4ec9b0"
 
     def __init__(self, defn, accent: str, parent=None) -> None:
         super().__init__(parent)
         self._type_name = defn.type_name
         self._display_name = defn.display_name
-        self._signature = _port_signature(defn)
         self._accent = QColor(accent)
         self._match_positions: list[int] = []
         self._hovered = False
@@ -2220,9 +2200,9 @@ class _NodeItem(QWidget):
         self._drag_origin = None
         self.setFixedHeight(self.HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName(defn.display_name)
+        self.setAccessibleDescription(f"{defn.category} node")
         tip = f"<b>{defn.display_name}</b><br/>{defn.category}"
-        if self._signature:
-            tip += f"<br/><span style='color:#9a9a9a'>{self._signature}</span>"
         self.setToolTip(tip)
 
     # ── state ─────────────────────────────────────────────────────────────────
@@ -2262,29 +2242,18 @@ class _NodeItem(QWidget):
             p.setBrush(QColor("#2a2d2e"))
             p.drawRoundedRect(r.adjusted(2, 1, -2, -1), 4, 4)
 
-        # category accent tick
+        # A compact circular category marker reads as notation, not decoration.
         p.setPen(Qt.NoPen)
         p.setBrush(self._accent)
-        p.drawRoundedRect(QRectF(9, (r.height() - 10) / 2, 3, 10), 1.5, 1.5)
+        p.drawEllipse(QPointF(15, r.height() / 2), 4, 4)
 
         name_font = QFont(self.font())
-        name_font.setPixelSize(12)
+        name_font.setPixelSize(14)
         fm = QFontMetrics(name_font)
         baseline = int((r.height() + fm.ascent() - fm.descent()) / 2)
-        avail = r.width() - self._TEXT_X - 10
+        avail = r.width() - self._TEXT_X - 16
         name_color = QColor("#ffffff" if (self._selected or self._hovered) else "#cccccc")
         name_w = fm.horizontalAdvance(self._display_name)
-
-        # right-aligned port signature when there is room
-        sig_font = QFont(self.font())
-        sig_font.setPixelSize(10)
-        sfm = QFontMetrics(sig_font)
-        sig_avail = avail - name_w - 18
-        if self._signature and sig_avail >= 50:
-            sig = sfm.elidedText(self._signature, Qt.ElideRight, sig_avail)
-            p.setFont(sig_font)
-            p.setPen(QColor("#6a6a6a"))
-            p.drawText(r.width() - 10 - sfm.horizontalAdvance(sig), baseline, sig)
 
         p.setFont(name_font)
         if name_w > avail:
@@ -2444,8 +2413,8 @@ class _PaletteSection(QWidget):
 
         self.body = QWidget()
         bv = QVBoxLayout(self.body)
-        bv.setContentsMargins(0, 3, 0, 7)
-        bv.setSpacing(1)
+        bv.setContentsMargins(0, 5, 0, 10)
+        bv.setSpacing(2)
         for item in items:
             bv.addWidget(item)
         v.addWidget(self.body)
@@ -2487,7 +2456,7 @@ class NodePalette(QWidget):
     _SEARCH_BG = "#252526"
 
     _CATEGORY_ORDER = [
-        "Data", "Processing", "Models", "Architecture", "Activation",
+        "Data", "Processing", "Models", "Model Tuning", "Architecture", "Activation",
         "Init & Regularization", "Training", "Evaluation", "Visualization",
         "Outputs", "Testing", "Debugging", "Logic", "Variables",
         "Error Handling", "Custom",
@@ -2778,6 +2747,104 @@ class PropertyField:
     slider_decimals: int = 0
 
 
+class ParameterRangesEditor(QFrame):
+    """Small table editor for model-tuning ranges, stored as node properties."""
+
+    value_changed = Signal(str)
+
+    _COLUMNS = ("Parameter", "Range type", "From", "To / choices", "Spacing")
+
+    def __init__(self, value: str = "[]", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._loading = False
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(5)
+
+        hint = QLabel("Add each setting you want to test. Choices are comma-separated; use From and To for numbers.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9aa4ad; font-size: 11px;")
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(0, len(self._COLUMNS), self)
+        self.table.setHorizontalHeaderLabels(self._COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setMinimumHeight(150)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table)
+
+        buttons = QHBoxLayout()
+        add_button = QPushButton("Add parameter")
+        remove_button = QPushButton("Remove selected")
+        buttons.addWidget(add_button)
+        buttons.addWidget(remove_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        add_button.clicked.connect(self.add_row)
+        remove_button.clicked.connect(self.remove_selected)
+        self.table.itemChanged.connect(lambda _item: self._emit_value())
+        self.set_value(value)
+
+    def _combo(self, values: list[str], current: str) -> QComboBox:
+        combo = QComboBox(self.table)
+        combo.addItems(values)
+        combo.setCurrentText(current if current in values else values[0])
+        combo.currentTextChanged.connect(lambda _value: self._emit_value())
+        return combo
+
+    def add_row(self, row: Optional[dict[str, Any]] = None) -> None:
+        row = row or {"name": "", "kind": "integer", "start": "", "end": "", "spacing": "linear"}
+        index = self.table.rowCount()
+        self.table.insertRow(index)
+        self.table.setItem(index, 0, QTableWidgetItem(str(row.get("name", ""))))
+        self.table.setCellWidget(index, 1, self._combo(["integer", "number", "choice"], str(row.get("kind", "integer"))))
+        self.table.setItem(index, 2, QTableWidgetItem(str(row.get("start", ""))))
+        self.table.setItem(index, 3, QTableWidgetItem(str(row.get("end", ""))))
+        self.table.setCellWidget(index, 4, self._combo(["linear", "log"], str(row.get("spacing", "linear"))))
+        if not self._loading:
+            self._emit_value()
+
+    def remove_selected(self) -> None:
+        rows = sorted({item.row() for item in self.table.selectedItems()}, reverse=True)
+        for row in rows:
+            self.table.removeRow(row)
+        self._emit_value()
+
+    def set_value(self, value: str) -> None:
+        self._loading = True
+        self.table.setRowCount(0)
+        try:
+            rows = json.loads(value) if value else []
+        except (TypeError, json.JSONDecodeError):
+            rows = []
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict):
+                    self.add_row(row)
+        self._loading = False
+
+    def value(self) -> str:
+        rows: list[dict[str, str]] = []
+        for index in range(self.table.rowCount()):
+            item = lambda column: self.table.item(index, column)
+            kind_widget = self.table.cellWidget(index, 1)
+            spacing_widget = self.table.cellWidget(index, 4)
+            rows.append({
+                "name": item(0).text().strip() if item(0) else "",
+                "kind": kind_widget.currentText() if isinstance(kind_widget, QComboBox) else "integer",
+                "start": item(2).text().strip() if item(2) else "",
+                "end": item(3).text().strip() if item(3) else "",
+                "spacing": spacing_widget.currentText() if isinstance(spacing_widget, QComboBox) else "linear",
+            })
+        return json.dumps(rows)
+
+    def _emit_value(self) -> None:
+        if not self._loading:
+            self.value_changed.emit(self.value())
+
+
 PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     "dataset": {
         # Select a dataset reference; target is no longer chosen here
@@ -2865,15 +2932,17 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         # Per-column encoding mappings as JSON: {"col1": "one_hot", "col2": "ordinal"}
         "column_encodings": PropertyField("Per-Column Encodings (JSON)", "{}"),
         "handle_unknown": PropertyField("Handle Unknown", "error", ["error", "ignore", "use_encoded_value"]),
-        "hash_features": PropertyField("Hash Features (for hashing method)", "10"),
+        "hash_features": PropertyField("Hash Output Columns", "10"),
     },
     "feature_scaling": {
         "scaling_method": PropertyField(
-            "Scaling Method",
+            "Default Scaling",
             "standard",
             ["standard", "minmax", "robust", "maxabs"],
         ),
         "columns": PropertyField("Columns (comma-separated, leave empty for all numeric)", ""),
+        # Per-column scaling mappings as JSON: {"age": "robust", "income": "minmax"}
+        "column_scalers": PropertyField("Per-Column Scaling (JSON)", "{}"),
         "exclude_binary": PropertyField("Exclude Binary Columns", "true", ["true", "false"]),
     },
     "drop_columns": {
@@ -2892,14 +2961,12 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         # Outputs: numerical, categorical, boolean, datetime, id_like (fixed five ports)
     },
     "spawn": {
-        # Auto-generates ID internally, no user-editable properties
+        # Channel comes from this node's ID and cannot be edited.
     },
     "spawn_use": {
-        "spawn_channel": PropertyField("Source Channel", ""),
-        "exec_order": PropertyField("Execution Order", "2", None, False, "number"),
+        "spawn_channel": PropertyField("Spawn Source", ""),
     },
     "schema_converter": {
-        "strict_mode": PropertyField("Strict Mode", "true", ["true"], False),
     },
     "combine_datasets": {
         "shuffle": PropertyField("Shuffle Rows", "false", ["true", "false"]),
@@ -3034,22 +3101,36 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
     },
     "feature_selector": {
         "method": PropertyField("Selection Method", "selectkbest", ["variance_threshold", "selectkbest", "rfe", "selectfrommodel"]),
-        "k": PropertyField("Number of Features (K)", "10"),
+        "k": PropertyField("Columns to Keep (K)", "10"),
         "threshold": PropertyField("Variance Threshold", "0.0"),
     },
-    "hyperparameter_tuner": {
-        "base_model": PropertyField(
-            "Base Model",
+    "model_setup": {
+        "algorithm": PropertyField(
+            "Model",
             "random_forest",
             ["random_forest", "svm", "logistic_regression", "linear_regression",
              "gradient_boosting", "adaboost", "knn", "naive_bayes",
              "xgboost", "lightgbm", "catboost"],
         ),
-        "target_column": PropertyField("Target Feature", "", None, False, "column"),
-        "tuning_method": PropertyField("Tuning Method", "grid_search", ["grid_search", "random_search"]),
-        "cv_folds": PropertyField("CV Folds", "5"),
-        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "precision", "recall", "f1", "r2", "mse"]),
-        "n_iter": PropertyField("Random Search Iterations", "20"),
+        "random_seed": PropertyField("Random Seed", "42"),
+    },
+    "parameter_ranges": {
+        "ranges": PropertyField("Parameters to Try", "[]", None, False, "parameter_ranges"),
+    },
+    "validation_settings": {
+        "method": PropertyField("Check Method", "auto", ["auto", "stratified", "kfold"]),
+        "folds": PropertyField("Validation Folds", "5"),
+        "metric": PropertyField(
+            "Score to Improve", "auto",
+            ["auto", "accuracy", "balanced_accuracy", "precision", "recall", "f1", "roc_auc", "r2", "mae", "mse", "rmse"],
+        ),
+        "random_seed": PropertyField("Random Seed", "42"),
+    },
+    "tune_model": {
+        "search_method": PropertyField("Search Method", "random", ["random", "grid"]),
+        "max_attempts": PropertyField("Max Attempts", "30"),
+        "max_minutes": PropertyField("Time Limit (minutes, 0 = no limit)", "0"),
+        "workers": PropertyField("Parallel Workers", "1"),
     },
     "cross_validator": {
         "cv_method": PropertyField("CV Method", "kfold", ["kfold", "stratified"]),
@@ -3133,7 +3214,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
             False,
         ),
         # Single unified target selector - supports one or more columns via MultiColumnDropWidget
-        "target_columns": PropertyField("Target Feature(s)", "[]", None, False, "multi_column"),
+        "target_columns": PropertyField("Target Columns", "[]", None, False, "multi_column"),
         "activation": PropertyField("Activation (Global)", "relu", ["relu", "sigmoid", "tanh", "linear"]),
         "per_layer_overrides": PropertyField("Per-Layer Overrides (JSON)", "[]", None, False, "json"),
     },
@@ -3223,6 +3304,16 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "schema": PropertyField("Schema", "[]"),
         "rows": PropertyField("Rows", "[]"),
     },
+    "manual_input": {
+        "schema": PropertyField("Schema JSON Array", "[]"),
+        "rows": PropertyField("Rows JSON Array", "[]"),
+    },
+    "data_input": {
+        "format": PropertyField("Format", "json", ["json", "python", "table"]),
+        "content": PropertyField("Value", "{}"),
+        "schema": PropertyField("Table Schema", "[]"),
+        "rows": PropertyField("Table Rows", "[]"),
+    },
     "saved_model_ref": {
         "model_id": PropertyField("Model ID", "", None, True),
         "model_name": PropertyField("Model Name", "", None, True),
@@ -3269,9 +3360,9 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "gradient_end": PropertyField("Gradient End Color", "#ff6b6b"),
     },
     "feature_distribution": {
-        "features": PropertyField("Features (JSON array)", "[]"),
+        "features": PropertyField("Columns (JSON array)", "[]"),
         "plot_type": PropertyField("Plot Type", "histogram", ["histogram", "box", "violin"]),
-        "title": PropertyField("Graph Title", "Feature Distribution"),
+        "title": PropertyField("Graph Title", "Column Distribution"),
         "x_label": PropertyField("X Axis Label", "Value"),
         "y_label": PropertyField("Y Axis Label", "Frequency"),
         "invert_x": PropertyField("Invert X Axis", "false", ["true", "false"]),
@@ -3350,17 +3441,6 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "color_metric": PropertyField("Color Metric", "mean", ["mean", "max", "min", "range"]),
         "line_width": PropertyField("Line Width", "2"),
     },
-    "get_variable": {
-        "variable_name": PropertyField("Variable Name", "", None, True),
-        "default_value": PropertyField("Default Value (if not set)", ""),
-    },
-    "set_variable": {
-        "variable_name": PropertyField("Variable Name", "", None, True),
-    },
-    "increment_variable": {
-        "variable_name": PropertyField("Variable Name", "", None, True),
-        "increment": PropertyField("Increment Amount", "1"),
-    },
     "filter_rows": {
         "filter_column": PropertyField("Column", "", None, False),
         "filter_operator": PropertyField("Operator", ">", [">", "<", ">=", "<=", "==", "!=", "contains", "isin", "not_in"], False),
@@ -3389,9 +3469,7 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "overwrite": PropertyField("Overwrite if Exists", "false", ["true", "false"]),
     },
     "derived_expression": {
-        # Same column selector as drop_columns: list of available columns (for reference in expression).
-        "columns": PropertyField("Available Columns (select to reference in expression)", ""),
-        "expression": PropertyField("Expression (Python syntax, e.g., age * 2 + bmi)", "", None, True),
+        "expression": PropertyField("Python Expression", "", None, True),
     },
     "rename_columns": {
         "columns": PropertyField("Columns to Rename", ""),
@@ -3414,14 +3492,6 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "aggfunc": PropertyField("Duplicate Handling", "mean", ["mean", "sum", "count", "min", "max", "first", "last"]),
     },
     # Phase 3: Advanced ML Operations
-    "random_search": {
-        "model_type": PropertyField("Model Type", "random_forest", ["random_forest", "svm", "logistic_regression", "gradient_boosting", "knn"]),
-        "param_distributions": PropertyField("Parameter Distributions (JSON)", "{}", None, True),
-        "n_iter": PropertyField("Number of Iterations", "10"),
-        "cv_folds": PropertyField("CV Folds", "5"),
-        "scoring": PropertyField("Scoring Metric", "accuracy", ["accuracy", "r2", "f1", "precision", "recall"]),
-        "random_state": PropertyField("Random State", "42"),
-    },
     "cross_validation": {
         "model_type": PropertyField("Model Type", "random_forest", ["random_forest", "svm", "logistic_regression", "gradient_boosting", "knn"]),
         "k_folds": PropertyField("K Folds", "5"),
@@ -3443,11 +3513,11 @@ PROPERTY_SCHEMAS: Dict[str, Dict[str, PropertyField]] = {
         "models": PropertyField("Models (JSON array, e.g., [\"random_forest\", \"svm\"])", "[]", None, True),
     },
     "feature_selection": {
-        "extraction_mode": PropertyField("Feature Extraction Mode", "false", ["true", "false"], False),
+        "extraction_mode": PropertyField("Extract Components", "false", ["true", "false"], False),
         "target_column": PropertyField("Target Column (required in Selection mode)", "", None, False, "column"),
         "method": PropertyField("Method", "select_k_best", ["select_k_best", "rfe"]),
         "extraction_method": PropertyField("Extraction Method", "pca", ["pca", "kernel_pca", "factor_analysis", "ica", "truncated_svd"]),
-        "k": PropertyField("Number of Features (K)", "10"),
+        "k": PropertyField("Columns to Keep (K)", "10"),
         "n_components": PropertyField("N Components", "5", None, False, "slider", 1, 100, 1, 0),  # Max dynamically adjusted to n-1
         "kernel": PropertyField("Kernel (for Kernel PCA)", "rbf", ["linear", "poly", "rbf", "sigmoid", "cosine"]),
     },
@@ -4177,6 +4247,17 @@ class PropertiesPanel(QWidget):
             return
         self.header.setText(node.definition.display_name)
         schema = PROPERTY_SCHEMAS.get(node.definition.type_name, {})
+
+        if node.definition.type_name == "data_input":
+            form_layout = self._get_form_layout()
+            current_format = (node.properties.get("format") or "json").replace("_", " ").title()
+            format_label = WrappingLabel(current_format)
+            format_label.setStyleSheet("color: #dddddd; padding: 4px;")
+            self._add_form_row(form_layout, "Format:", format_label)
+            guidance = WrappingLabel("Use Edit Data on the node to edit and validate its value.")
+            guidance.setStyleSheet("color: #999999; padding: 6px 4px;")
+            form_layout.addRow(guidance)
+            return
         
         # Special handling for dataset and test_dataset nodes
         if node.definition.type_name in ("dataset", "test_dataset"):
@@ -4299,7 +4380,7 @@ class PropertiesPanel(QWidget):
                     features_label = WrappingLabel(features_text)
                     features_label.setStyleSheet("color: #bbbbbb; font-size: 11px; padding: 5px;")
                     features_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-                    self._add_form_row(form_layout, "Features:", features_label)
+                    self._add_form_row(form_layout, "Columns:", features_label)
                     self._editors["_features_display"] = features_label
             except (json.JSONDecodeError, AttributeError):
                 pass
@@ -4321,7 +4402,7 @@ class PropertiesPanel(QWidget):
         
         # Legacy handling for feature_distribution (should not reach here if above works)
         if node.definition.type_name == "feature_distribution":
-            form_layout = self._get_form_layout("Feature Selection")
+            form_layout = self._get_form_layout("Column Selection")
             
             # Single column drag-and-drop widget
             features_drop = ColumnDropWidget("Drop feature column here")
@@ -4340,7 +4421,7 @@ class PropertiesPanel(QWidget):
                     features_drop.set_column(features_value)
             
             features_drop.column_dropped.connect(lambda col: self._handle_column_drop("features", col))
-            form_layout.addRow("Feature Column:", features_drop)
+            form_layout.addRow("Column:", features_drop)
             self._editors["features"] = features_drop
             
             # Regular properties
@@ -4480,15 +4561,15 @@ class PropertiesPanel(QWidget):
             id_label = QLabel(f"#{channel_id}")
             id_label.setStyleSheet("color: #00cfd8; font-size: 13px; font-weight: bold; padding: 4px;")
             self._add_form_row(form_layout, "Channel ID:", id_label)
-            info_label = QLabel("Auto-generated. Use a Spawn Use node to receive this data.")
+            info_label = QLabel("This ID is automatic. Add Use Spawn wherever you want to retrieve this value.")
             info_label.setStyleSheet("color: #888; font-size: 11px; padding: 4px;")
             info_label.setWordWrap(True)
             self._add_form_row(form_layout, "", info_label)
             return
         
-        # ── Spawn Use (receiver) node: dropdown of available Spawn channels ──
+        # ── Use Spawn (receiver): dropdown of available Spawn nodes ──
         if node.definition.type_name == "spawn_use":
-            form_layout = self._get_form_layout("Spawn Use Configuration")
+            form_layout = self._get_form_layout("Use Spawn")
             current_channel = node.properties.get("spawn_channel", "")
             
             channel_combo = QComboBox()
@@ -4563,6 +4644,17 @@ class PropertiesPanel(QWidget):
             
             current_value = node.properties.get(key, field.default)
             
+            if field.property_type == "parameter_ranges":
+                editor = ParameterRangesEditor(current_value)
+                editor.value_changed.connect(
+                    lambda value, key=key: self._handle_choice_change(key, value)
+                )
+                editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+                label_text = f"{field.label}{' *' if field.required else ''}"
+                self._add_form_row(form_layout, label_text, editor)
+                self._editors[key] = editor
+                continue
+
             # Handle Column Selection Header
             if field.property_type == "column" or key == "target_column":
                 editor = QComboBox()
@@ -4716,7 +4808,7 @@ class PropertiesPanel(QWidget):
                     features_drop.set_column(features_value)
             features_drop.column_dropped.connect(lambda col: self._handle_column_drop("features", col))
             features_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            self._add_form_row(data_layout, "Feature Column:", features_drop)
+            self._add_form_row(data_layout, "Column:", features_drop)
             self._editors["features"] = features_drop
         
         # Title and Labels Section
@@ -5071,6 +5163,13 @@ class PropertiesPanel(QWidget):
         
         # First pass: add all properties
         for key, field in schema.items():
+            # These mappings are managed by the inline per-column controls.
+            # Exposing serialized JSON here creates two conflicting editors.
+            if (
+                (node_type == "categorical_encoding" and key == "column_encodings")
+                or (node_type == "feature_scaling" and key == "column_scalers")
+            ):
+                continue
             editor = self._add_property_editor(node, key, field, form_layout)
             if editor:
                 # Store editors for conditional visibility
@@ -5567,7 +5666,7 @@ class PropertiesPanel(QWidget):
         
         target_drop.columns_changed.connect(handle_target_change)
         target_drop.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._add_form_row(form_layout, "Target Feature(s):", target_drop)
+        self._add_form_row(form_layout, "Target Columns:", target_drop)
         self._editors["target_columns"] = target_drop
         
         # Add info label for target selection

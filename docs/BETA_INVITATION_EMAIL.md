@@ -33,7 +33,7 @@ analysis workflows.
 
 ### Download
 
-[Download Mielin 1.0.0 Beta for Windows](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.0-beta)
+[Download Mielin 1.0.1 Beta for Windows](https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.1-beta)
 
 Mielin currently supports 64-bit Windows 10 and Windows 11. The installer is
 approximately 309 MB and the installed application uses approximately 1.2 GB.
@@ -92,7 +92,7 @@ dataset, building a pipeline, and reporting anything broken or confusing.
 The standard ML, statistics, and visualization tools are ready for beta testing;
 deep-learning support is still under development. Windows 10/11 x64 is required.
 
-Download: https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.0-beta
+Download: https://github.com/abhiram-v1/ML_app/releases/tag/v1.0.1-beta
 
 Bug reports: https://github.com/abhiram-v1/ML_app/issues/new?template=bug-report.yml
 

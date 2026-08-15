@@ -2104,6 +2104,11 @@ class MainWindow(QMainWindow):
                     try:
                         graph = self.graph_manager.load_pipeline(str(pipeline_file), self.registry)
                         tab.set_graph_model(graph)
+                        if self.graph_manager.last_load_warnings:
+                            self.status_bar.showMessage(
+                                self.graph_manager.last_load_warnings[0],
+                                10000,
+                            )
                     except Exception as tab_exc:
                         self.status_bar.showMessage(
                             f"Warning: could not restore pipeline: {tab_exc}", 6000)
@@ -2470,7 +2475,7 @@ class MainWindow(QMainWindow):
         
         # Create dialog
         dialog = QDialog(self)
-        dialog.setWindowTitle("Select Target Feature")
+        dialog.setWindowTitle("Select Target Column")
         dialog.setMinimumWidth(500)
         dialog.setMinimumHeight(400)
         layout = QVBoxLayout(dialog)
@@ -3071,6 +3076,10 @@ class MainWindow(QMainWindow):
             # Refresh canvas so grid show/hide takes effect immediately.
             if hasattr(tab, "node_scene") and tab.node_scene is not None:
                 tab.node_scene.invalidate(tab.node_scene.sceneRect())
+            if hasattr(tab, "node_view") and tab.node_view is not None:
+                refresh_canvas = getattr(tab.node_view, "refresh_canvas_preferences", None)
+                if callable(refresh_canvas):
+                    refresh_canvas()
     
     def _apply_theme(self) -> None:
         """Apply the current theme to the application."""

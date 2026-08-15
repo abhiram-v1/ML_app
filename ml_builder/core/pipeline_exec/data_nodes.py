@@ -70,7 +70,7 @@ def exec_missing_values(
     """Executor logic for the 'missing_values' node."""
     payload = inputs.get("dataframe")
     if payload is None:
-        raise ValueError("Missing Values requires dataframe input")
+        raise ValueError("Handle Missing Values requires a dataframe input")
     df: pd.DataFrame = payload["data"].copy()
     strategy = (instance.properties.get("strategy") or "auto").lower()
     fill_value = instance.properties.get("fill_value", "")
@@ -131,7 +131,7 @@ def exec_train_test_split(
 
     payload = inputs.get("dataframe")
     if payload is None:
-        raise ValueError("Train/Test Split requires dataframe input")
+        raise ValueError("Split Dataset requires a dataframe input")
     df: pd.DataFrame = payload["data"]
     target_column = payload.get("target")
     problem_type = payload.get("problem_type")
